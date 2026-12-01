@@ -24,7 +24,7 @@ colored = "3.1.1"
 tokio = { version = "1.44.2", features = ["rt", "net", "time"] }
 # Only `FuturesUnordered`/`StreamExt` are used; the executor is not needed.
 futures = { version = "0.3", default-features = false, features = ["std"] }
-rlimit = "0.11.0"
+rlimit = "0.12.0"
 log = "0.4.32"
 env_logger = "0.11.10"
 anstream = "=1.0.0"
