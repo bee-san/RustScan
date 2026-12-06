@@ -58,7 +58,7 @@
 //! - The `{{script}}` part will be replaced with the scriptfile full path
 //!   gathered while parsing available scripts.
 //! - The `{{ip}}` part will be replaced with the ip we got from the scan.
-//! - The `{{port}}` part will be reaplced with the ports separated with the
+//! - The `{{port}}` part will be replaced with the ports separated with the
 //!   `ports_separator` found in the script file
 //!
 //! And when there is only `{{ip}}` and `{{port}}` is in the format, only those
