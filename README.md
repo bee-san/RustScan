@@ -132,6 +132,10 @@ We also have documentation about our config file [here][config-file-here].
 
 [Contributing][community-1] Read this to learn how.
 
+## Related MCP tools
+
+- [Shodan InternetDB IP Intel MCP](https://mcpstamp.com/free-servers/shodan-internetdb-ip-intel-mcp/) provides zero-key IP enrichment with open ports, CPEs, and tags for AI security workflows.
+
 ## Contributors ✨
 
 <!-- ALL-CONTRIBUTORS-BADGE:START - Do not remove or modify this section -->
