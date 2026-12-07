@@ -190,12 +190,14 @@ fn parse_single_excluded_address<'a>(
     addr: &str,
     resolver: &impl Fn() -> &'a Resolver,
 ) -> Vec<IpCidr> {
-    if let Ok(cidr) = IpCidr::from_str(addr) {
-        return vec![cidr];
-    }
-
     if let Ok(ip) = IpAddr::from_str(addr) {
         return vec![IpCidr::new_host(ip)];
+    }
+
+    // Like targets, accept CIDR notation with host bits set: `192.168.1.13/29`
+    // excludes the `192.168.1.8/29` block it belongs to.
+    if let Ok(net_addr) = IpInet::from_str(addr) {
+        return vec![net_addr.network()];
     }
 
     resolve_ips_from_host(addr, resolver)
@@ -413,6 +415,35 @@ mod tests {
                 Ipv4Addr::new(192, 168, 0, 5),
                 Ipv4Addr::new(192, 168, 0, 6),
                 Ipv4Addr::new(192, 168, 0, 7),
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_addresses_with_non_canonical_cidr_exclusions() {
+        // Host bits are set in both exclusions, as targets already allow.
+        let opts = Opts {
+            addresses: vec!["192.168.0.0/29".to_owned(), "2001:db8::/126".to_owned()],
+            exclude_addresses: Some(vec![
+                "192.168.0.6/30".to_owned(),
+                "2001:db8::3/127".to_owned(),
+            ]),
+            ..Default::default()
+        };
+
+        let ips = parse_addresses_with_resolver(&opts, || {
+            panic!("CIDR exclusions must not be looked up as host names")
+        });
+
+        assert_eq!(
+            ips,
+            [
+                "192.168.0.0".parse::<IpAddr>().unwrap(),
+                "192.168.0.1".parse::<IpAddr>().unwrap(),
+                "192.168.0.2".parse::<IpAddr>().unwrap(),
+                "192.168.0.3".parse::<IpAddr>().unwrap(),
+                "2001:db8::".parse::<IpAddr>().unwrap(),
+                "2001:db8::1".parse::<IpAddr>().unwrap(),
             ]
         );
     }
