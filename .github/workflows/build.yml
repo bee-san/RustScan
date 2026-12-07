@@ -142,7 +142,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     strategy:
       matrix:
-        type: [windows-x64, windows-x86]
+        type: [windows-x64, windows-x86, windows-arm64]
         include:
           - type: windows-x64
             os: windows-latest
@@ -152,6 +152,10 @@ jobs:
             os: windows-latest
             target: i686-pc-windows-msvc
             name: x86-windows-rustscan
+          - type: windows-arm64
+            os: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            name: aarch64-windows-rustscan
     steps:
       - uses: actions/checkout@v7
       - name: Cache cargo & target directories
