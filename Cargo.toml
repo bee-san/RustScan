@@ -4,7 +4,6 @@ version = "2.4.1"
 authors = ["Autumn <autumn@skerritt.blog>"]
 edition = "2018"
 description = "Faster Nmap Scanning with Rust"
-homepage = "https://github.com/rustscan/rustscan"
 repository = "https://github.com/rustscan/rustscan"
 license = "GPL-3.0-only"
 keywords = ["port", "scanning", "nmap"]

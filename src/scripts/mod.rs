@@ -592,7 +592,9 @@ mod tests {
 
     #[test]
     fn missing_script_program_is_reported() {
-        let scripts = vec![script_with_call_format("definitely-not-a-real-binary {{ip}}")];
+        let scripts = vec![script_with_call_format(
+            "definitely-not-a-real-binary {{ip}}",
+        )];
         let err = verify_script_programs(&scripts).unwrap_err();
         assert!(err.to_string().contains("definitely-not-a-real-binary"));
     }
