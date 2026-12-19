@@ -80,16 +80,18 @@ impl<'de> serde::Deserialize<'de> for PortRanges {
 }
 
 #[cfg(not(tarpaulin_include))]
-/// Parse a single `start-end` token (e.g. "100-200") into `(start, end)`.
+/// Parse a single port (`"8888"`) or `start-end` token (e.g. `"100-200"`) into `(start, end)`.
 /// Returns `None` when the token is malformed, cannot be parsed as `u16`,
 /// or `start > end`.
 fn parse_range(input: &str) -> Option<(u16, u16)> {
-    let mut parts = input.trim().splitn(2, '-').map(str::trim);
-    let a = parts.next()?;
-    let b = parts.next()?;
+    let trimmed = input.trim();
+    let Some((a, b)) = trimmed.split_once('-') else {
+        let port = trimmed.parse::<u16>().ok()?;
+        return Some((port, port));
+    };
 
-    let start = a.parse::<u16>().ok()?;
-    let end = b.parse::<u16>().ok()?;
+    let start = a.trim().parse::<u16>().ok()?;
+    let end = b.trim().parse::<u16>().ok()?;
 
     if start <= end {
         Some((start, end))
@@ -97,14 +99,17 @@ fn parse_range(input: &str) -> Option<(u16, u16)> {
         None
     }
 }
+
 #[cfg(not(tarpaulin_include))]
-/// Parse a comma-separated list of `start-end` ranges into `PortRanges`.
+/// Parse a comma-separated list of ports or `start-end` ranges into `PortRanges`.
 ///
 /// Errors with a helpful message identifying the bad token.
-fn parse_ranges(input: &str) -> Result<PortRanges, String> {
+pub fn parse_ranges(input: &str) -> Result<PortRanges, String> {
     let s = input.trim();
     if s.is_empty() {
-        return Err("empty input: expected one or more comma-separated 'start-end' pairs".into());
+        return Err(
+            "empty input: expected one or more comma-separated ports or 'start-end' pairs".into(),
+        );
     }
 
     let ranges_res: Result<Vec<(u16, u16)>, String> = s
@@ -113,7 +118,7 @@ fn parse_ranges(input: &str) -> Result<PortRanges, String> {
             let t = token.trim();
             parse_range(t).ok_or_else(|| {
                 format!(
-                    "invalid range token `{}` — expected `start-end` with 0 <= start <= end <= 65535",
+                    "invalid range token `{}` — expected `port` or `start-end` with 0 <= start <= end <= 65535",
                     t
                 )
             })
@@ -121,6 +126,14 @@ fn parse_ranges(input: &str) -> Result<PortRanges, String> {
         .collect();
 
     ranges_res.map(PortRanges)
+}
+
+impl std::str::FromStr for PortRanges {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        parse_ranges(s)
+    }
 }
 
 #[derive(Parser, Debug, Clone)]
@@ -145,7 +158,7 @@ pub struct Opts {
     #[arg(short, long, value_delimiter = ',')]
     pub ports: Option<Vec<u16>>,
 
-    /// Ranges of ports as comma-separated start-end pairs. Example: 1-500,1000-2500,4000-7000
+    /// Ranges of ports as comma-separated ports or start-end pairs. Example: 1-22,661-669,8888
     #[arg(short, long, conflicts_with = "ports", value_parser = parse_ranges)]
     pub range: Option<PortRanges>,
 
@@ -824,6 +837,20 @@ mod tests {
             opts.range,
             Some(PortRanges(vec![(1, 100), (200, 300), (5_000, 5_100)]))
         );
+    }
+
+    #[test]
+    fn parses_mixed_ranges_and_single_ports() {
+        let opts = Opts::parse_from(["rustscan", "-a", "127.0.0.1", "-r", "1-22,661-669,8888"]);
+        let expected = PortRanges(vec![(1, 22), (661, 669), (8888, 8888)]);
+        assert_eq!(opts.range, Some(expected.clone()));
+        assert_eq!(
+            "1-22, 661-669, 8888".parse::<PortRanges>(),
+            Ok(expected.clone())
+        );
+
+        let config: Config = toml::from_str("range = \"1-22,661-669,8888\"").unwrap();
+        assert_eq!(config.range, Some(expected));
     }
 
     #[test]
