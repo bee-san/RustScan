@@ -80,16 +80,18 @@ impl<'de> serde::Deserialize<'de> for PortRanges {
 }
 
 #[cfg(not(tarpaulin_include))]
-/// Parse a single `start-end` token (e.g. "100-200") into `(start, end)`.
+/// Parse a single port (`"8888"`) or `start-end` token (e.g. `"100-200"`) into `(start, end)`.
 /// Returns `None` when the token is malformed, cannot be parsed as `u16`,
 /// or `start > end`.
 fn parse_range(input: &str) -> Option<(u16, u16)> {
-    let mut parts = input.trim().splitn(2, '-').map(str::trim);
-    let a = parts.next()?;
-    let b = parts.next()?;
+    let trimmed = input.trim();
+    let Some((a, b)) = trimmed.split_once('-') else {
+        let port = trimmed.parse::<u16>().ok()?;
+        return Some((port, port));
+    };
 
-    let start = a.parse::<u16>().ok()?;
-    let end = b.parse::<u16>().ok()?;
+    let start = a.trim().parse::<u16>().ok()?;
+    let end = b.trim().parse::<u16>().ok()?;
 
     if start <= end {
         Some((start, end))
@@ -97,14 +99,17 @@ fn parse_range(input: &str) -> Option<(u16, u16)> {
         None
     }
 }
+
 #[cfg(not(tarpaulin_include))]
-/// Parse a comma-separated list of `start-end` ranges into `PortRanges`.
+/// Parse a comma-separated list of ports or `start-end` ranges into `PortRanges`.
 ///
 /// Errors with a helpful message identifying the bad token.
-fn parse_ranges(input: &str) -> Result<PortRanges, String> {
+pub fn parse_ranges(input: &str) -> Result<PortRanges, String> {
     let s = input.trim();
     if s.is_empty() {
-        return Err("empty input: expected one or more comma-separated 'start-end' pairs".into());
+        return Err(
+            "empty input: expected one or more comma-separated ports or 'start-end' pairs".into(),
+        );
     }
 
     let ranges_res: Result<Vec<(u16, u16)>, String> = s
@@ -113,7 +118,7 @@ fn parse_ranges(input: &str) -> Result<PortRanges, String> {
             let t = token.trim();
             parse_range(t).ok_or_else(|| {
                 format!(
-                    "invalid range token `{}` — expected `start-end` with 0 <= start <= end <= 65535",
+                    "invalid range token `{}` — expected `port` or `start-end` with 0 <= start <= end <= 65535",
                     t
                 )
             })
@@ -121,6 +126,14 @@ fn parse_ranges(input: &str) -> Result<PortRanges, String> {
         .collect();
 
     ranges_res.map(PortRanges)
+}
+
+impl std::str::FromStr for PortRanges {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        parse_ranges(s)
+    }
 }
 
 #[derive(Parser, Debug, Clone)]
@@ -145,7 +158,7 @@ pub struct Opts {
     #[arg(short, long, value_delimiter = ',')]
     pub ports: Option<Vec<u16>>,
 
-    /// Ranges of ports as comma-separated start-end pairs. Example: 1-500,1000-2500,4000-7000
+    /// Ranges of ports as comma-separated ports or start-end pairs. Example: 1-22,661-669,8888
     #[arg(short, long, conflicts_with = "ports", value_parser = parse_ranges)]
     pub range: Option<PortRanges>,
 
@@ -204,7 +217,8 @@ pub struct Opts {
     #[arg(long, value_enum, ignore_case = true, default_value = "default")]
     pub scripts: ScriptsRequired,
 
-    /// Use the top 1000 ports.
+    /// Scan the top ports from the config file's `ports` list instead of
+    /// the full range. Explicit `--ports`/`--range` take precedence.
     #[arg(long)]
     pub top: bool,
 
@@ -310,6 +324,7 @@ impl Opts {
             self.merge_required(config);
             self.merge_optional(config);
         }
+        self.apply_top_ports(config);
     }
 
     fn merge_required(&mut self, config: &Config) {
@@ -342,12 +357,41 @@ impl Opts {
             }
         }
 
-        // Only use top ports when the user asks for them
-        if self.top && config.ports.is_some() {
-            self.ports = config.ports.clone();
-        }
-
         merge_optional!(range, resolver, ulimit, exclude_ports, exclude_addresses);
+    }
+
+    /// Applies the config file's port list when `--top` is set.
+    ///
+    /// Explicit `-p/--ports` or `-r/--range` on the command line always win
+    /// over the config file (see #947); `--top` only fills in ports when the
+    /// user did not name any. When `--top` is set but no port list is in
+    /// effect at all (no config file, `--no-config`, or no `ports` list in
+    /// the config), the scan would silently cover a range instead, so warn
+    /// about that instead of pretending the top ports are scanned.
+    fn apply_top_ports(&mut self, config: &Config) {
+        if !self.top || self.cli_args.contains("ports") || self.cli_args.contains("range") {
+            return;
+        }
+        if !self.no_config {
+            if let Some(ports) = &config.ports {
+                self.ports = Some(ports.clone());
+                return;
+            }
+        }
+        if self.ports.is_none() {
+            let fallback = if !self.no_config && config.range.is_some() {
+                "the range from the config file"
+            } else {
+                "the full port range"
+            };
+            crate::warning!(
+                format!(
+                    "--top was set but no `ports` list is configured; scanning {fallback} instead."
+                ),
+                self.greppable,
+                self.accessible
+            );
+        }
     }
 }
 
@@ -827,6 +871,20 @@ mod tests {
     }
 
     #[test]
+    fn parses_mixed_ranges_and_single_ports() {
+        let opts = Opts::parse_from(["rustscan", "-a", "127.0.0.1", "-r", "1-22,661-669,8888"]);
+        let expected = PortRanges(vec![(1, 22), (661, 669), (8888, 8888)]);
+        assert_eq!(opts.range, Some(expected.clone()));
+        assert_eq!(
+            "1-22, 661-669, 8888".parse::<PortRanges>(),
+            Ok(expected.clone())
+        );
+
+        let config: Config = toml::from_str("range = \"1-22,661-669,8888\"").unwrap();
+        assert_eq!(config.range, Some(expected));
+    }
+
+    #[test]
     fn rejects_malformed_ranges() {
         for range in ["", "300-200", "1-100,", "1-2-3", "a-b", "1-70000"] {
             assert!(
@@ -878,5 +936,85 @@ mod tests {
 
         let opts = Opts::parse_from(["rustscan", "-a", "127.0.0.1"]);
         assert_eq!(opts.interval, 0);
+    }
+
+    fn config_with_top_ports() -> Config {
+        toml::from_str("ports = [80, 443, 8080]").unwrap()
+    }
+
+    #[test]
+    fn top_uses_config_ports_when_no_cli_ports_given() {
+        let mut opts = Opts::try_read_from(["rustscan", "-a", "127.0.0.1", "--top"]).unwrap();
+
+        opts.merge(&config_with_top_ports());
+
+        assert_eq!(opts.ports, Some(vec![80, 443, 8080]));
+    }
+
+    #[test]
+    fn top_yields_to_cli_ports() {
+        // Regression test: the config list used to silently override `-p`,
+        // contradicting the CLI-wins rule from #947.
+        let mut opts =
+            Opts::try_read_from(["rustscan", "-a", "127.0.0.1", "--top", "-p", "22,25"]).unwrap();
+
+        opts.merge(&config_with_top_ports());
+
+        assert_eq!(opts.ports, Some(vec![22, 25]));
+    }
+
+    #[test]
+    fn top_yields_to_cli_range() {
+        let mut opts =
+            Opts::try_read_from(["rustscan", "-a", "127.0.0.1", "--top", "-r", "1-100"]).unwrap();
+
+        opts.merge(&config_with_top_ports());
+
+        assert_eq!(opts.ports, None);
+        assert_eq!(opts.range, Some(PortRanges(vec![(1, 100)])));
+    }
+
+    #[test]
+    fn top_without_config_ports_falls_back_to_full_range() {
+        let mut opts = Opts::try_read_from(["rustscan", "-a", "127.0.0.1", "--top"]).unwrap();
+        let config: Config = toml::from_str("batch_size = 100").unwrap();
+
+        opts.merge(&config);
+
+        // Nothing to scan top ports from: the CLI default full range applies.
+        // (A warning is printed; stdout is not asserted here.)
+        assert_eq!(opts.ports, None);
+        assert_eq!(opts.range, Some(PortRanges(vec![(1, 65_535)])));
+    }
+
+    #[test]
+    fn config_ports_ignored_without_top() {
+        let mut opts = Opts::try_read_from(["rustscan", "-a", "127.0.0.1"]).unwrap();
+
+        opts.merge(&config_with_top_ports());
+
+        assert_eq!(opts.ports, None);
+    }
+
+    #[test]
+    fn top_with_no_config_flag_ignores_config_ports() {
+        let mut opts =
+            Opts::try_read_from(["rustscan", "-a", "127.0.0.1", "--top", "--no-config"]).unwrap();
+
+        opts.merge(&config_with_top_ports());
+
+        assert_eq!(opts.ports, None);
+        assert_eq!(opts.range, Some(PortRanges(vec![(1, 65_535)])));
+    }
+
+    #[test]
+    fn top_with_config_range_uses_config_range() {
+        let mut opts = Opts::try_read_from(["rustscan", "-a", "127.0.0.1", "--top"]).unwrap();
+        let config: Config = toml::from_str("range = \"1-100\"").unwrap();
+
+        opts.merge(&config);
+
+        assert_eq!(opts.ports, None);
+        assert_eq!(opts.range, Some(PortRanges(vec![(1, 100)])));
     }
 }
