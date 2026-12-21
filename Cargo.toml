@@ -4,7 +4,6 @@ version = "2.4.1"
 authors = ["Autumn <autumn@skerritt.blog>"]
 edition = "2018"
 description = "Faster Nmap Scanning with Rust"
-homepage = "https://github.com/rustscan/rustscan"
 repository = "https://github.com/rustscan/rustscan"
 license = "GPL-3.0-only"
 keywords = ["port", "scanning", "nmap"]
@@ -24,7 +23,6 @@ colored = "3.1.1"
 tokio = { version = "1.44.2", features = ["rt", "net", "time"] }
 # Only `FuturesUnordered`/`StreamExt` are used; the executor is not needed.
 futures = { version = "0.3", default-features = false, features = ["std"] }
-rlimit = "0.11.0"
 log = "0.4.32"
 env_logger = "0.11.10"
 anstream = "=1.0.0"
@@ -45,6 +43,8 @@ once_cell = "1.21.4"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+# Only used to raise the open-file limit (`ulimit`) on Unix.
+rlimit = "0.12.0"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Networking_WinSock"] }
