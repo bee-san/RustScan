@@ -102,10 +102,6 @@ pub fn init_scripts(opts: &Opts) -> Result<SelectedScripts> {
         let Some(call_format) = &mut script.call_format else {
             continue;
         };
-        #[cfg(windows)]
-        {
-            *call_format = command::use_windows_python(call_format);
-        }
         command::check_program(call_format, &name)?;
         // Everything after `--` goes to the end of the command.
         if !opts.command.is_empty() {
@@ -227,6 +223,9 @@ impl ScriptFolder {
                             "  {name}\n    when: {}\n    command: {command}\n",
                             describe_trigger(script)
                         );
+                        if let Err(error) = command::check_program(command, &name) {
+                            let _ = writeln!(will_run, "    problem: {error}");
+                        }
                         continue;
                     }
                 },

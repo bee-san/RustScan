@@ -75,6 +75,7 @@ impl ScriptFile {
         let script = Self::parse(&String::from_utf8_lossy(&start))?;
         Ok(script.map(|script| Self {
             path: Some(path.to_owned()),
+            call_format: script.call_format.map(command::for_this_system),
             ..script
         }))
     }

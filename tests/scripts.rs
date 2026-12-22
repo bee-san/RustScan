@@ -352,6 +352,10 @@ fn list_explains_the_selection_without_scanning() {
             "c.sh",
             "#!/bin/sh\n#tags = [\"test\"]\n#call_fromat = \"c\"\n",
         )
+        .add_file(
+            "d.sh",
+            "#tags = [\"test\"]\n#call_format = \"not-a-program\"\n",
+        )
         .add_file("notes.txt", "Some notes.\n");
 
     let output = scripts.run(&["--scripts", "list"]);
@@ -361,6 +365,7 @@ fn list_explains_the_selection_without_scanning() {
         "b.sh: it does not have the tag test",
         "c.sh: its header is invalid: ",
         "notes.txt: it has no script header",
+        "problem: The script `d.sh` runs `not-a-program`, which is not installed",
     ] {
         assert!(output.contains(expected), "{}\n{}", expected, output);
     }

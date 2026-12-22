@@ -302,14 +302,15 @@ fn find_program_in(dir: &Path, program: &str) -> Option<PathBuf> {
 }
 
 /// Makes a `call_format` that starts with `python3` or `python` work on
-/// Windows.
+/// Windows. Does nothing on other systems.
 ///
 /// The installer from python.org has no `python3.exe`, and Windows puts a
 /// `python3.exe` and a `python.exe` in `PATH` that only open the Microsoft
 /// Store, so scripts written on Linux would not start.
-#[cfg(windows)]
-pub fn use_windows_python(format: &str) -> String {
-    replace_python(format, find_programs)
+pub fn for_this_system(format: String) -> String {
+    #[cfg(windows)]
+    let format = replace_python(&format, find_programs);
+    format
 }
 
 #[cfg(any(windows, test))]
