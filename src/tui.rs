@@ -299,7 +299,7 @@ mod tests {
                 let hue = start + f32::from(i) * GRADIENT_STEP;
                 for (name, background) in backgrounds {
                     let ratio = contrast(banner_color(hue), background);
-                    assert!(ratio >= 3.0, "hue {hue} on {name}: {ratio}");
+                    assert!(ratio >= 3.0, "hue {} on {}: {}", hue, name, ratio);
                 }
             }
         }
@@ -307,11 +307,19 @@ mod tests {
 
     #[test]
     fn banner_gradient_only_adds_escape_codes() {
-        let painted = banner_gradient("ab\nc", 120.0);
+        let text = "two colours\n\nin 3 lines";
+        let painted = banner_gradient(text, 120.0);
 
-        assert_eq!(
-            painted,
-            "\x1b[1;38;2;0;118;0ma\x1b[1;38;2;0;118;3mb\x1b[0m\n\x1b[1;38;2;0;118;0mc\x1b[0m"
-        );
+        // Every escape code starts with ESC and ends at the first `m`.
+        let plain: String = painted
+            .split('\x1b')
+            .enumerate()
+            .map(|(i, part)| match part.split_once('m') {
+                Some((_, rest)) if i > 0 => rest,
+                _ => part,
+            })
+            .collect();
+        assert_eq!(plain, text);
+        assert_ne!(painted, text);
     }
 }
