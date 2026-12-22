@@ -19,7 +19,7 @@ use std::{
     collections::HashMap,
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr},
-    num::NonZeroU8,
+    num::{NonZeroU8, NonZeroUsize},
     sync::Arc,
     time::Duration,
 };
@@ -114,6 +114,7 @@ pub struct Scanner {
     print_open_ports: bool,
     report_closed: bool,
     interval: Duration,
+    stop_after: Option<NonZeroUsize>,
 }
 
 /// The outcome for a single socket, as returned by [`Scanner::run_with_status`].
@@ -153,6 +154,7 @@ impl Scanner {
             print_open_ports: false,
             report_closed: false,
             interval: Duration::ZERO,
+            stop_after: None,
         }
     }
 
@@ -185,6 +187,14 @@ impl Scanner {
     #[must_use]
     pub fn with_interval(mut self, interval: Duration) -> Self {
         self.interval = interval;
+        self
+    }
+
+    /// Ends the scan as soon as `count` open ports have been found, counted
+    /// over all addresses. Connection attempts still in flight are dropped.
+    #[must_use]
+    pub fn with_stop_after(mut self, count: NonZeroUsize) -> Self {
+        self.stop_after = Some(count);
         self
     }
 
@@ -251,6 +261,9 @@ impl Scanner {
                 let sockets = SocketIterator::new(&self.ips, std::slice::from_ref(port));
                 self.scan_sockets(sockets, &udp_payloads, &mut found_sockets, &mut errors)
                     .await;
+                if self.found_enough(&found_sockets) {
+                    break;
+                }
             }
         }
 
@@ -270,6 +283,8 @@ impl Scanner {
     /// Sockets that finish in the meantime are only noticed once the poll
     /// ends, so their results come late, and if the poll outlasts the timeout
     /// their timers fire before their answers are seen.
+    ///
+    /// Returns early once [`Self::with_stop_after`]'s count is reached.
     async fn scan_sockets(
         &self,
         mut sockets: SocketIterator<'_>,
@@ -294,7 +309,9 @@ impl Scanner {
                 // Poll once without waiting; this starts the new socket.
                 match poll_fn(|cx| Poll::Ready(ftrs.poll_next_unpin(cx))).await {
                     Poll::Ready(Some(result)) => {
-                        self.record(result, found_sockets, errors);
+                        if self.record(result, found_sockets, errors) {
+                            return;
+                        }
                         work += 1;
                     }
                     // Nothing in flight and nothing left to start.
@@ -311,24 +328,47 @@ impl Scanner {
                 // The batch is full (or complete) and every socket in it is
                 // waiting on the network.
                 match ftrs.next().await {
-                    Some(result) => self.record(result, found_sockets, errors),
+                    Some(result) => {
+                        if self.record(result, found_sockets, errors) {
+                            return;
+                        }
+                    }
                     None => return,
                 }
             }
         }
     }
 
-    /// Records the outcome of one socket.
+    /// Records the outcome of one socket. Returns whether the scan can stop
+    /// because it has found enough open ports.
     fn record(
         &self,
         result: io::Result<PortStatus>,
         found_sockets: &mut Vec<PortStatus>,
         errors: &mut ScanErrors,
-    ) {
+    ) -> bool {
         match result {
-            Ok(status) => found_sockets.push(status),
-            Err(error) => errors.record(error),
+            Ok(status) => {
+                found_sockets.push(status);
+                // Only an open port can complete the count.
+                matches!(status, PortStatus::Open(_)) && self.found_enough(found_sockets)
+            }
+            Err(error) => {
+                errors.record(error);
+                false
+            }
         }
+    }
+
+    /// Whether `found_sockets` has the number of open ports asked for with
+    /// [`Self::with_stop_after`]. Never true without it.
+    fn found_enough(&self, found_sockets: &[PortStatus]) -> bool {
+        self.stop_after.is_some_and(|count| {
+            let open = found_sockets
+                .iter()
+                .filter(|status| matches!(status, PortStatus::Open(_)));
+            open.count() >= count.get()
+        })
     }
 
     /// Given a socket, scan it self.tries times.
@@ -690,6 +730,27 @@ mod tests {
         let scanner = test_scanner().with_interval(Duration::from_millis(250));
 
         assert_eq!(scanner.interval, Duration::from_millis(250));
+    }
+
+    #[test]
+    fn stop_after_counts_open_ports_only() {
+        let socket = SocketAddr::from(([127, 0, 0, 1], 80));
+        let scanner = test_scanner().with_stop_after(NonZeroUsize::new(2).unwrap());
+        let mut found = Vec::new();
+        let mut errors = ScanErrors::new(false, 0);
+        let mut record = |result| scanner.record(result, &mut found, &mut errors);
+
+        assert!(!record(Ok(PortStatus::Open(socket))));
+        assert!(!record(Ok(PortStatus::Closed(socket))));
+        assert!(!record(Err(timed_out())));
+        assert!(record(Ok(PortStatus::Open(socket))));
+    }
+
+    #[test]
+    fn scans_do_not_stop_early_by_default() {
+        let socket = SocketAddr::from(([127, 0, 0, 1], 80));
+
+        assert!(!test_scanner().found_enough(&[PortStatus::Open(socket); 10]));
     }
 
     /// Embedders may spawn the scan on a multi-threaded runtime, which needs
