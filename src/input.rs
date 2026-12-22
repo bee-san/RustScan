@@ -2,6 +2,8 @@
 use clap::parser::ValueSource;
 use clap::{CommandFactory, FromArgMatches, Parser, ValueEnum};
 use serde_derive::Deserialize;
+
+use crate::scanner::ProxyUrl;
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs;
@@ -10,6 +12,10 @@ use std::path::PathBuf;
 
 const LOWEST_PORT_NUMBER: u16 = 1;
 const TOP_PORT_NUMBER: u16 = 65535;
+
+/// The default batch size with `--proxy`. Many proxies can't keep thousands of
+/// connections open, and the ports they drop would be missing from the result.
+const PROXY_BATCH_SIZE: usize = 250;
 
 /// Represents the strategy in which the port scanning will run.
 ///   - Serial will run from start to end, for example 1 to 1_000.
@@ -258,6 +264,13 @@ pub struct Opts {
     #[arg(long, value_name = "COUNT")]
     pub stop_after: Option<NonZeroUsize>,
 
+    /// Connect through a SOCKS5 proxy: socks5://[user:password@]host[:port].
+    /// Host names are still looked up by this computer. Scripts and Nmap don't
+    /// use the proxy, so they are skipped unless you pass --scripts. The
+    /// default batch size is 250 with a proxy.
+    #[arg(long, value_name = "URL")]
+    pub proxy: Option<ProxyUrl>,
+
     /// Ids of the options given explicitly on the command line. The
     /// configuration file never overrides these (see [`Opts::merge`]).
     #[arg(skip)]
@@ -322,6 +335,18 @@ impl Opts {
         Ok(())
     }
 
+    /// Checks that the other options work with `--proxy`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for UDP scans, which can't use the proxy.
+    pub fn validate_proxy(&self) -> Result<(), String> {
+        if self.proxy.is_some() && self.udp {
+            return Err("UDP scans can't use a proxy. Remove --proxy or --udp.".to_owned());
+        }
+        Ok(())
+    }
+
     /// Reads the command line arguments into an Opts struct and merge
     /// values found within the user configuration file. Options given on the
     /// command line take precedence over the configuration file.
@@ -331,6 +356,7 @@ impl Opts {
             self.merge_optional(config);
         }
         self.apply_top_ports(config);
+        self.apply_proxy_defaults(config);
     }
 
     fn merge_required(&mut self, config: &Config) {
@@ -369,8 +395,35 @@ impl Opts {
             ulimit,
             exclude_ports,
             exclude_addresses,
-            stop_after
+            stop_after,
+            proxy
         );
+    }
+
+    /// Changes the defaults that don't suit a scan through a proxy: the batch
+    /// size, and scripts, which would connect to the target directly.
+    fn apply_proxy_defaults(&mut self, config: &Config) {
+        if self.proxy.is_none() {
+            return;
+        }
+
+        let batch_size_in_config = !self.no_config && config.batch_size.is_some();
+        if !self.cli_args.contains("batch_size") && !batch_size_in_config {
+            self.batch_size = PROXY_BATCH_SIZE;
+        }
+
+        // Greppable mode never runs scripts.
+        if self.greppable || self.scripts == ScriptsRequired::None {
+            return;
+        }
+        let message = if self.cli_args.contains("scripts") {
+            "Scripts and Nmap connect to the target directly, not through the proxy."
+        } else {
+            self.scripts = ScriptsRequired::None;
+            "Skipping scripts and Nmap, because they would connect to the target directly instead \
+             of through the proxy. Add '--scripts default' to run them anyway."
+        };
+        crate::warning!(message, self.greppable, self.accessible);
     }
 
     /// Applies the config file's port list when `--top` is set.
@@ -434,6 +487,7 @@ impl Default for Opts {
             closed: false,
             interval: 0,
             stop_after: None,
+            proxy: None,
             cli_args: HashSet::new(),
         }
     }
@@ -465,6 +519,7 @@ pub struct Config {
     closed: Option<bool>,
     interval: Option<u64>,
     stop_after: Option<NonZeroUsize>,
+    proxy: Option<ProxyUrl>,
 }
 
 #[cfg(not(tarpaulin_include))]
@@ -485,6 +540,7 @@ impl Config {
     /// closed = false
     /// interval = 0
     /// stop_after = 1
+    /// proxy = "socks5://127.0.0.1:1080"
     ///
     pub fn read(custom_config_path: Option<PathBuf>) -> Self {
         let mut content = String::new();
@@ -587,6 +643,7 @@ mod tests {
                 closed: Some(false),
                 interval: None,
                 stop_after: None,
+                proxy: None,
             }
         }
     }
@@ -981,6 +1038,62 @@ mod tests {
             Opts::try_read_from(["rustscan", "-a", "127.0.0.1", "--stop-after", "1"]).unwrap();
         opts.merge(&config);
         assert_eq!(opts.stop_after, NonZeroUsize::new(1));
+    }
+
+    /// Parses `args` after `rustscan -a 127.0.0.1` and merges `config`.
+    fn merged(args: &[&str], config: &str) -> Opts {
+        let args = ["rustscan", "-a", "127.0.0.1"].iter().chain(args);
+        let mut opts = Opts::try_read_from(args).unwrap();
+        opts.merge(&toml::from_str(config).unwrap());
+        opts
+    }
+
+    #[test]
+    fn proxy_changes_the_default_batch_size_and_scripts() {
+        for (args, config) in [
+            (vec!["--proxy", "socks5://127.0.0.1"], "scripts = 'custom'"),
+            (vec![], "proxy = 'socks5://127.0.0.1'"),
+        ] {
+            let opts = merged(&args, config);
+
+            assert!(opts.proxy.is_some());
+            assert_eq!(opts.batch_size, 250);
+            assert_eq!(opts.scripts, ScriptsRequired::None);
+        }
+
+        let opts = merged(&[], "");
+        assert_eq!(opts.batch_size, 4_500);
+        assert_eq!(opts.scripts, ScriptsRequired::Default);
+    }
+
+    #[test]
+    fn proxy_keeps_explicit_batch_size_and_scripts() {
+        let proxy = ["--proxy", "socks5://127.0.0.1"];
+
+        let opts = merged(&[&proxy[..], &["-b", "4500"]].concat(), "");
+        assert_eq!(opts.batch_size, 4_500);
+
+        let opts = merged(&proxy, "batch_size = 1000");
+        assert_eq!(opts.batch_size, 1_000);
+
+        let opts = merged(&[&proxy[..], &["--scripts", "default"]].concat(), "");
+        assert_eq!(opts.scripts, ScriptsRequired::Default);
+    }
+
+    #[test]
+    fn proxy_rejects_udp_scans() {
+        let proxy = ["--proxy", "socks5://127.0.0.1"];
+
+        assert!(merged(&proxy, "").validate_proxy().is_ok());
+        assert!(merged(&["--udp"], "").validate_proxy().is_ok());
+        assert!(merged(&proxy, "udp = true").validate_proxy().is_err());
+    }
+
+    #[test]
+    fn invalid_proxies_are_rejected() {
+        let args = ["rustscan", "-a", "127.0.0.1", "--proxy", "http://127.0.0.1"];
+        assert!(Opts::try_read_from(args).is_err());
+        assert!(toml::from_str::<Config>("proxy = 'http://127.0.0.1'").is_err());
     }
 
     fn config_with_top_ports() -> Config {

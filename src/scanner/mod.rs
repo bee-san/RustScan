@@ -10,6 +10,9 @@ use socket_iterator::SocketIterator;
 mod errors;
 use errors::{diagnostic_error, is_descriptor_exhaustion, ScanErrors};
 
+mod proxy;
+pub use proxy::{Proxy, ProxyUrl};
+
 use colored::Colorize;
 use futures::stream::{FuturesUnordered, StreamExt};
 use std::collections::BTreeMap;
@@ -115,6 +118,7 @@ pub struct Scanner {
     report_closed: bool,
     interval: Duration,
     stop_after: Option<NonZeroUsize>,
+    proxy: Option<Proxy>,
 }
 
 /// The outcome for a single socket, as returned by [`Scanner::run_with_status`].
@@ -155,6 +159,7 @@ impl Scanner {
             report_closed: false,
             interval: Duration::ZERO,
             stop_after: None,
+            proxy: None,
         }
     }
 
@@ -195,6 +200,16 @@ impl Scanner {
     #[must_use]
     pub fn with_stop_after(mut self, count: NonZeroUsize) -> Self {
         self.stop_after = Some(count);
+        self
+    }
+
+    /// Connects to the targets through a SOCKS5 proxy instead of directly.
+    ///
+    /// The timeout then covers connecting to the proxy as well. UDP scans
+    /// don't use the proxy.
+    #[must_use]
+    pub fn with_proxy(mut self, proxy: Proxy) -> Self {
+        self.proxy = Some(proxy);
         self
     }
 
@@ -469,7 +484,14 @@ impl Scanner {
     /// ```
     ///
     async fn connect(&self, socket: SocketAddr) -> io::Result<TcpStream> {
-        timeout(self.timeout, TcpStream::connect(socket))
+        let connect = async {
+            match &self.proxy {
+                // Boxed to keep the state of direct connections small.
+                Some(proxy) => Box::pin(proxy.connect(socket)).await,
+                None => TcpStream::connect(socket).await,
+            }
+        };
+        timeout(self.timeout, connect)
             .await
             .unwrap_or_else(|_elapsed| Err(timed_out()))
     }
