@@ -2,13 +2,13 @@
 use clap::parser::ValueSource;
 use clap::{CommandFactory, FromArgMatches, Parser, ValueEnum};
 use serde_derive::Deserialize;
-
-use crate::scanner::ProxyUrl;
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs;
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
+
+use crate::scanner::ProxyUrl;
 
 const LOWEST_PORT_NUMBER: u16 = 1;
 const TOP_PORT_NUMBER: u16 = 65535;
@@ -267,7 +267,8 @@ pub struct Opts {
     /// Connect through a SOCKS5 proxy: socks5://[user:password@]host[:port].
     /// Host names are still looked up by this computer. Scripts and Nmap don't
     /// use the proxy, so they are skipped unless you pass --scripts. The
-    /// default batch size is 250 with a proxy.
+    /// default batch size is 250 with a proxy. Slow proxies, such as Tor, need
+    /// a higher --timeout.
     #[arg(long, value_name = "URL")]
     pub proxy: Option<ProxyUrl>,
 
