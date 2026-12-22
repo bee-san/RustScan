@@ -472,7 +472,6 @@ fn run_example(name: &str, listener: TcpListener, port: &str) -> String {
         .unwrap();
     let example = example
         .replace(services, &format!("#port = {port}"))
-        .replace("{{service}}", "http")
         .replace("\"example\"]", "\"test\"]");
     let scripts = Scripts::new(name).add_file(name, &example);
 
@@ -493,7 +492,7 @@ fn python_example_prints_the_title_of_a_page() {
 
     let output = run_example("http_title.py", listener, &port);
 
-    assert_eq!(output, format!("http://127.0.0.1:{port}/ 404 'R&D'"));
+    assert_eq!(output, format!("127.0.0.1 port {port}: 404 'R&D'"));
 }
 
 #[test]

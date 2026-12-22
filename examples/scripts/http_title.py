@@ -1,36 +1,25 @@
 #!/usr/bin/env python3
 #tags = ["http", "example"]
-#services = ["http", "https"]
-#call_format = "python3 {{script}} {{hostname}} {{each_port}} {{service}}"
+#services = ["http"]
+#call_format = "python3 {{script}} {{hostname}} {{each_port}}"
 #timeout = 15
 
 """Prints the status and the title of a web page."""
 
 import html
+import http.client
 import re
-import ssl
 import sys
-import urllib.error
-import urllib.request
 
-host, port, service = sys.argv[1:]
-if ":" in host:  # An IPv6 address.
-    host = f"[{host}]"
-url = f"{service}://{host}:{port}/"
-
-# Report on servers with a self-signed certificate too.
-context = ssl.create_default_context()
-context.check_hostname = False
-context.verify_mode = ssl.CERT_NONE
-
+host, port = sys.argv[1:]
+connection = http.client.HTTPConnection(host, int(port), timeout=10)
 try:
-    response = urllib.request.urlopen(url, timeout=10, context=context)
-except urllib.error.HTTPError as error:
-    response = error
-except OSError as error:
-    sys.exit(f"{url}: {error}")
+    connection.request("GET", "/")
+    response = connection.getresponse()
+    page = response.read(100_000).decode("utf-8", "replace")
+except (OSError, http.client.HTTPException) as error:
+    sys.exit(f"{host} port {port}: {error!r}")
 
-page = response.read(100_000).decode("utf-8", "replace")
-title = re.search(r"<title[^>]*>(.*?)</title>", page, re.IGNORECASE | re.DOTALL)
+title = re.search(r"<title[^>]*>([^<]*)", page, re.IGNORECASE)
 title = html.unescape(title.group(1)).strip() if title else "no title"
-print(f"{url} {response.status} {ascii(title)}")
+print(f"{host} port {port}: {response.status} {ascii(title)}")

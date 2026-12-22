@@ -176,12 +176,12 @@ rustscan -a 192.0.2.7 --scripts custom --scripts-output json | jq .
   "scripts": [
     {
       "script": "http_title.py",
-      "command": "python3 /home/you/.rustscan_scripts/http_title.py 192.0.2.7 80 http",
+      "command": "python3 /home/you/.rustscan_scripts/http_title.py 192.0.2.7 80",
       "ports": [80],
       "exit_code": 0,
       "timed_out": false,
       "duration_ms": 127,
-      "stdout": "http://192.0.2.7:80/ 200 'Welcome'\n",
+      "stdout": "192.0.2.7 port 80: 200 'Welcome'\n",
       "stderr": "",
       "error": null
     }
@@ -265,8 +265,8 @@ Selected: scripts with the tag example
 
 Will run with --scripts custom:
   http_title.py
-    when: open: http (port 80,8000,8008,8080,8888) or https (port 443,8443)
-    command: python3 {{script}} {{hostname}} {{each_port}} {{service}}
+    when: open: http (port 80,8000,8008,8080,8888)
+    command: python3 {{script}} {{hostname}} {{each_port}}
 
 Will not run:
   hello.sh: it does not have the tag example
