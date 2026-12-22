@@ -77,7 +77,10 @@ fn binary_names_the_invalid_port() {
             assert_eq!(output.status.code(), Some(2), "{flag} {bad}: {stderr}");
             assert!(
                 stderr.contains(&format!("invalid port or range `{bad}`")),
-                "{flag} {bad}: {stderr}"
+                "{} {}: {}",
+                flag,
+                bad,
+                stderr
             );
         }
     }

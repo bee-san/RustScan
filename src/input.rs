@@ -986,7 +986,9 @@ mod tests {
             for flag in ["-r", "-p", "-e"] {
                 assert!(
                     Opts::try_read_from(["rustscan", "-a", "127.0.0.1", flag, range]).is_err(),
-                    "{flag} {range:?} should be rejected"
+                    "{} {:?} should be rejected",
+                    flag,
+                    range
                 );
             }
         }
@@ -1070,7 +1072,8 @@ mod tests {
         ] {
             assert!(
                 toml::from_str::<Config>(&format!("ports = {value}")).is_err(),
-                "{value} should be rejected"
+                "{} should be rejected",
+                value
             );
         }
     }
