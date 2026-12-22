@@ -2,7 +2,7 @@
 use crate::generated::get_parsed_data;
 use crate::port_strategy::PortStrategy;
 use crate::tui::{colors_enabled, println_safe};
-use log::debug;
+use log::{debug, error};
 
 mod socket_iterator;
 use socket_iterator::SocketIterator;
@@ -12,6 +12,12 @@ use errors::{diagnostic_error, is_descriptor_exhaustion, ScanErrors};
 
 mod proxy;
 pub use proxy::{Proxy, ProxyUrl};
+
+#[cfg_attr(not(target_os = "linux"), path = "syn_unsupported.rs")]
+mod syn;
+pub use syn::check_syn_scan;
+#[cfg(target_os = "linux")]
+mod packet_ring;
 
 use colored::Colorize;
 use futures::stream::{FuturesUnordered, StreamExt};
@@ -119,6 +125,7 @@ pub struct Scanner {
     interval: Duration,
     stop_after: Option<NonZeroUsize>,
     proxy: Option<Proxy>,
+    syn: bool,
 }
 
 /// The outcome for a single socket, as returned by [`Scanner::run_with_status`].
@@ -160,6 +167,7 @@ impl Scanner {
             interval: Duration::ZERO,
             stop_after: None,
             proxy: None,
+            syn: false,
         }
     }
 
@@ -213,6 +221,19 @@ impl Scanner {
         self
     }
 
+    /// Scans TCP ports with SYN probes (a "half-open" scan) instead of
+    /// connecting to them. UDP scans and scans through a proxy ignore this.
+    ///
+    /// This needs Linux and permission to open raw sockets. The scanner runs
+    /// a connect scan when they are not available; call [`check_syn_scan`]
+    /// first to find out. A SYN scan uses no file descriptor per port, so
+    /// `batch_size` need not stay below the open file limit.
+    #[must_use]
+    pub fn with_syn_scan(mut self) -> Self {
+        self.syn = true;
+        self
+    }
+
     /// Runs scan_range with chunk sizes
     /// If you want to run RustScan normally, this is the entry point used
     /// Returns all open sockets.
@@ -261,6 +282,15 @@ impl Scanner {
             ports.len(),
             (self.ips.len() * ports.len()),
             self.interval);
+
+        // SYN probes cannot be sent through a proxy, and must not bypass it.
+        if self.syn && !self.udp && self.proxy.is_none() {
+            // Boxed, to keep the future of the other scans small.
+            match Box::pin(self.syn_scan(&ports)).await {
+                Ok(found) => return found,
+                Err(e) => error!("No SYN scan possible, running a connect scan instead: {e}"),
+            }
+        }
 
         if self.interval.is_zero() {
             let sockets = SocketIterator::new(&self.ips, &ports);
@@ -740,6 +770,12 @@ mod tests {
     #[test]
     fn closed_port_reporting_is_opt_in() {
         assert!(test_scanner().with_closed_ports().report_closed);
+    }
+
+    #[test]
+    fn syn_scan_is_opt_in() {
+        assert!(!test_scanner().syn);
+        assert!(test_scanner().with_syn_scan().syn);
     }
 
     #[test]
