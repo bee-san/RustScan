@@ -194,6 +194,10 @@ jobs:
         uses: actions/download-artifact@v8
         with:
           merge-multiple: true
+      - name: Write SHA256SUMS
+        run: |
+          sha256sum -- *.deb *.tar.gz *.zip > SHA256SUMS
+          cat SHA256SUMS
       - name: Publish artifacts to GitHub release
         uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
         with:
@@ -203,3 +207,4 @@ jobs:
             *.sha256
             *.tar.gz
             *.zip
+            SHA256SUMS

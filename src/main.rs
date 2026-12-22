@@ -111,6 +111,9 @@ fn main() {
     if opts.interval > 0 {
         scanner = scanner.with_interval(Duration::from_millis(opts.interval));
     }
+    if let Some(count) = opts.stop_after {
+        scanner = scanner.with_stop_after(count);
+    }
     if syn_scan {
         scanner = scanner.with_syn_scan();
     }

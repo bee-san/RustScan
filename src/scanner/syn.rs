@@ -86,6 +86,9 @@ impl Scanner {
             let targets = SocketIterator::new(&ips, ports);
             self.probe(targets, &mut sockets, &mut found, &mut errors)
                 .await;
+            if self.found_enough(&found) {
+                break;
+            }
         }
 
         debug!("Typical SYN scan errors {:?}", errors.messages());
@@ -96,7 +99,8 @@ impl Scanner {
     /// Probes every target, keeping at most `batch_size` of them unanswered.
     ///
     /// Like `scan_sockets`, it works in rounds of [`WORK_PER_TURN`] packets,
-    /// so that answers are read while a large batch is still being sent.
+    /// so that answers are read while a large batch is still being sent. It
+    /// returns early once `with_stop_after`'s count is reached.
     async fn probe(
         &self,
         mut targets: SocketIterator<'_>,
@@ -118,7 +122,9 @@ impl Scanner {
                 }
                 if open {
                     self.fmt_ports(target);
-                    self.record(Ok(PortStatus::Open(target)), found, errors);
+                    if self.record(Ok(PortStatus::Open(target)), found, errors) {
+                        return;
+                    }
                 } else if self.report_closed {
                     self.fmt_closed_port(target);
                     self.record(Ok(PortStatus::Closed(target)), found, errors);
