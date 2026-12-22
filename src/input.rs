@@ -5,6 +5,7 @@ use serde_derive::Deserialize;
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs;
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 
 const LOWEST_PORT_NUMBER: u16 = 1;
@@ -252,6 +253,11 @@ pub struct Opts {
     #[arg(long, default_value = "0", value_name = "MS")]
     pub interval: u64,
 
+    /// Stop scanning as soon as this many open ports have been found, counted
+    /// over all addresses. Example: '--stop-after 1' for the first open port.
+    #[arg(long, value_name = "COUNT")]
+    pub stop_after: Option<NonZeroUsize>,
+
     /// Ids of the options given explicitly on the command line. The
     /// configuration file never overrides these (see [`Opts::merge`]).
     #[arg(skip)]
@@ -357,7 +363,14 @@ impl Opts {
             }
         }
 
-        merge_optional!(range, resolver, ulimit, exclude_ports, exclude_addresses);
+        merge_optional!(
+            range,
+            resolver,
+            ulimit,
+            exclude_ports,
+            exclude_addresses,
+            stop_after
+        );
     }
 
     /// Applies the config file's port list when `--top` is set.
@@ -420,6 +433,7 @@ impl Default for Opts {
             udp: false,
             closed: false,
             interval: 0,
+            stop_after: None,
             cli_args: HashSet::new(),
         }
     }
@@ -450,6 +464,7 @@ pub struct Config {
     no_banner: Option<bool>,
     closed: Option<bool>,
     interval: Option<u64>,
+    stop_after: Option<NonZeroUsize>,
 }
 
 #[cfg(not(tarpaulin_include))]
@@ -469,6 +484,7 @@ impl Config {
     /// udp = false
     /// closed = false
     /// interval = 0
+    /// stop_after = 1
     ///
     pub fn read(custom_config_path: Option<PathBuf>) -> Self {
         let mut content = String::new();
@@ -544,6 +560,7 @@ mod tests {
     use clap::{CommandFactory, Parser};
     use parameterized::parameterized;
     use std::collections::HashSet;
+    use std::num::NonZeroUsize;
 
     use super::{Config, Opts, PortRanges, ScanOrder, ScriptsRequired};
 
@@ -569,6 +586,7 @@ mod tests {
                 no_banner: None,
                 closed: Some(false),
                 interval: None,
+                stop_after: None,
             }
         }
     }
@@ -936,6 +954,33 @@ mod tests {
 
         let opts = Opts::parse_from(["rustscan", "-a", "127.0.0.1"]);
         assert_eq!(opts.interval, 0);
+    }
+
+    #[test]
+    fn parses_stop_after() {
+        let opts = Opts::parse_from(["rustscan", "-a", "127.0.0.1", "--stop-after", "3"]);
+        assert_eq!(opts.stop_after, NonZeroUsize::new(3));
+
+        let opts = Opts::parse_from(["rustscan", "-a", "127.0.0.1"]);
+        assert_eq!(opts.stop_after, None);
+
+        assert!(
+            Opts::try_parse_from(["rustscan", "-a", "127.0.0.1", "--stop-after", "0"]).is_err()
+        );
+    }
+
+    #[test]
+    fn stop_after_can_be_set_in_the_config_file() {
+        let config: Config = toml::from_str("stop_after = 2").unwrap();
+
+        let mut opts = Opts::try_read_from(["rustscan", "-a", "127.0.0.1"]).unwrap();
+        opts.merge(&config);
+        assert_eq!(opts.stop_after, NonZeroUsize::new(2));
+
+        let mut opts =
+            Opts::try_read_from(["rustscan", "-a", "127.0.0.1", "--stop-after", "1"]).unwrap();
+        opts.merge(&config);
+        assert_eq!(opts.stop_after, NonZeroUsize::new(1));
     }
 
     fn config_with_top_ports() -> Config {
