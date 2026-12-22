@@ -68,10 +68,10 @@ const GRADIENT_STEP: f32 = 1.5;
 /// Relative luminance of every banner colour, on the WCAG scale from 0
 /// (black) to 1 (white).
 ///
-/// 0.18 has the same contrast (about 4.6:1) against black and white, so the
-/// banner can be read on dark and light terminals without having to know which
-/// one it is printed on.
-const BANNER_LUMINANCE: f32 = 0.18;
+/// At 0.25 the contrast is 6:1 on black and 3.5:1 on white, so the banner can
+/// be read on dark and light terminals without having to know which one it is
+/// printed on. It leans towards dark ones because they are more common.
+const BANNER_LUMINANCE: f32 = 0.25;
 
 /// Paints each line of `text` in bold with a gradient that starts at
 /// `start_hue` (in degrees), in colours that are readable on both dark and
