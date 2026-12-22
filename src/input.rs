@@ -1,6 +1,7 @@
 //! Provides a means to read, parse and hold configuration options for scans.
 use clap::parser::ValueSource;
-use clap::{CommandFactory, FromArgMatches, Parser, ValueEnum};
+use clap::{ArgAction, ArgMatches, CommandFactory, FromArgMatches, Parser, ValueEnum};
+use itertools::Itertools;
 use serde_derive::Deserialize;
 use std::collections::HashSet;
 use std::ffi::OsString;
@@ -36,9 +37,35 @@ pub enum ScriptsRequired {
 /// The port ranges to scan, as inclusive `(start, end)` pairs.
 ///
 /// Parsed from `-r/--range` (e.g. `1-500,1000-2500`) and from the `range`
-/// key of the configuration file.
+/// key of the configuration file. Library users can parse the same format:
+///
+/// ```
+/// use rustscan::input::{PortRanges, ScanOrder};
+/// use rustscan::port_strategy::PortStrategy;
+///
+/// let ranges: PortRanges = "1-3,661-662,8888".parse().unwrap();
+/// let strategy = PortStrategy::pick(&Some(ranges), None, ScanOrder::Serial);
+/// assert_eq!(strategy.order(), [1, 2, 3, 661, 662, 8888]);
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PortRanges(pub Vec<(u16, u16)>);
+
+impl PortRanges {
+    /// Every port in the ranges, in the order given and without duplicates.
+    pub fn ports(&self) -> Vec<u16> {
+        self.0
+            .iter()
+            .flat_map(|&(start, end)| start..=end)
+            .unique()
+            .collect()
+    }
+}
+
+/// The ports named by one `-p/--ports` or `-e/--exclude-ports` value.
+///
+/// clap's derive reads a field spelled `Option<Vec<u16>>` as one value per
+/// port. The alias makes it one value per list, so `1-22,80` can name many.
+type PortList = Vec<u16>;
 
 /// Accepted spellings of `range` in the configuration file.
 #[derive(Deserialize)]
@@ -69,9 +96,12 @@ impl<'de> serde::Deserialize<'de> for PortRanges {
         if pairs.is_empty() {
             return Err(serde::de::Error::custom("expected at least one port range"));
         }
-        if let Some(&(start, end)) = pairs.iter().find(|&&(start, end)| start > end) {
+        if let Some(&(start, end)) = pairs
+            .iter()
+            .find(|&&(start, end)| start < LOWEST_PORT_NUMBER || start > end)
+        {
             return Err(serde::de::Error::custom(format!(
-                "invalid port range {start}-{end}: start must not be greater than end"
+                "invalid port range {start}-{end}: expected 1 <= start <= end <= 65535"
             )));
         }
 
@@ -79,21 +109,59 @@ impl<'de> serde::Deserialize<'de> for PortRanges {
     }
 }
 
+/// Accepted spellings of `ports` and `exclude_ports` in the configuration file.
+#[derive(Deserialize)]
+#[serde(
+    untagged,
+    expecting = "expected ports such as `[80, \"8000-8090\"]` or `\"80,8000-8090\"`"
+)]
+enum PortListConfig {
+    /// `ports = "80,8000-8090"`: the same syntax as `--ports`.
+    Text(String),
+    /// `ports = [80, 443]` or `ports = [80, "8000-8090"]`.
+    List(Vec<PortListItem>),
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum PortListItem {
+    Port(i64),
+    Text(String),
+}
+
+fn deserialize_ports<'de, D>(deserializer: D) -> Result<Option<Vec<u16>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let text = match serde::Deserialize::deserialize(deserializer)? {
+        PortListConfig::Text(text) => text,
+        PortListConfig::List(items) if items.is_empty() => return Ok(Some(Vec::new())),
+        PortListConfig::List(items) => items
+            .into_iter()
+            .map(|item| match item {
+                PortListItem::Port(port) => port.to_string(),
+                PortListItem::Text(text) => text,
+            })
+            .join(","),
+    };
+
+    parse_ports(&text)
+        .map(Some)
+        .map_err(serde::de::Error::custom)
+}
+
 #[cfg(not(tarpaulin_include))]
 /// Parse a single port (`"8888"`) or `start-end` token (e.g. `"100-200"`) into `(start, end)`.
 /// Returns `None` when the token is malformed, cannot be parsed as `u16`,
-/// or `start > end`.
+/// contains port 0, or `start > end`.
 fn parse_range(input: &str) -> Option<(u16, u16)> {
     let trimmed = input.trim();
-    let Some((a, b)) = trimmed.split_once('-') else {
-        let port = trimmed.parse::<u16>().ok()?;
-        return Some((port, port));
-    };
+    let (a, b) = trimmed.split_once('-').unwrap_or((trimmed, trimmed));
 
     let start = a.trim().parse::<u16>().ok()?;
     let end = b.trim().parse::<u16>().ok()?;
 
-    if start <= end {
+    if LOWEST_PORT_NUMBER <= start && start <= end {
         Some((start, end))
     } else {
         None
@@ -118,7 +186,7 @@ pub fn parse_ranges(input: &str) -> Result<PortRanges, String> {
             let t = token.trim();
             parse_range(t).ok_or_else(|| {
                 format!(
-                    "invalid range token `{}` — expected `port` or `start-end` with 0 <= start <= end <= 65535",
+                    "invalid port or range `{}`: expected `port` or `start-end` with 1 <= start <= end <= 65535",
                     t
                 )
             })
@@ -126,6 +194,14 @@ pub fn parse_ranges(input: &str) -> Result<PortRanges, String> {
         .collect();
 
     ranges_res.map(PortRanges)
+}
+
+/// Parse a comma-separated list of ports or `start-end` ranges into the ports
+/// it names, in the order given and without duplicates.
+///
+/// Errors with a helpful message identifying the bad token.
+pub fn parse_ports(input: &str) -> Result<Vec<u16>, String> {
+    parse_ranges(input).map(|ranges| ranges.ports())
 }
 
 impl std::str::FromStr for PortRanges {
@@ -154,9 +230,9 @@ pub struct Opts {
     #[arg(short, long, value_delimiter = ',')]
     pub addresses: Vec<String>,
 
-    /// A list of comma separated ports to be scanned. Example: 80,443,8080.
-    #[arg(short, long, value_delimiter = ',')]
-    pub ports: Option<Vec<u16>>,
+    /// Ports to be scanned, as comma-separated ports or start-end ranges. Example: 1-22,80,443,8000-8090
+    #[arg(short, long, value_parser = parse_ports)]
+    pub ports: Option<PortList>,
 
     /// Ranges of ports as comma-separated ports or start-end pairs. Example: 1-22,661-669,8888
     #[arg(short, long, conflicts_with = "ports", value_parser = parse_ranges)]
@@ -230,9 +306,9 @@ pub struct Opts {
     #[arg(last = true)]
     pub command: Vec<String>,
 
-    /// A list of comma separated ports to be excluded from scanning. Example: 80,443,8080.
-    #[arg(short, long, value_delimiter = ',')]
-    pub exclude_ports: Option<Vec<u16>>,
+    /// Ports to be excluded from scanning, in the same format as --ports. Example: 80,443,8000-8090
+    #[arg(short, long, value_parser = parse_ports)]
+    pub exclude_ports: Option<PortList>,
 
     /// A list of comma separated CIDRs, IPs, or hosts to be excluded from scanning.
     #[arg(short = 'x', long = "exclude-addresses", value_delimiter = ',')]
@@ -271,7 +347,10 @@ impl Opts {
         I: IntoIterator<Item = T>,
         T: Into<OsString> + Clone,
     {
-        let mut command = Self::command();
+        // `-p 22 -p 80-90` adds up, like repeated options always have.
+        let mut command = Self::command()
+            .mut_arg("ports", |arg| arg.action(ArgAction::Append))
+            .mut_arg("exclude_ports", |arg| arg.action(ArgAction::Append));
         let mut matches = command.try_get_matches_from_mut(args)?;
 
         // clap fills in default values, so the parsed struct alone cannot
@@ -284,9 +363,14 @@ impl Opts {
             .map(str::to_owned)
             .collect();
 
+        let ports = remove_port_lists(&mut matches, "ports");
+        let exclude_ports = remove_port_lists(&mut matches, "exclude_ports");
+
         let mut opts =
             Self::from_arg_matches_mut(&mut matches).map_err(|e| e.format(&mut command))?;
         opts.cli_args = cli_args;
+        opts.ports = ports;
+        opts.exclude_ports = exclude_ports;
 
         if opts.ports.is_none() && opts.range.is_none() {
             opts.range = Some(PortRanges(vec![(LOWEST_PORT_NUMBER, TOP_PORT_NUMBER)]));
@@ -395,6 +479,13 @@ impl Opts {
     }
 }
 
+/// Takes every value of the port list option `id` and joins them into one list
+/// without duplicates.
+fn remove_port_lists(matches: &mut ArgMatches, id: &str) -> Option<PortList> {
+    let lists = matches.remove_many::<PortList>(id)?;
+    Some(lists.flatten().unique().collect())
+}
+
 impl Default for Opts {
     fn default() -> Self {
         Self {
@@ -432,6 +523,7 @@ impl Default for Opts {
 #[derive(Debug, Deserialize)]
 pub struct Config {
     addresses: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "deserialize_ports")]
     ports: Option<Vec<u16>>,
     range: Option<PortRanges>,
     greppable: Option<bool>,
@@ -444,6 +536,7 @@ pub struct Config {
     scan_order: Option<ScanOrder>,
     command: Option<Vec<String>>,
     scripts: Option<ScriptsRequired>,
+    #[serde(default, deserialize_with = "deserialize_ports")]
     exclude_ports: Option<Vec<u16>>,
     exclude_addresses: Option<Vec<String>>,
     udp: Option<bool>,
@@ -462,7 +555,8 @@ impl Config {
     /// # Format
     ///
     /// addresses = ["127.0.0.1", "127.0.0.1"]
-    /// ports = [80, 443, 8080]
+    /// ports = [80, 443, "8000-8090"]
+    /// range = "1-22,661-669,8888"
     /// greppable = true
     /// scan_order = "Serial"
     /// exclude_ports = [8080, 9090, 80]
@@ -541,7 +635,7 @@ pub fn old_default_config_path() -> PathBuf {
 
 #[cfg(test)]
 mod tests {
-    use clap::{CommandFactory, Parser};
+    use clap::{error::ErrorKind, CommandFactory, Parser};
     use parameterized::parameterized;
     use std::collections::HashSet;
 
@@ -886,11 +980,97 @@ mod tests {
 
     #[test]
     fn rejects_malformed_ranges() {
-        for range in ["", "300-200", "1-100,", "1-2-3", "a-b", "1-70000"] {
+        for range in [
+            "", "0", "0-100", "65536", "300-200", "1-100,", "1-2-3", "a-b", "1-70000",
+        ] {
+            for flag in ["-r", "-p", "-e"] {
+                assert!(
+                    Opts::try_read_from(["rustscan", "-a", "127.0.0.1", flag, range]).is_err(),
+                    "{flag} {range:?} should be rejected"
+                );
+            }
+        }
+    }
+
+    fn read_ports(args: &[&str]) -> Option<Vec<u16>> {
+        let args = ["rustscan", "-a", "127.0.0.1"].iter().chain(args);
+        Opts::try_read_from(args).unwrap().ports
+    }
+
+    #[test]
+    fn ports_accept_single_ports_and_ranges() {
+        assert_eq!(read_ports(&["-p", "443,80"]), Some(vec![443, 80]));
+        assert_eq!(
+            read_ports(&["-p", "20-22, 661-663,8888"]),
+            Some(vec![20, 21, 22, 661, 662, 663, 8888])
+        );
+        assert_eq!(read_ports(&["-p", "1-65535"]).unwrap().len(), 65_535);
+    }
+
+    #[test]
+    fn ports_are_deduplicated_in_the_order_given() {
+        assert_eq!(
+            read_ports(&["-p", "443,80,79-81,443,80-82"]),
+            Some(vec![443, 80, 79, 81, 82])
+        );
+    }
+
+    #[test]
+    fn repeated_port_options_add_up() {
+        assert_eq!(
+            read_ports(&["-p", "80", "-p", "443,79-81"]),
+            Some(vec![80, 443, 79, 81])
+        );
+
+        let opts =
+            Opts::try_read_from(["rustscan", "-a", "127.0.0.1", "-e", "80", "-e", "8000-8002"])
+                .unwrap();
+        assert_eq!(opts.exclude_ports, Some(vec![80, 8_000, 8_001, 8_002]));
+        assert_eq!(opts.ports, None);
+    }
+
+    #[test]
+    fn ports_and_range_still_conflict() {
+        let result = Opts::try_read_from(["rustscan", "-a", "::1", "-p", "80", "-r", "1-9"]);
+
+        assert_eq!(result.unwrap_err().kind(), ErrorKind::ArgumentConflict);
+    }
+
+    #[test]
+    fn config_port_lists_accept_ranges() {
+        for value in [
+            "[80, 443, 8000, 8001]",
+            "[80, 443, \"8000-8001\"]",
+            "[\"80,443\", 80, \"8000-8001\"]",
+            "\"80,443,8000-8001\"",
+        ] {
+            let config: Config =
+                toml::from_str(&format!("ports = {value}\nexclude_ports = {value}")).unwrap();
+
+            assert_eq!(config.ports, Some(vec![80, 443, 8_000, 8_001]), "{value}");
+            assert_eq!(config.exclude_ports, config.ports, "{value}");
+        }
+
+        let config: Config = toml::from_str("exclude_ports = []").unwrap();
+        assert_eq!(config.exclude_ports, Some(vec![]));
+        assert_eq!(config.ports, None);
+    }
+
+    #[test]
+    fn config_port_lists_reject_invalid_ports() {
+        for value in [
+            "[0]",
+            "[-80]",
+            "[65536]",
+            "[1.5]",
+            "[\"90-80\"]",
+            "\"\"",
+            "80",
+            "[[1, 2]]",
+        ] {
             assert!(
-                Opts::try_parse_from(["rustscan", "-a", "127.0.0.1", "-r", range]).is_err(),
-                "{:?} should be rejected",
-                range
+                toml::from_str::<Config>(&format!("ports = {value}")).is_err(),
+                "{value} should be rejected"
             );
         }
     }
@@ -917,6 +1097,8 @@ mod tests {
     fn config_range_rejects_invalid_ranges() {
         for range in [
             "range = { start = 10, end = 1 }",
+            "range = { start = 0, end = 10 }",
+            "range = [[0, 10]]",
             "range = [[10, 1]]",
             "range = []",
             "range = \"10-1\"",

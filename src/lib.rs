@@ -24,7 +24,7 @@
 //!
 //! fn main() {
 //!     let addrs = vec!["127.0.0.1".parse::<IpAddr>().unwrap()];
-//!     let range = PortRanges(vec![(1, 1_000)]);
+//!     let range = PortRanges(vec![(1, 1_000)]); // or parse text: "1-22,661-669,8888".parse()
 //!     let strategy = PortStrategy::pick(&Some(range), None, ScanOrder::Random); // can be serial, random or manual https://github.com/RustScan/RustScan/blob/master/src/port_strategy/mod.rs
 //!     let scanner = Scanner::new(
 //!         &addrs, // the addresses to scan
