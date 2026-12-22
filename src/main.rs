@@ -3,12 +3,14 @@
 #![allow(clippy::doc_markdown, clippy::if_not_else, clippy::non_ascii_literal)]
 
 use rustscan::benchmark::{Benchmark, NamedTimer};
-use rustscan::input::{self, Config, Opts, ScriptsRequired};
+use rustscan::input::{self, Config, Opts, ScriptsOutput, ScriptsRequired};
 use rustscan::port_strategy::PortStrategy;
-use rustscan::scanner::{PortStatus, Scanner};
-use rustscan::scripts::{init_scripts, Script, ScriptFile};
+use rustscan::scanner::{HostScan, PortStatus, Scanner};
+use rustscan::scripts::{
+    init_scripts, list_scripts, Host, RunnerOptions, ScriptRunner, SelectedScripts,
+};
 use rustscan::tui::{print_colored_or_plain, println_safe};
-use rustscan::{detail, funny_opening, output, warning};
+use rustscan::{detail, funny_opening, warning};
 
 use colorful::{Color, Colorful};
 use std::collections::HashMap;
@@ -16,7 +18,7 @@ use std::net::IpAddr;
 use std::string::ToString;
 use std::time::Duration;
 
-use rustscan::address::parse_addresses;
+use rustscan::address::{parse_targets, Targets};
 
 extern crate colorful;
 extern crate dirs;
@@ -54,27 +56,56 @@ fn main() {
 
     debug!("Main() `opts` arguments are {opts:?}");
 
-    let scripts_to_run: Vec<ScriptFile> = match init_scripts(&opts.scripts) {
-        Ok(scripts_to_run) => scripts_to_run,
-        Err(e) => {
-            warning!(
-                format!("Initiating scripts failed!\n{e}"),
-                opts.greppable,
-                opts.accessible
-            );
-            std::process::exit(1);
+    if opts.scripts == ScriptsRequired::List {
+        match list_scripts(&opts) {
+            Ok(list) => println_safe(format_args!("{list}")),
+            Err(e) => exit_with_error(&e.to_string()),
         }
-    };
+        return;
+    }
 
-    debug!("Scripts initialized {scripts_to_run:?}");
+    let json = opts.scripts_output == ScriptsOutput::Json && !opts.greppable;
+    // Greppable mode only lists the open ports, no script ever runs.
+    let run_scripts = !opts.greppable && opts.scripts != ScriptsRequired::None;
+    // From here on, this silences everything else on stdout, which is what
+    // JSON needs too.
+    opts.greppable |= json;
+
+    let selected = if run_scripts {
+        match init_scripts(&opts) {
+            Ok(selected) => selected,
+            Err(e) if json => exit_with_error(&format!("Initiating scripts failed!\n{e}")),
+            Err(e) => {
+                warning!(
+                    format!("Initiating scripts failed!\n{e}"),
+                    opts.greppable,
+                    opts.accessible
+                );
+                std::process::exit(1);
+            }
+        }
+    } else {
+        SelectedScripts::default()
+    };
 
     if !opts.greppable && !opts.accessible && !opts.no_banner {
         print_opening(&opts);
     }
 
-    let ips: Vec<IpAddr> = parse_addresses(&opts);
+    for message in &selected.warnings {
+        if json {
+            eprintln!("warning: {message}");
+        } else {
+            warning!(message, opts.greppable, opts.accessible);
+        }
+    }
+
+    let Targets { ips, hostnames } = parse_targets(&opts);
 
     if ips.is_empty() {
+        if json {
+            exit_with_error("No IPs could be resolved, aborting scan.");
+        }
         warning!(
             "No IPs could be resolved, aborting scan.",
             opts.greppable,
@@ -83,7 +114,15 @@ fn main() {
         std::process::exit(1);
     }
 
-    let batch_size = effective_batch_size(&opts);
+    // Hosts whose scripts can run at the same time. A single host has no scan
+    // left to run next to its scripts.
+    let parallel_hosts = usize::from(opts.scripts_parallel).clamp(1, ips.len());
+    let scripts_during_scan = if run_scripts && ips.len() > 1 {
+        parallel_hosts
+    } else {
+        0
+    };
+    let batch_size = effective_batch_size(&opts, scripts_during_scan);
     debug!("Effective batch size: {batch_size}");
 
     let mut scanner = Scanner::new(
@@ -92,11 +131,12 @@ fn main() {
         Duration::from_millis(opts.timeout.into()),
         opts.tries,
         opts.greppable,
-        PortStrategy::pick(&opts.range, opts.ports, opts.scan_order),
+        PortStrategy::pick(&opts.range, opts.ports.clone(), opts.scan_order),
         opts.accessible,
-        opts.exclude_ports.unwrap_or_default(),
+        opts.exclude_ports.clone().unwrap_or_default(),
         opts.udp,
     )
+    .with_host_group(host_group(&opts, batch_size, scripts_during_scan))
     .with_open_port_output();
     if opts.closed {
         scanner = scanner.with_closed_ports();
@@ -109,8 +149,33 @@ fn main() {
     }
     debug!("Scanner finished building: {scanner:?}");
 
+    let runner = (json || run_scripts).then(|| {
+        ScriptRunner::start(
+            selected.scripts,
+            RunnerOptions {
+                parallel: parallel_hosts,
+                timeout: (opts.scripts_timeout > 0)
+                    .then(|| Duration::from_secs(opts.scripts_timeout)),
+                output: opts.scripts_output,
+                accessible: opts.accessible,
+            },
+        )
+    });
+    let mut on_host_done = |host: HostScan| {
+        // Scripts never run against closed ports, but JSON lists them.
+        let is_wanted = json || !host.open_ports.is_empty();
+        if let Some(runner) = runner.as_ref().filter(|_| is_wanted) {
+            runner.submit(Host {
+                ip: host.ip,
+                hostname: hostnames.get(&host.ip).cloned(),
+                open_ports: host.open_ports,
+                closed_ports: opts.closed.then_some(host.closed_ports),
+            });
+        }
+    };
+
     let mut portscan_bench = NamedTimer::start("Portscan");
-    let scan_result = match run_scan(&scanner) {
+    let scan_result = match run_scan(&scanner, runner.is_some().then_some(&mut on_host_done)) {
         Ok(scan_result) => scan_result,
         Err(e) => {
             eprintln!("error: could not start the scan: {e}");
@@ -135,74 +200,17 @@ fn main() {
         warning!(x, opts.greppable, opts.accessible);
     }
 
+    // The scripts started during the scan; this is the time left for them.
     let mut script_bench = NamedTimer::start("Scripts");
-    for (ip, ports) in &ports_per_ip {
-        let vec_str_ports: Vec<String> = ports.iter().map(ToString::to_string).collect();
-
-        // nmap port style is 80,443. Comma separated with no spaces.
-        let ports_str = vec_str_ports.join(",");
-
-        // if option scripts is none, no script will be spawned
-        if opts.greppable || opts.scripts == ScriptsRequired::None {
-            println_safe(format_args!("{ip} -> [{ports_str}]"));
-            continue;
-        }
-        detail!("Starting Script(s)", opts.greppable, opts.accessible);
-
-        // Run all the scripts we found and parsed based on the script config file tags field.
-        for script_f in &scripts_to_run {
-            // Clone only the script being run instead of the whole list per IP.
-            let mut script_f = script_f.clone();
-            // This part allows us to add commandline arguments to the Script call_format, appending them to the end of the command.
-            if !opts.command.is_empty() {
-                let user_extra_args = &opts.command.join(" ");
-                debug!("Extra args vec {user_extra_args:?}");
-                if script_f.call_format.is_some() {
-                    let mut call_f = script_f.call_format.unwrap();
-                    call_f.push(' ');
-                    call_f.push_str(user_extra_args);
-                    output!(
-                        format!("Running script {:?} on ip {}\nDepending on the complexity of the script, results may take some time to appear.", call_f, &ip),
-                        opts.greppable,
-                        opts.accessible
-                    );
-                    debug!("Call format {call_f}");
-                    script_f.call_format = Some(call_f);
-                }
-            }
-
-            // Building the script with the arguments from the ScriptFile, and ip-ports.
-            let script = Script::build(
-                script_f.path,
-                *ip,
-                ports.clone(),
-                script_f.port,
-                script_f.ports_separator,
-                script_f.tags,
-                script_f.call_format,
-            );
-            match script.run() {
-                Ok(script_result) => {
-                    detail!(script_result.clone(), opts.greppable, opts.accessible);
-                }
-                Err(e) => {
-                    warning!(&format!("Error {e}"), opts.greppable, opts.accessible);
-                }
-            }
-        }
+    if let Some(runner) = runner {
+        runner.finish();
+    } else {
+        print_ports(&ports_per_ip);
     }
 
-    // Closed ports are only listed; scripts are never run against them.
-    if opts.closed {
+    if opts.closed && !json {
         println_safe(format_args!("closed ports:"));
-        for (ip, ports) in &closed_ports_per_ip {
-            let ports_str = ports
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join(",");
-            println_safe(format_args!("{ip} -> [{ports_str}]"));
-        }
+        print_ports(&closed_ports_per_ip);
     }
 
     // To use the runtime benchmark, run the process as: RUST_LOG=info ./rustscan
@@ -212,6 +220,21 @@ fn main() {
     benchmarks.push(rustscan_bench);
     debug!("Benchmarks raw {benchmarks:?}");
     info!("{}", benchmarks.summary());
+}
+
+/// Prints an error that must not be lost in greppable or JSON output.
+fn exit_with_error(message: &str) -> ! {
+    eprintln!("error: {message}");
+    std::process::exit(1);
+}
+
+/// Lists the ports of each host, separated by commas without spaces as Nmap
+/// wants them.
+fn print_ports(ports_per_ip: &HashMap<IpAddr, Vec<u16>>) {
+    for (ip, ports) in ports_per_ip {
+        let ports: Vec<String> = ports.iter().map(ToString::to_string).collect();
+        println_safe(format_args!("{ip} -> [{}]", ports.join(",")));
+    }
 }
 
 /// Builds the hint printed when the scan found no open ports.
@@ -248,15 +271,53 @@ fn no_open_ports_warning(
 /// Unix systems may reduce the requested batch size according to the process
 /// file-descriptor limit. Other platforms, including Windows, use the batch
 /// size explicitly requested by the user.
-fn effective_batch_size(opts: &Opts) -> usize {
+fn effective_batch_size(opts: &Opts, scripts_during_scan: usize) -> usize {
     #[cfg(unix)]
     {
-        infer_batch_size(opts, adjust_ulimit_size(opts))
+        let ulimit = adjust_ulimit_size(opts);
+        let batch_size = infer_batch_size(opts, ulimit);
+        leave_room_for_scripts(batch_size, ulimit, scripts_during_scan)
     }
 
     #[cfg(not(unix))]
     {
+        let _ = scripts_during_scan;
         opts.batch_size
+    }
+}
+
+/// Lowers the batch size if scripts that run during the scan would otherwise
+/// run into the file descriptor limit, which also ends the scan.
+#[cfg(unix)]
+fn leave_room_for_scripts(batch_size: usize, ulimit: usize, scripts_during_scan: usize) -> usize {
+    // RustScan's own files, and the pipes of each script while it starts.
+    const OWN_FILES: usize = 32;
+    const FILES_PER_SCRIPT: usize = 8;
+
+    if scripts_during_scan == 0 {
+        return batch_size;
+    }
+    let reserved = OWN_FILES + FILES_PER_SCRIPT * scripts_during_scan;
+    batch_size.min(ulimit.saturating_sub(reserved)).max(1)
+}
+
+/// How many hosts to scan at a time, where 0 means all of them.
+///
+/// The scanner goes through all hosts for one port before the next port, so
+/// they would all be done at the very end, and so would the scripts. If scripts
+/// run during the scan, keep to as many hosts as the batch can be spread over
+/// without opening more connections to each than most devices can take.
+fn host_group(opts: &Opts, batch_size: usize, scripts_during_scan: usize) -> usize {
+    const CONNECTIONS_PER_HOST: usize = 256;
+
+    match opts.host_group {
+        Some(hosts) => hosts,
+        // Each group would wait for the interval on its own.
+        None if opts.interval > 0 => 0,
+        None if scripts_during_scan == 0 => 0,
+        None => batch_size
+            .div_ceil(CONNECTIONS_PER_HOST)
+            .max(scripts_during_scan),
     }
 }
 
@@ -269,14 +330,22 @@ fn effective_batch_size(opts: &Opts) -> usize {
 ///
 /// The runtime only exists for the duration of the scan. Address resolution
 /// (blocking DNS lookups and file reads) happens before it is created, so it
-/// can never stall the scan, and scripts run after it is gone.
-fn run_scan(scanner: &Scanner) -> std::io::Result<Vec<PortStatus>> {
+/// can never stall the scan, and scripts run on threads of their own.
+///
+/// `on_host_done` is called as soon as the scan of a host is done.
+fn run_scan(
+    scanner: &Scanner,
+    on_host_done: Option<&mut (impl FnMut(HostScan) + Send)>,
+) -> std::io::Result<Vec<PortStatus>> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_io()
         .enable_time()
         .build()?;
 
-    Ok(runtime.block_on(scanner.run_with_status()))
+    Ok(match on_host_done {
+        Some(on_host_done) => runtime.block_on(scanner.run_with_hosts(on_host_done)),
+        None => runtime.block_on(scanner.run_with_status()),
+    })
 }
 
 /// Prints the opening title of RustScan
@@ -391,8 +460,8 @@ mod tests {
     #[cfg(windows)]
     use super::effective_batch_size;
     #[cfg(unix)]
-    use super::{adjust_ulimit_size, infer_batch_size};
-    use super::{no_open_ports_warning, print_opening, Opts};
+    use super::{adjust_ulimit_size, infer_batch_size, leave_room_for_scripts};
+    use super::{host_group, no_open_ports_warning, print_opening, Opts};
     use std::collections::HashMap;
     use std::net::IpAddr;
 
@@ -487,6 +556,37 @@ mod tests {
 
     #[test]
     #[cfg(unix)]
+    fn batch_size_leaves_room_for_scripts() {
+        // Far below the limit, or no scripts during the scan: no change.
+        assert_eq!(leave_room_for_scripts(4_500, 8_000, 4), 4_500);
+        assert_eq!(leave_room_for_scripts(5_000, 5_000, 0), 5_000);
+
+        assert_eq!(leave_room_for_scripts(5_000, 5_000, 4), 4_936);
+        assert_eq!(leave_room_for_scripts(20, 40, 4), 1);
+    }
+
+    #[test]
+    fn hosts_are_scanned_in_groups_if_scripts_run_during_the_scan() {
+        let opts = Opts::default();
+        assert_eq!(host_group(&opts, 4_500, 4), 18);
+        assert_eq!(host_group(&opts, 100, 4), 4);
+        assert_eq!(host_group(&opts, 4_500, 0), 0);
+
+        let opts = Opts {
+            interval: 100,
+            ..Default::default()
+        };
+        assert_eq!(host_group(&opts, 4_500, 4), 0);
+
+        let opts = Opts {
+            host_group: Some(2),
+            ..opts
+        };
+        assert_eq!(host_group(&opts, 4_500, 0), 2);
+    }
+
+    #[test]
+    #[cfg(unix)]
     fn test_high_ulimit_no_greppable_mode() {
         let opts = Opts {
             batch_size: 10,
@@ -514,7 +614,7 @@ mod tests {
             ..Default::default()
         };
 
-        assert_eq!(effective_batch_size(&opts), 50);
+        assert_eq!(effective_batch_size(&opts, 4), 50);
     }
 
     #[test]
@@ -525,7 +625,7 @@ mod tests {
             ..Default::default()
         };
 
-        assert_eq!(effective_batch_size(&opts), 12_345);
+        assert_eq!(effective_batch_size(&opts, 4), 12_345);
     }
 
     #[test]
@@ -536,6 +636,6 @@ mod tests {
             ..Default::default()
         };
 
-        assert_eq!(effective_batch_size(&opts), 1);
+        assert_eq!(effective_batch_size(&opts, 4), 1);
     }
 }

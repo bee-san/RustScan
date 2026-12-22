@@ -1,91 +1,54 @@
 //! Scripting Engine to run scripts based on tags.
 //!
-//! This module serves to filter and run the scripts selected by the user.
-//!
-//! A new commandline and configuration file option was added.
+//! This module serves to select and run the scripts asked for with
+//! `--scripts`. The user guide is `docs/scripting.md`.
 //!
 //! ## `--scripts`
 //!
-//! ### `default`
+//! - `default` runs the Nmap call embedded in RustScan.
+//! - `none` runs nothing, this replaces the removed `--no-nmap` option.
+//! - `custom` runs the user's own scripts, see below.
+//! - `list` shows what `custom` would run, and why, without scanning.
 //!
-//! This is the default behavior, like as it was from the beginning of RustScan.
+//! ## Custom scripts
 //!
-//! The user do not have to chose anything for this. This is the only script
-//! embedded in RustScan running as default.
+//! [`ScriptConfig`] is read from `~/.rustscan_scripts.toml`. Every file in
+//! `~/.rustscan_scripts`, or in the `directory` set there, that starts with a
+//! header is a [`ScriptFile`].
 //!
-//! ### `none`
+//! A script is selected if it has all the `tags` of the config, and may have
+//! more. If the config has `ports`, a script that names the ports it is for
+//! has to name one of those too.
 //!
-//! The user have to use the `--scripts none` commandline argument or `scripts =
-//! "none"` in the config file.
+//! A selected script runs on a host if one of its own ports is open there, or
+//! on every host with an open port if it names none.
 //!
-//! None of the scripts will run, this replaces the removed `--no-nmap` option.
+//! ## Running
 //!
-//! ### `custom`
-//!
-//! The user have to use the `--scripts custom` commandline argument or
-//! `scripts = "custom"` in the config file.
-//!
-//! RustScan will look for the script configuration file in the user's home
-//! dir: `home_dir/.rustscan_scripts.toml`
-//!
-//! The config file have 3 optional fields: `tag`, `developer` and `port`. Just
-//! the `tag` field will be used forther in the process.
-//!
-//! RustScan will also look for available scripts in the user's home dir:
-//! `home_dir/.rustscan_scripts` and will try to read all the files, and parse
-//! them into a vector of [`ScriptFile`].
-//!
-//! Filtering on tags means the tags found in the `rustscan_scripts.toml` file
-//! will also have to be present in the [`ScriptFile`], otherwise the script
-//! will not be selected.
-//!
-//! All of the `rustscan_script.toml` tags have to be present at minimum in a
-//! [`ScriptFile`] to get selected, but can be also more.
-//!
-//! Config file example:
-//!
-//! - `fixtures/test_rustscan_scripts.toml`
-//!
-//! Metadata-only test fixture:
-//!
-//! - `fixtures/.rustscan_scripts/test_script.txt`
-//!
-//! `call_format` in script files can be of 2 variants:
-//!
-//! One is where all of the possible tags `{{script}}`, `{{ip}}` and `{{port}}`
-//! are there.
-//!
-//! - The `{{script}}` part will be replaced with the scriptfile full path
-//!   gathered while parsing available scripts.
-//! - The `{{ip}}` part will be replaced with the ip we got from the scan.
-//! - The `{{port}}` part will be replaced with the ports separated with the
-//!   `ports_separator` found in the script file
-//!
-//! And when there is only `{{ip}}` and `{{port}}` is in the format, only those
-//! will be replaced with the arguments from the scan.
-//!
-//! This makes it easy to run a system installed command like `nmap`, and give
-//! any kind of arguments to it.
-//!
-//! If the format is different, the script will be silently discarded and will
-//! not run. With the `Debug` option it's possible to see where it goes wrong.
+//! `ScriptRunner` takes the hosts as their scans finish and runs the
+//! scripts through the system's shell, with the placeholders in their
+//! `call_format` filled in.
 
 #![allow(clippy::module_name_repetitions)]
 
-use crate::input::ScriptsRequired;
+mod command;
+mod header;
+mod process;
+mod runner;
+mod services;
+
+pub use command::{commands_for, ScriptCommand};
+pub use header::ScriptFile;
+pub use runner::{RunnerOptions, ScriptResult, ScriptRunner};
+
+use crate::input::{Opts, PortRanges, ScriptsRequired};
 use anyhow::{anyhow, Result};
 use log::debug;
 use serde_derive::{Deserialize, Serialize};
-use std::fs::{self, File};
-use std::io::{self, prelude::*};
+use std::fmt::Write;
+use std::fs;
 use std::net::IpAddr;
-use std::path::PathBuf;
-use std::process::{Command, Stdio};
-use std::string::ToString;
-use text_placeholder::Template;
-
-#[cfg(unix)]
-use std::os::unix::process::ExitStatusExt;
+use std::path::{Path, PathBuf};
 
 static DEFAULT: &str = r#"tags = ["core_approved", "RustScan", "default"]
 developer = [ "RustScan", "https://github.com/RustScan" ]
@@ -93,411 +56,360 @@ ports_separator = ","
 call_format = "nmap -vvv -p {{port}} -{{ipversion}} {{ip}}"
 "#;
 
-#[cfg(not(tarpaulin_include))]
-pub fn init_scripts(scripts: &ScriptsRequired) -> Result<Vec<ScriptFile>> {
-    let mut scripts_to_run: Vec<ScriptFile> = Vec::new();
+/// TOML reads a backslash in double quotes as the start of an escape.
+const WINDOWS_PATH_HINT: &str =
+    ". Write Windows paths in single quotes: directory = 'C:\\Users\\you\\scripts'";
 
-    match scripts {
-        ScriptsRequired::None => {}
-        ScriptsRequired::Default => {
-            let default_script =
-                toml::from_str::<ScriptFile>(DEFAULT).expect("Failed to parse Script file.");
-            scripts_to_run.push(default_script);
-        }
-        ScriptsRequired::Custom => {
-            let script_config = ScriptConfig::read_config()?;
-            debug!("Script config \n{script_config:?}");
+const GUIDE: &str = "https://github.com/bee-san/RustScan/blob/master/docs/scripting.md";
 
-            let script_dir_base = if let Some(config_directory) = &script_config.directory {
-                PathBuf::from(config_directory)
-            } else {
-                dirs::home_dir().ok_or_else(|| anyhow!("Could not infer scripts path."))?
-            };
-
-            let script_paths = find_scripts(script_dir_base)?;
-            debug!("Scripts paths \n{script_paths:?}");
-
-            let parsed_scripts = parse_scripts(script_paths);
-            debug!("Scripts parsed \n{parsed_scripts:?}");
-
-            scripts_to_run = select_scripts(parsed_scripts, script_config.tags.as_deref());
-            debug!("\nScript(s) to run {scripts_to_run:?}");
-        }
-    }
-
-    verify_script_programs(&scripts_to_run)?;
-
-    Ok(scripts_to_run)
+/// A scanned host for the scripts to run on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Host {
+    pub ip: IpAddr,
+    /// The name the user gave for this address, if any.
+    pub hostname: Option<String>,
+    pub open_ports: Vec<u16>,
+    /// Only known with `--closed`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub closed_ports: Option<Vec<u16>>,
 }
 
-/// Whether `path/program` is something the shell could run.
-#[cfg(not(windows))]
-fn program_exists_in(dir: &std::path::Path, program: &str) -> bool {
-    dir.join(program).is_file()
+/// The scripts to run, and what the user should know about the others.
+#[derive(Debug, Default)]
+pub struct SelectedScripts {
+    pub scripts: Vec<ScriptFile>,
+    pub warnings: Vec<String>,
 }
 
-/// Whether `path/program` is something `cmd.exe` could run, which appends
-/// entries from `PATHEXT` to a bare name.
-#[cfg(windows)]
-fn program_exists_in(dir: &std::path::Path, program: &str) -> bool {
-    if dir.join(program).is_file() {
-        return true;
-    }
-    let extensions = std::env::var("PATHEXT").unwrap_or_default();
-    extensions
-        .split(';')
-        .filter(|extension| !extension.is_empty())
-        .any(|extension| dir.join(format!("{program}{extension}")).is_file())
-}
-
-fn program_is_available(program: &str) -> bool {
-    match std::env::var_os("PATH") {
-        Some(path) => std::env::split_paths(&path).any(|dir| program_exists_in(&dir, program)),
-        None => false,
-    }
-}
-
-/// Check that the program each selected script starts with is available.
+/// Finds the scripts to run for `--scripts`.
 ///
-/// Scripts run through `sh -c`, so a missing binary surfaces only as a bare
-/// "Exit code = 127" once the scan has already finished. Report it up front
-/// instead, before a long scan has been wasted.
-fn verify_script_programs(scripts_to_run: &[ScriptFile]) -> Result<()> {
-    for script in scripts_to_run {
-        let call_format = match &script.call_format {
-            Some(call_format) => call_format,
-            None => continue,
-        };
-        let program = match call_format.split_whitespace().next() {
-            Some(program) => program,
-            None => continue,
-        };
-        // A leading assignment (`FOO=bar nmap ...`) or an absolute path is not
-        // a bare program name, and `{{...}}` placeholders are only filled in
-        // when the script actually runs, so leave those formats alone.
-        if program.contains('=')
-            || program.contains('/')
-            || program.contains('$')
-            || program.contains("{{")
-        {
+/// # Errors
+///
+/// Returns an error if the script config or folder can't be read, or if a
+/// script can't run because its program is not installed.
+pub fn init_scripts(opts: &Opts) -> Result<SelectedScripts> {
+    let mut selected = match opts.scripts {
+        ScriptsRequired::None | ScriptsRequired::List => SelectedScripts::default(),
+        ScriptsRequired::Default => SelectedScripts {
+            scripts: vec![default_script()],
+            warnings: Vec::new(),
+        },
+        ScriptsRequired::Custom => ScriptFolder::read(opts.scripts_config.as_deref())?.select(),
+    };
+
+    for script in &mut selected.scripts {
+        let name = script.name();
+        let Some(call_format) = &mut script.call_format else {
             continue;
+        };
+        #[cfg(windows)]
+        {
+            *call_format = command::use_windows_python(call_format);
         }
-        if !program_is_available(program) {
-            return Err(anyhow!(
-                "The script `{}` runs `{}`, which is not installed or not in PATH. \
-                 Install it, or skip scripts with `--scripts none`.",
-                script
-                    .path
-                    .as_ref()
-                    .map_or_else(|| "default".to_string(), |path| path.display().to_string()),
-                program
+        command::check_program(call_format, &name)?;
+        // Everything after `--` goes to the end of the command.
+        if !opts.command.is_empty() {
+            call_format.push(' ');
+            call_format.push_str(&opts.command.join(" "));
+            command::check_placeholders(call_format)?;
+        }
+    }
+
+    debug!("Selected {selected:?}");
+    Ok(selected)
+}
+
+fn default_script() -> ScriptFile {
+    toml::from_str(DEFAULT).expect("Failed to parse Script file.")
+}
+
+/// Describes which custom scripts would run, and why.
+///
+/// # Errors
+///
+/// Returns an error if the script config or folder can't be read.
+pub fn list_scripts(opts: &Opts) -> Result<String> {
+    Ok(ScriptFolder::read(opts.scripts_config.as_deref())?.describe())
+}
+
+/// The script config and the files in the folder it points to.
+#[derive(Debug)]
+struct ScriptFolder {
+    config_path: PathBuf,
+    config: ScriptConfig,
+    directory: PathBuf,
+    /// Sorted by path, so that scripts run in a predictable order.
+    files: Vec<ReadScript>,
+}
+
+/// A file and the script in it, if there is one.
+type ReadScript = (PathBuf, Result<Option<ScriptFile>>);
+
+fn read_scripts(directory: &Path) -> Result<Vec<ReadScript>> {
+    let read = |path: PathBuf| {
+        let script = ScriptFile::read(&path);
+        (path, script)
+    };
+    Ok(find_scripts(directory)?.into_iter().map(read).collect())
+}
+
+impl ScriptFolder {
+    fn read(config_path: Option<&Path>) -> Result<Self> {
+        let home = || dirs::home_dir().ok_or_else(|| anyhow!("Could not infer the home folder."));
+        let config_path = match config_path {
+            Some(path) => path.to_owned(),
+            None => home()?.join(".rustscan_scripts.toml"),
+        };
+        let config = ScriptConfig::read(&config_path)?;
+        let mut directory = match config.directory.as_deref() {
+            Some(directory) => match directory.strip_prefix('~') {
+                Some(rest) if rest.starts_with(['/', '\\']) => home()?.join(&rest[1..]),
+                _ => PathBuf::from(directory),
+            },
+            None => home()?.join(".rustscan_scripts"),
+        };
+
+        let mut files = read_scripts(&directory);
+        if files.is_err() && config.directory.is_none() {
+            // Older versions looked in the home folder itself. It is full of
+            // other files, so say nothing about those.
+            let mut in_home = read_scripts(&home()?)?;
+            in_home.retain(|(_, script)| matches!(script, Ok(Some(_))));
+            if !in_home.is_empty() {
+                directory = home()?;
+                files = Ok(in_home);
+            }
+        }
+        Ok(Self {
+            config_path,
+            config,
+            directory,
+            files: files?,
+        })
+    }
+
+    fn select(self) -> SelectedScripts {
+        let mut selected = SelectedScripts::default();
+        for (path, script) in self.files {
+            match script {
+                Ok(Some(script)) => match self.config.reason_to_skip(&script) {
+                    Some(reason) => debug!("Skipping {}: {reason}", path.display()),
+                    None => selected.scripts.push(script),
+                },
+                Ok(None) => debug!("{} has no script header", path.display()),
+                Err(error) => selected
+                    .warnings
+                    .push(format!("Skipping the script {}: {error}", path.display())),
+            }
+        }
+        if selected.scripts.is_empty() {
+            selected.warnings.push(format!(
+                "No script in {} is selected by {}. `rustscan --scripts list` shows why.",
+                self.directory.display(),
+                self.config_path.display()
             ));
         }
+        selected
     }
-    Ok(())
+
+    fn describe(&self) -> String {
+        let mut will_run = String::new();
+        let mut will_not_run = String::new();
+        for (path, script) in &self.files {
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            let reason = match script {
+                Ok(Some(script)) => match self.config.reason_to_skip(script) {
+                    Some(reason) => reason,
+                    None => {
+                        let command = script.call_format.as_deref().unwrap_or_default();
+                        let _ = write!(
+                            will_run,
+                            "  {name}\n    when: {}\n    command: {command}\n",
+                            describe_trigger(script)
+                        );
+                        continue;
+                    }
+                },
+                Ok(None) => "it has no script header".to_owned(),
+                Err(error) => format!("its header is invalid: {error}"),
+            };
+            let _ = writeln!(will_not_run, "  {name}: {reason}");
+        }
+
+        let or_none = |list: String| {
+            if list.is_empty() {
+                "  none\n".to_owned()
+            } else {
+                list
+            }
+        };
+        format!(
+            "Config: {}\nFolder: {}\nSelected: {}\n\nWill run with --scripts custom:\n{}\nWill not run:\n{}",
+            self.config_path.display(),
+            self.directory.display(),
+            self.config.describe(),
+            or_none(will_run),
+            or_none(will_not_run).trim_end()
+        )
+    }
 }
 
-// Keep tag selection independent of the user's home-directory configuration.
-fn select_scripts(scripts: Vec<ScriptFile>, required_tags: Option<&[String]>) -> Vec<ScriptFile> {
-    let Some(required_tags) = required_tags else {
-        return Vec::new();
-    };
-    scripts
-        .into_iter()
-        .filter(|script| {
-            script.tags.as_ref().is_some_and(|tags| {
-                let matches = required_tags.iter().all(|tag| tags.contains(tag));
-                if !matches {
-                    debug!(
-                        "\nScript tags does not match config tags {:?} {}",
-                        tags,
-                        script
-                            .path
-                            .as_ref()
-                            .map_or_else(String::new, |path| path.display().to_string())
-                    );
-                }
-                matches
-            })
+/// When a script runs, in words.
+fn describe_trigger(script: &ScriptFile) -> String {
+    let mut triggers = Vec::new();
+    if let Some(ports) = &script.port {
+        triggers.push(format!("port {}", describe_ranges(ports)));
+    }
+    for service in &script.services {
+        let ports = services::ports_of(service).unwrap_or_default();
+        let ports: Vec<String> = ports.iter().map(ToString::to_string).collect();
+        triggers.push(format!("{service} (port {})", ports.join(",")));
+    }
+
+    if triggers.is_empty() {
+        "any port is open".to_owned()
+    } else {
+        format!("open: {}", triggers.join(" or "))
+    }
+}
+
+fn describe_ranges(ports: &PortRanges) -> String {
+    let ranges: Vec<String> = ports
+        .0
+        .iter()
+        .map(|(start, end)| {
+            if start == end {
+                start.to_string()
+            } else {
+                format!("{start}-{end}")
+            }
         })
-        .collect()
+        .collect();
+    ranges.join(",")
 }
 
-pub fn parse_scripts(scripts: Vec<PathBuf>) -> Vec<ScriptFile> {
-    let mut parsed_scripts: Vec<ScriptFile> = Vec::with_capacity(scripts.len());
-    for script in scripts {
-        debug!("Parsing script {}", script.display());
-        if let Some(script_file) = ScriptFile::new(script) {
-            parsed_scripts.push(script_file);
-        }
-    }
-    parsed_scripts
-}
-
-#[derive(Clone, Debug)]
-#[allow(dead_code)]
-pub struct Script {
-    // Path to the script itself.
-    path: Option<PathBuf>,
-
-    // Ip got from scanner.
-    ip: IpAddr,
-
-    // Ports found with portscan.
-    open_ports: Vec<u16>,
-
-    // Port found in ScriptFile, if defined only this will run with the ip.
-    trigger_port: Option<String>,
-
-    // Character to join ports in case we want to use a string format of them, for example nmap -p.
-    ports_separator: Option<String>,
-
-    // Tags found in ScriptFile.
-    tags: Option<Vec<String>>,
-
-    // The format how we want the script to run.
-    call_format: Option<String>,
-}
-
-#[derive(Serialize)]
-struct ExecPartsScript {
-    script: String,
-    ip: String,
-    port: String,
-    ipversion: String,
-}
-
-#[derive(Serialize)]
-struct ExecParts {
-    ip: String,
-    port: String,
-    ipversion: String,
-}
-
-impl Script {
-    pub fn build(
-        path: Option<PathBuf>,
-        ip: IpAddr,
-        open_ports: Vec<u16>,
-        trigger_port: Option<String>,
-        ports_separator: Option<String>,
-        tags: Option<Vec<String>>,
-        call_format: Option<String>,
-    ) -> Self {
-        Self {
-            path,
-            ip,
-            open_ports,
-            trigger_port,
-            ports_separator,
-            tags,
-            call_format,
-        }
-    }
-
-    // Some variables get changed before read, and compiler throws warning on warn(unused_assignments)
-    #[allow(unused_assignments)]
-    pub fn run(self) -> Result<String> {
-        debug!("run self {:?}", self);
-
-        let separator = self.ports_separator.unwrap_or_else(|| ",".into());
-
-        let mut ports_str = self
-            .open_ports
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<String>>()
-            .join(&separator);
-        if let Some(port) = self.trigger_port {
-            ports_str = port;
-        }
-
-        let mut final_call_format = String::new();
-        if let Some(call_format) = self.call_format {
-            final_call_format = call_format;
-        } else {
-            return Err(anyhow!("Failed to parse execution format."));
-        }
-        let default_template: Template = Template::new(&final_call_format);
-        let mut to_run = String::new();
-
-        if final_call_format.contains("{{script}}") {
-            let script_path = self.path.as_ref().ok_or_else(|| {
-                anyhow!("Script format uses {{{{script}}}} but the script has no file path.")
-            })?;
-            let script_path = script_path.to_str().ok_or_else(|| {
-                anyhow!("Script path {} is not valid UTF-8.", script_path.display())
-            })?;
-            let exec_parts_script: ExecPartsScript = ExecPartsScript {
-                script: script_path.to_string(),
-                ip: self.ip.to_string(),
-                port: ports_str,
-                ipversion: match &self.ip {
-                    IpAddr::V4(_) => String::from("4"),
-                    IpAddr::V6(_) => String::from("6"),
-                },
-            };
-            to_run = default_template.fill_with_struct(&exec_parts_script)?;
-        } else {
-            let exec_parts: ExecParts = ExecParts {
-                ip: self.ip.to_string(),
-                port: ports_str,
-                ipversion: match &self.ip {
-                    IpAddr::V4(_) => String::from("4"),
-                    IpAddr::V6(_) => String::from("6"),
-                },
-            };
-            to_run = default_template.fill_with_struct(&exec_parts)?;
-        }
-        debug!("\nScript format to run {to_run}");
-        execute_script(&to_run)
-    }
-}
-
-/// Builds the error for a script that exited non-zero.
+/// The files in the script folder, sorted by name.
 ///
-/// A bare exit code never explains the failure (the opacity behind #513's
-/// back-and-forth), so the child's stderr is appended, trimmed and bounded.
-/// Empty stderr keeps the historical `Exit code = N` message unchanged.
-fn script_failure_message(code: i32, stderr: &[u8]) -> String {
-    const MAX_STDERR_CHARS: usize = 500;
-
-    let stderr = String::from_utf8_lossy(stderr);
-    let stderr = stderr.trim();
-    if stderr.is_empty() {
-        return format!("Exit code = {code}");
-    }
-    let mut shown: String = stderr.chars().take(MAX_STDERR_CHARS).collect();
-    if stderr.chars().count() > MAX_STDERR_CHARS {
-        shown.push('…');
-    }
-    format!("Exit code = {code}: {shown}")
-}
-
-#[cfg(not(tarpaulin_include))]
-fn execute_script(script: &str) -> Result<String> {
-    debug!("\nScript arguments {script}");
-
-    let (cmd, arg) = if cfg!(unix) {
-        ("sh", "-c")
-    } else {
-        ("cmd.exe", "/c")
-    };
-
-    match Command::new(cmd)
-        .args([arg, script])
-        .stdin(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-    {
-        Ok(output) => {
-            let status = output.status;
-
-            let es = match status.code() {
-                Some(code) => code,
-                _ => {
-                    #[cfg(unix)]
-                    {
-                        status.signal().unwrap()
-                    }
-
-                    #[cfg(windows)]
-                    {
-                        return Err(anyhow!("Unknown exit status"));
-                    }
-                }
-            };
-
-            if es != 0 {
-                return Err(anyhow!("{}", script_failure_message(es, &output.stderr)));
-            }
-            Ok(String::from_utf8_lossy(&output.stdout).into_owned())
-        }
-        Err(error) => {
-            debug!("Command error {error}",);
-            Err(anyhow!(error.to_string()))
-        }
-    }
-}
-
-pub fn find_scripts(path: PathBuf) -> Result<Vec<PathBuf>> {
-    if path.is_dir() {
-        debug!("Scripts folder found {}", path.display());
-        let mut files_vec: Vec<PathBuf> = Vec::new();
-        for entry in fs::read_dir(path)? {
-            let entry = entry?;
-            files_vec.push(entry.path());
-        }
-        Ok(files_vec)
-    } else {
-        Err(anyhow!("Can't find scripts folder {}", path.display()))
-    }
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct ScriptFile {
-    pub path: Option<PathBuf>,
-    pub tags: Option<Vec<String>>,
-    pub developer: Option<Vec<String>>,
-    pub port: Option<String>,
-    pub ports_separator: Option<String>,
-    pub call_format: Option<String>,
-}
-
-impl ScriptFile {
-    fn new(script: PathBuf) -> Option<ScriptFile> {
-        let real_path = script.clone();
-        let mut lines_buf = String::new();
-        if let Ok(file) = File::open(script) {
-            for mut line in io::BufReader::new(file).lines().skip(1).flatten() {
-                if line.starts_with('#') {
-                    line = line[1..].trim().to_string();
-                    line.push('\n');
-                    lines_buf.push_str(&line);
-                } else {
-                    break;
-                }
-            }
+/// # Errors
+///
+/// Returns an error if `directory` is not a folder that can be read.
+pub fn find_scripts(directory: &Path) -> Result<Vec<PathBuf>> {
+    if !directory.is_dir() {
+        let shown = directory.display();
+        // A tab from the `\t` of a path in double quotes, for example.
+        let hint = if directory.to_string_lossy().contains(char::is_control) {
+            WINDOWS_PATH_HINT
         } else {
-            debug!("Failed to read file: {}", real_path.display());
-            return None;
-        }
-        debug!("ScriptFile {} lines\n{}", real_path.display(), lines_buf);
+            ""
+        };
+        return Err(anyhow!("Can't find scripts folder {shown}{hint}"));
+    }
+    debug!("Scripts folder found {}", directory.display());
 
-        match toml::from_str::<ScriptFile>(&lines_buf) {
-            Ok(mut parsed) => {
-                debug!("Parsed ScriptFile{} \n{:?}", real_path.display(), parsed);
-                parsed.path = Some(real_path);
-                // parsed_scripts.push(parsed);
-                Some(parsed)
-            }
-            Err(e) => {
-                debug!("Failed to parse ScriptFile headers {e}");
-                None
-            }
+    let mut files = Vec::new();
+    for entry in fs::read_dir(directory)? {
+        let path = entry?.path();
+        // Skip folders like `__pycache__`.
+        if path.is_file() {
+            files.push(full_path(&path));
         }
     }
+    files.sort();
+    Ok(files)
 }
 
-#[derive(Debug, Deserialize, Clone)]
+fn full_path(path: &Path) -> PathBuf {
+    let path = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
+    // `cmd.exe` takes a forward slash for the start of an option.
+    #[cfg(windows)]
+    let path = PathBuf::from(path.to_string_lossy().replace('/', "\\"));
+    path
+}
+
+/// The settings in `~/.rustscan_scripts.toml`.
+#[derive(Debug, Default, Deserialize, Clone)]
 pub struct ScriptConfig {
+    /// Only scripts with all of these tags run.
     pub tags: Option<Vec<String>>,
-    pub ports: Option<Vec<String>>,
+    /// Only scripts for one of these ports run, and those that name no port.
+    #[serde(default, deserialize_with = "header::deserialize_ports")]
+    pub ports: Option<PortRanges>,
+    /// Not used.
     pub developer: Option<Vec<String>>,
+    /// Where the scripts are, instead of `~/.rustscan_scripts`.
     pub directory: Option<String>,
 }
 
-#[cfg(not(tarpaulin_include))]
 impl ScriptConfig {
-    pub fn read_config() -> Result<ScriptConfig> {
-        let Some(mut home_dir) = dirs::home_dir() else {
-            return Err(anyhow!("Could not infer ScriptConfig path."));
-        };
-        home_dir.push(".rustscan_scripts.toml");
+    /// Reads the config at `path`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the file can't be read or is not valid.
+    pub fn read(path: &Path) -> Result<Self> {
+        let content = fs::read_to_string(path).map_err(|error| {
+            anyhow!(
+                "Can't read the script config {}: {error}\nSee {GUIDE}",
+                path.display()
+            )
+        })?;
+        toml::from_str(&content).map_err(|error| {
+            let has_backslash = content
+                .lines()
+                .any(|line| line.trim_start().starts_with("directory") && line.contains('\\'));
+            let hint = if has_backslash { WINDOWS_PATH_HINT } else { "" };
+            anyhow!(
+                "The script config {} is not valid{hint}\n{error}",
+                path.display()
+            )
+        })
+    }
 
-        let content = fs::read_to_string(home_dir)?;
-        let config = toml::from_str::<ScriptConfig>(&content)?;
-        Ok(config)
+    /// Why `script` is not selected, or `None` if it is.
+    fn reason_to_skip(&self, script: &ScriptFile) -> Option<String> {
+        let Some(required) = &self.tags else {
+            return Some("the config has no `tags`, which selects nothing".to_owned());
+        };
+        let Some(tags) = &script.tags else {
+            return Some("it has no tags".to_owned());
+        };
+        let missing: Vec<&str> = required
+            .iter()
+            .filter(|tag| !tags.contains(tag))
+            .map(String::as_str)
+            .collect();
+        if !missing.is_empty() {
+            return Some(format!("it does not have the tag {}", missing.join(", ")));
+        }
+
+        let trigger = script.trigger_ports();
+        let ports = self.ports.as_ref()?;
+        let is_wanted = trigger.is_empty()
+            || trigger.iter().any(|(start, end)| {
+                ports
+                    .0
+                    .iter()
+                    .any(|(first, last)| start <= last && first <= end)
+            });
+        (!is_wanted).then(|| {
+            format!(
+                "it is not for port {}, the `ports` in the config",
+                describe_ranges(ports)
+            )
+        })
+    }
+
+    /// Which scripts this selects, in words.
+    fn describe(&self) -> String {
+        let tags = match &self.tags {
+            Some(tags) if tags.is_empty() => "scripts with any tag".to_owned(),
+            Some(tags) => format!("scripts with the tag {}", tags.join(" and ")),
+            None => "nothing, there are no `tags` in the config".to_owned(),
+        };
+        match &self.ports {
+            Some(ports) => format!("{tags}, for port {}", describe_ranges(ports)),
+            None => tags,
+        }
     }
 }
 
@@ -505,254 +417,169 @@ impl ScriptConfig {
 mod tests {
     use super::*;
 
-    #[test]
-    fn script_headers_preserve_literal_hash_characters() {
-        let fixture =
-            std::env::temp_dir().join(format!("rustscan-literal-hash-{}.txt", std::process::id()));
-        fs::write(&fixture, "#!/usr/bin/env python3\n#tags = [\"C#\"]\n#call_format = \"fixture {{ip}} {{port}} https://example.invalid/#section\"\n\n").unwrap();
-        let parsed = ScriptFile::new(fixture.clone());
-        fs::remove_file(fixture).unwrap();
-        let parsed = parsed.expect("valid TOML metadata");
-        assert_eq!(parsed.tags, Some(vec!["C#".to_owned()]));
-        assert_eq!(
-            parsed.call_format.as_deref(),
-            Some("fixture {{ip}} {{port}} https://example.invalid/#section")
-        );
+    const FIXTURES: &str = "fixtures/.rustscan_scripts";
+
+    fn config(text: &str) -> ScriptConfig {
+        toml::from_str(text).unwrap()
     }
 
-    #[test]
-    fn configured_tags_are_required_and_additional_script_tags_are_allowed() {
-        // These are parsed metadata only; no script is executed.
-        let script = |tags: &str| {
-            toml::from_str::<ScriptFile>(&format!(
-                "tags = {tags}\ncall_format = \"fixture {{{{ip}}}} {{{{port}}}}\"\n"
-            ))
-            .unwrap()
-        };
-        let scripts = vec![
-            script(r#"["core_approved", "example", "extra"]"#),
-            script(r#"["core_approved"]"#),
-            script(r#"["unrelated"]"#),
-        ];
-        let config: ScriptConfig =
-            toml::from_str(r#"tags = ["core_approved", "example"]"#).unwrap();
-        let selected = select_scripts(scripts, config.tags.as_deref());
-        assert_eq!(selected.len(), 1);
-        assert_eq!(
-            selected[0].tags.as_deref(),
-            Some(
-                [
-                    "core_approved".to_owned(),
-                    "example".to_owned(),
-                    "extra".to_owned()
-                ]
-                .as_slice()
-            )
-        );
-    }
-
-    #[test]
-    fn tag_selection_keeps_empty_and_absent_configuration_explicit() {
-        let tagged: ScriptFile = toml::from_str(r#"tags = ["example"]"#).unwrap();
-        let untagged: ScriptFile = toml::from_str("").unwrap();
-        // No selection configured keeps the existing opt-in behavior.
-        assert!(select_scripts(vec![tagged.clone(), untagged.clone()], None).is_empty());
-        // An explicitly empty list requires no tags, but files without any
-        // tag metadata remain excluded as before.
-        assert_eq!(select_scripts(vec![tagged, untagged], Some(&[])).len(), 1);
-    }
-
-    #[test]
-    fn find_and_parse_scripts() {
-        let scripts = find_scripts("fixtures/.rustscan_scripts".into()).unwrap();
-        let scripts = parse_scripts(scripts);
-        assert_eq!(scripts.len(), 1);
-    }
-
-    #[test]
-    #[should_panic]
-    fn find_invalid_folder() {
-        let _scripts = find_scripts("Cargo.toml".into()).unwrap();
-    }
-
-    #[test]
-    #[should_panic]
-    fn open_script_file_invalid_headers() {
-        ScriptFile::new("fixtures/.rustscan_scripts/test_script_invalid_headers.txt".into())
-            .unwrap();
-    }
-
-    #[test]
-    #[should_panic]
-    fn open_nonexisting_script_file() {
-        ScriptFile::new("qwertyuiop.txt".into()).unwrap();
-    }
-
-    #[test]
-    fn parse_txt_script() {
-        let script_f =
-            ScriptFile::new("fixtures/.rustscan_scripts/test_script.txt".into()).unwrap();
-        assert_eq!(
-            script_f.tags,
-            Some(vec!["core_approved".to_string(), "example".to_string()])
-        );
-        assert_eq!(
-            script_f.developer,
-            Some(vec![
-                "example".to_string(),
-                "https://example.org".to_string()
-            ])
-        );
-        assert_eq!(script_f.ports_separator, Some(",".to_string()));
-        assert_eq!(
-            script_f.call_format,
-            Some("fixture {{ip}} {{port}}".to_string())
-        );
-    }
-
-    #[test]
-    fn test_custom_directory_config() {
-        // Create test config
-        let config_str = r#"
-            tags = ["core_approved", "example"]
-            directory = "fixtures/.rustscan_scripts"
-        "#;
-
-        let config: ScriptConfig = toml::from_str(config_str).unwrap();
-        assert_eq!(
-            config.directory,
-            Some("fixtures/.rustscan_scripts".to_string())
-        );
-
-        // Test that the directory is actually used
-        let script_dir_base = PathBuf::from(config.directory.unwrap());
-        let scripts = find_scripts(script_dir_base).unwrap();
-
-        // Verify we found the test script
-        assert!(scripts.iter().any(|p| p
-            .file_name()
-            .and_then(|f| f.to_str())
-            .map(|s| s == "test_script.txt")
-            .unwrap_or(false)));
-    }
-
-    #[test]
-    fn test_default_directory_fallback() {
-        let config_str = r#"
-            tags = ["core_approved", "example"]
-        "#;
-
-        let config: ScriptConfig = toml::from_str(config_str).unwrap();
-        assert_eq!(config.directory, None);
-
-        // Test fallback to home directory
-        let script_dir_base = if let Some(config_directory) = &config.directory {
-            PathBuf::from(config_directory)
-        } else {
-            dirs::home_dir().unwrap()
-        };
-
-        assert_eq!(script_dir_base, dirs::home_dir().unwrap());
-    }
-
-    fn script_with_call_format(call_format: &str) -> ScriptFile {
+    fn script(tags: &[&str], port: Option<&str>) -> ScriptFile {
         ScriptFile {
-            path: Some(PathBuf::from("/tmp/script.txt")),
-            tags: None,
-            developer: None,
-            port: None,
-            ports_separator: None,
-            call_format: Some(call_format.to_string()),
+            tags: Some(tags.iter().map(ToString::to_string).collect()),
+            port: port.map(|port| port.parse().unwrap()),
+            ..ScriptFile::default()
         }
     }
 
-    #[test]
-    fn missing_script_program_is_reported() {
-        let scripts = vec![script_with_call_format(
-            "definitely-not-a-real-binary {{ip}}",
-        )];
-        let err = verify_script_programs(&scripts).unwrap_err();
-        assert!(err.to_string().contains("definitely-not-a-real-binary"));
+    /// The fixture folder, read as `--scripts custom` would.
+    fn fixture_folder() -> ScriptFolder {
+        ScriptFolder::read(Some(Path::new("fixtures/.rustscan_scripts.toml"))).unwrap()
     }
 
     #[test]
-    fn available_script_program_is_accepted() {
-        // `sh` is what the scripts are actually run through, so it is present
-        // on every platform that can execute them.
-        let scripts = vec![script_with_call_format("sh -c true {{ip}}")];
-        assert!(verify_script_programs(&scripts).is_ok());
+    fn default_script_is_valid() {
+        let script = default_script();
+        assert_eq!(script.name(), "nmap");
+        assert!(command::check_placeholders(&script.call_format.unwrap()).is_ok());
     }
 
     #[test]
-    fn placeholder_and_assignment_prefixes_are_skipped() {
-        let scripts = vec![
-            script_with_call_format("{{script}} {{ip}} {{port}}"),
-            script_with_call_format("FOO=bar definitely-not-a-real-binary"),
-            script_with_call_format("/opt/custom/nmap {{ip}}"),
-        ];
-        assert!(verify_script_programs(&scripts).is_ok());
+    fn all_tags_of_the_config_are_required_and_others_are_allowed() {
+        let config = config(r#"tags = ["core_approved", "example"]"#);
+
+        let more = script(&["core_approved", "example", "extra"], None);
+        assert_eq!(config.reason_to_skip(&more), None);
+
+        let reason = config.reason_to_skip(&script(&["core_approved"], None));
+        assert_eq!(reason.unwrap(), "it does not have the tag example");
     }
 
     #[test]
-    fn script_failure_message_keeps_bare_exit_code_for_empty_stderr() {
-        assert_eq!(script_failure_message(2, b""), "Exit code = 2");
-        assert_eq!(script_failure_message(127, b"  \n "), "Exit code = 127");
+    fn missing_and_empty_tags_are_told_apart() {
+        let tagged = script(&["example"], None);
+        let untagged = ScriptFile::default();
+
+        assert!(config("").reason_to_skip(&tagged).is_some());
+        // An empty list requires no tags, but a script without any is left out.
+        assert!(config("tags = []").reason_to_skip(&tagged).is_none());
+        assert!(config("tags = []").reason_to_skip(&untagged).is_some());
     }
 
     #[test]
-    fn script_failure_message_appends_trimmed_stderr() {
-        let message = script_failure_message(2, b"python: can't open file 'x.py'\n");
+    fn config_ports_only_leave_out_scripts_for_other_ports() {
+        let config = config("tags = []\nports = [\"80\", \"8000-8100\"]");
 
-        assert_eq!(message, "Exit code = 2: python: can't open file 'x.py'");
-    }
-
-    #[test]
-    fn script_failure_message_bounds_long_and_lossy_stderr() {
-        let long = "e".repeat(600);
-        let message = script_failure_message(1, long.as_bytes());
-
-        assert!(message.starts_with("Exit code = 1: "));
-        assert!(message.ends_with('…'));
-        assert_eq!(message.chars().count(), "Exit code = 1: ".len() + 500 + 1);
-
-        // Invalid UTF-8 must not panic; it degrades to replacement characters.
-        let message = script_failure_message(1, b"bad \xff bytes");
-        assert!(message.contains("bad � bytes"));
-    }
-
-    #[test]
-    fn script_run_without_path_returns_error_instead_of_panicking() {
-        // Returns before any template is executed, so no process is spawned.
-        let script = Script::build(
-            None,
-            "127.0.0.1".parse().unwrap(),
-            vec![80],
-            None,
-            None,
-            None,
-            Some("run {{script}} {{ip}} {{port}}".to_owned()),
+        for port in [None, Some("80"), Some("443,80"), Some("8050-9000")] {
+            assert_eq!(config.reason_to_skip(&script(&["a"], port)), None);
+        }
+        let reason = config.reason_to_skip(&script(&["a"], Some("443")));
+        assert_eq!(
+            reason.unwrap(),
+            "it is not for port 80,8000-8100, the `ports` in the config"
         );
 
-        let err = script.run().unwrap_err();
-        assert!(err.to_string().contains("no file path"));
+        let http = ScriptFile {
+            services: vec!["http".to_owned()],
+            ..script(&["a"], None)
+        };
+        assert_eq!(config.reason_to_skip(&http), None);
     }
 
     #[test]
-    #[cfg(unix)]
-    fn script_run_with_non_utf8_path_returns_error() {
-        use std::os::unix::ffi::OsStrExt;
-        let bad_path = PathBuf::from(std::ffi::OsStr::from_bytes(b"/tmp/\xffbad.txt"));
-        let script = Script::build(
-            Some(bad_path),
-            "127.0.0.1".parse().unwrap(),
-            vec![80],
-            None,
-            None,
-            None,
-            Some("run {{script}} {{ip}} {{port}}".to_owned()),
+    fn example_config_is_valid() {
+        let config = ScriptConfig::read(Path::new("fixtures/test_rustscan_scripts.toml")).unwrap();
+        assert_eq!(config.ports, Some(PortRanges(vec![(80, 80)])));
+        assert_eq!(config.directory, None);
+    }
+
+    #[test]
+    fn invalid_config_explains_windows_paths() {
+        let path = std::env::temp_dir().join(format!("rustscan-config-{}", std::process::id()));
+        fs::write(&path, "tags = []\ndirectory = \"C:\\Users\\me\"\n").unwrap();
+        let error = ScriptConfig::read(&path).unwrap_err().to_string();
+        fs::remove_file(&path).unwrap();
+        assert!(error.contains("single quotes"), "{}", error);
+
+        let error = ScriptConfig::read(&path).unwrap_err().to_string();
+        assert!(error.contains("Can't read the script config"), "{}", error);
+        assert!(error.contains(GUIDE), "{}", error);
+
+        let error = find_scripts(Path::new("C:\tools")).unwrap_err().to_string();
+        assert!(error.contains("single quotes"), "{}", error);
+    }
+
+    #[test]
+    fn scripts_folder_has_to_be_a_folder() {
+        assert!(find_scripts(Path::new("Cargo.toml")).is_err());
+    }
+
+    #[test]
+    fn scripts_are_found_by_full_path_in_order_and_folders_are_skipped() {
+        let names = |files: &[PathBuf]| -> Vec<String> {
+            let name = |path: &PathBuf| path.file_name().unwrap().to_string_lossy().into_owned();
+            files.iter().map(name).collect()
+        };
+
+        let files = find_scripts(Path::new(FIXTURES)).unwrap();
+        assert!(files.iter().all(|path| path.is_absolute()));
+        assert_eq!(
+            names(&files),
+            ["test_script.txt", "test_script_invalid_headers.txt"]
         );
 
-        let err = script.run().unwrap_err();
-        assert!(err.to_string().contains("not valid UTF-8"));
+        // `fixtures` contains a folder. Reading one as a script used to hang.
+        let files = find_scripts(Path::new("fixtures")).unwrap();
+        assert!(!names(&files).contains(&".rustscan_scripts".to_owned()));
+    }
+
+    #[test]
+    fn broken_scripts_are_reported_and_the_others_selected() {
+        let selected = fixture_folder().select();
+
+        assert_eq!(selected.scripts.len(), 1);
+        assert_eq!(selected.scripts[0].name(), "test_script.txt");
+        assert_eq!(selected.warnings.len(), 1);
+        assert!(selected.warnings[0].contains("test_script_invalid_headers.txt: line 2: "));
+    }
+
+    #[test]
+    fn selecting_nothing_is_reported() {
+        let mut folder = fixture_folder();
+        folder.config.tags = Some(vec!["nothing".to_owned()]);
+
+        let selected = folder.select();
+
+        assert!(selected.scripts.is_empty());
+        assert!(selected.warnings[1].contains("--scripts list"));
+    }
+
+    #[test]
+    fn list_shows_what_runs_and_why_the_rest_does_not() {
+        let mut folder = fixture_folder();
+        let list = folder.describe();
+        let (will_run, will_not_run) = list.split_once("Will not run").unwrap();
+        assert!(will_run
+            .contains("scripts with the tag core_approved and example, for port 80,443,8080"));
+        assert!(will_run.contains(
+            "  test_script.txt\n    when: any port is open\n    command: fixture {{ip}} {{port}}\n"
+        ));
+        assert!(will_not_run.contains("test_script_invalid_headers.txt: its header is invalid"));
+
+        folder.config.tags = Some(vec!["other".to_owned()]);
+        let list = folder.describe();
+        assert!(list.contains("custom:\n  none\n"));
+        assert!(list.contains("  test_script.txt: it does not have the tag other\n"));
+    }
+
+    #[test]
+    fn triggers_are_described_with_their_ports() {
+        let script = ScriptFile {
+            services: vec!["https".to_owned()],
+            ..script(&[], Some("80,8000-8100"))
+        };
+        assert_eq!(
+            describe_trigger(&script),
+            "open: port 80,8000-8100 or https (port 443,8443)"
+        );
     }
 }

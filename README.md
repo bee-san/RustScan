@@ -15,7 +15,7 @@
 
 ![fast][speed-1]
 
-The Modern Port Scanner. **Find ports quickly (3 seconds at its fastest)**. Run scripts through our scripting engine (Python, Lua, Shell supported).
+The Modern Port Scanner. **Find ports quickly (3 seconds at its fastest)**. Run scripts through our scripting engine (Python, Perl, Lua, Shell and any other language).
 
 # 🛠️ Installation
 
@@ -62,6 +62,7 @@ Some antivirus programs flag RustScan as a "hacktool", "riskware" or "potentiall
 | :book: [Installation Guide][toc-install] | :books: [Documentation][links-table-2] | :parrot: [Discord][discord] |
 |                                          | :penguin: [ARM Support](docs/arm-support.md) |                           |
 |                                          | :page_facing_up: [Exporting Nmap Reports](docs/exporting-nmap-reports.md) |                           |
+|                                          | :scroll: [Scripting Guide](docs/scripting.md) |                           |
 
 ## 🙋 Table of Contents
 
@@ -100,13 +101,32 @@ Every pull request is reviewed by **one** person, but more often than not, **two
 
 ### _RustScan piping results into the custom Python script_
 
-RustScan has a new scripting engine that allows anyone to write scripts in most languages. Python, Lua, and Shell are all supported.
+RustScan has a scripting engine that runs your scripts, in whatever language you feel comfortable with, on the ports it finds.
 
-Want to take your found ports and pipe them into Nmap for further analysis? That's possible. Want to run `smb-enum` if SMB is found open? Possible.
+Want to take your found ports and pipe them into Nmap for further analysis? That's possible, and the default. Want to run `smb-enum` if SMB is found open? Possible.
 
-The possibilities are endless -- and you can write scripts in whatever language you feel comfortable with.
+A script says in its first lines when and how to run it:
 
-[Read more here][extensible-2].
+```python
+#!/usr/bin/env python3
+#tags = ["web"]
+#services = ["http", "https"]
+#call_format = "python3 {{script}} {{ip}} {{each_port}}"
+
+import sys
+
+print("Found a web server on", sys.argv[1], "port", sys.argv[2])
+```
+
+Put it in `~/.rustscan_scripts`, and `tags = ["web"]` in `~/.rustscan_scripts.toml`. Then:
+
+```sh
+rustscan --scripts list                      # What would run, and why
+rustscan -a 192.168.0.0/24 --scripts custom  # Scripts start as soon as a host is scanned
+rustscan -a 192.168.0.0/24 --scripts custom --scripts-output json
+```
+
+[Read the scripting guide][extensible-2] for time limits, JSON output, all placeholders and examples in Python, Shell and Perl.
 
 ## 🌊 Adaptive
 
@@ -212,7 +232,7 @@ This project follows the [all-contributors](https://github.com/all-contributors/
 [repology-1]: https://repology.org/project/rustscan/versions "Packaging Status"
 [install-1]: https://github.com/RustScan/RustScan/wiki/Installation-Guide "Installation guide"
 [accessible-2]: https://bees.substack.com/p/making-hacking-accessible "Making Hacking Accessible"
-[extensible-2]: https://github.com/RustScan/RustScan/wiki/RustScan-Scripting-Engine "Scripting Engine"
+[extensible-2]: docs/scripting.md "Scripting guide"
 [speed-2]: https://github.com/sharkdp/hyperfine "Hyperfine"
 [speed-3]: https://github.com/RustScan/RustScan/wiki/Increasing-Speed-&-Accuracy "Increasing Speed & Accuracy"
 [toc-community]: https://github.com/RustScan/RustScan#-community "Community"

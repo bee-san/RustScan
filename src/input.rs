@@ -24,6 +24,7 @@ pub enum ScanOrder {
 ///   - none will avoid running any script, only portscan results will be shown.
 ///   - default will run the default embedded nmap script, that's part of RustScan since the beginning.
 ///   - custom will read the ScriptConfig file and the available scripts in the predefined folders
+///   - list shows what custom would run and why, without scanning (command line only)
 #[derive(Deserialize, Debug, ValueEnum, Clone, PartialEq, Eq, Copy)]
 pub enum ScriptsRequired {
     #[serde(alias = "none")]
@@ -32,6 +33,18 @@ pub enum ScriptsRequired {
     Default,
     #[serde(alias = "custom")]
     Custom,
+    #[serde(skip)]
+    List,
+}
+
+/// How the results of scripts are printed.
+#[derive(Deserialize, Debug, ValueEnum, Clone, PartialEq, Eq, Copy)]
+#[serde(rename_all = "lowercase")]
+pub enum ScriptsOutput {
+    /// Text for people, along with everything else RustScan prints.
+    Text,
+    /// One JSON object per line for each host with open ports, and nothing else.
+    Json,
 }
 
 /// The port ranges to scan, as inclusive `(start, end)` pairs.
@@ -214,9 +227,44 @@ pub struct Opts {
     #[arg(long, value_enum, ignore_case = true, default_value = "serial")]
     pub scan_order: ScanOrder,
 
-    /// Level of scripting required for the run.
+    /// Which scripts to run on hosts with open ports: "default" is Nmap,
+    /// "custom" the scripts selected by ~/.rustscan_scripts.toml and "none"
+    /// nothing. "list" shows which custom scripts would run, and why, without
+    /// scanning. See docs/scripting.md.
     #[arg(long, value_enum, ignore_case = true, default_value = "default")]
     pub scripts: ScriptsRequired,
+
+    /// Script config to use instead of ~/.rustscan_scripts.toml.
+    #[arg(long, value_name = "FILE")]
+    pub scripts_config: Option<PathBuf>,
+
+    /// How many hosts to run scripts on at the same time.
+    #[arg(long, value_name = "N", default_value = "4", value_parser = clap::value_parser!(u16).range(1..))]
+    pub scripts_parallel: u16,
+
+    /// Stop a script after this many seconds, unless it sets its own
+    /// `timeout`. 0 means no limit.
+    #[arg(long, value_name = "SECONDS", default_value = "0")]
+    pub scripts_timeout: u64,
+
+    /// How to print results. "json" prints one JSON object per line for each
+    /// host with open ports, and nothing else.
+    #[arg(
+        long,
+        value_enum,
+        ignore_case = true,
+        default_value = "text",
+        conflicts_with = "greppable"
+    )]
+    pub scripts_output: ScriptsOutput,
+
+    /// How many hosts to scan at a time. Scripts start on a host once all its
+    /// ports are scanned, so with fewer hosts at a time the first scripts
+    /// start sooner. 0 scans all hosts together, which is the gentlest on each
+    /// of them. By default this depends on the batch size if scripts are going
+    /// to run, and is 0 if not or if there is an --interval.
+    #[arg(long, value_name = "N")]
+    pub host_group: Option<usize>,
 
     /// Scan the top ports from the config file's `ports` list instead of
     /// the full range. Explicit `--ports`/`--range` take precedence.
@@ -329,6 +377,13 @@ impl Opts {
         if !self.no_config {
             self.merge_required(config);
             self.merge_optional(config);
+            // These exclude each other, so asking for JSON on the command
+            // line overrides `greppable` in the config file.
+            if self.scripts_output == ScriptsOutput::Json
+                && self.cli_args.contains("scripts_output")
+            {
+                self.greppable = false;
+            }
         }
         self.apply_top_ports(config);
     }
@@ -347,8 +402,22 @@ impl Opts {
         }
 
         merge_required!(
-            addresses, greppable, accessible, batch_size, timeout, tries, scan_order, scripts,
-            command, udp, no_banner, closed, interval
+            addresses,
+            greppable,
+            accessible,
+            batch_size,
+            timeout,
+            tries,
+            scan_order,
+            scripts,
+            scripts_parallel,
+            scripts_timeout,
+            scripts_output,
+            command,
+            udp,
+            no_banner,
+            closed,
+            interval
         );
     }
 
@@ -369,6 +438,8 @@ impl Opts {
             ulimit,
             exclude_ports,
             exclude_addresses,
+            scripts_config,
+            host_group,
             stop_after
         );
     }
@@ -427,6 +498,11 @@ impl Default for Opts {
             no_banner: false,
             top: false,
             scripts: ScriptsRequired::Default,
+            scripts_config: None,
+            scripts_parallel: 4,
+            scripts_timeout: 0,
+            scripts_output: ScriptsOutput::Text,
+            host_group: None,
             config_path: None,
             exclude_ports: None,
             exclude_addresses: None,
@@ -458,6 +534,11 @@ pub struct Config {
     scan_order: Option<ScanOrder>,
     command: Option<Vec<String>>,
     scripts: Option<ScriptsRequired>,
+    scripts_config: Option<PathBuf>,
+    scripts_parallel: Option<u16>,
+    scripts_timeout: Option<u64>,
+    scripts_output: Option<ScriptsOutput>,
+    host_group: Option<usize>,
     exclude_ports: Option<Vec<u16>>,
     exclude_addresses: Option<Vec<String>>,
     udp: Option<bool>,
@@ -484,6 +565,11 @@ impl Config {
     /// udp = false
     /// closed = false
     /// interval = 0
+    /// scripts = "custom"
+    /// scripts_parallel = 4
+    /// scripts_timeout = 60
+    /// scripts_output = "json"
+    /// host_group = 16
     /// stop_after = 1
     ///
     pub fn read(custom_config_path: Option<PathBuf>) -> Self {
@@ -562,7 +648,7 @@ mod tests {
     use std::collections::HashSet;
     use std::num::NonZeroUsize;
 
-    use super::{Config, Opts, PortRanges, ScanOrder, ScriptsRequired};
+    use super::{Config, Opts, PortRanges, ScanOrder, ScriptsOutput, ScriptsRequired};
 
     impl Config {
         fn default() -> Self {
@@ -580,6 +666,11 @@ mod tests {
                 resolver: None,
                 scan_order: Some(ScanOrder::Random),
                 scripts: None,
+                scripts_config: None,
+                scripts_parallel: None,
+                scripts_timeout: None,
+                scripts_output: None,
+                host_group: None,
                 exclude_ports: None,
                 exclude_addresses: None,
                 udp: Some(false),
@@ -617,7 +708,8 @@ mod tests {
         assert_config_script_mode("None", ScriptsRequired::None);
         assert_config_script_mode("Default", ScriptsRequired::Default);
         assert_config_script_mode("Custom", ScriptsRequired::Custom);
-        for invalid in ["disabled", "unknown", ""] {
+        // Listing instead of scanning only makes sense on the command line.
+        for invalid in ["disabled", "unknown", "", "list", "List"] {
             assert!(toml::from_str::<Config>(&format!("scripts = \"{invalid}\"")).is_err());
         }
     }
@@ -637,6 +729,72 @@ mod tests {
             let config = Config::read(Some(fixture.clone()));
             std::fs::remove_file(fixture).unwrap();
             assert_eq!(config.scripts, Some(expected));
+        }
+    }
+
+    #[test]
+    fn script_options_come_from_cli_then_config() {
+        let config: Config = toml::from_str(
+            "scripts_config = \"a.toml\"\nscripts_parallel = 2\nscripts_timeout = 30\n\
+             scripts_output = \"json\"\nhost_group = 16\n",
+        )
+        .unwrap();
+
+        let mut opts = Opts::try_read_from(["rustscan", "-a", "127.0.0.1"]).unwrap();
+        assert_eq!((opts.scripts_parallel, opts.scripts_timeout), (4, 0));
+        assert_eq!(
+            (opts.scripts_output, opts.host_group),
+            (ScriptsOutput::Text, None)
+        );
+        opts.merge(&config);
+        assert_eq!(opts.scripts_config, Some("a.toml".into()));
+        assert_eq!((opts.scripts_parallel, opts.scripts_timeout), (2, 30));
+        assert_eq!(
+            (opts.scripts_output, opts.host_group),
+            (ScriptsOutput::Json, Some(16))
+        );
+
+        let mut opts = Opts::try_read_from([
+            "rustscan",
+            "--scripts-config=b.toml",
+            "--scripts-parallel=8",
+            "--scripts-timeout=5",
+            "--scripts-output=text",
+            "--host-group=1",
+        ])
+        .unwrap();
+        opts.merge(&config);
+        assert_eq!(opts.scripts_config, Some("b.toml".into()));
+        assert_eq!((opts.scripts_parallel, opts.scripts_timeout), (8, 5));
+        assert_eq!(
+            (opts.scripts_output, opts.host_group),
+            (ScriptsOutput::Text, Some(1))
+        );
+    }
+
+    #[test]
+    fn json_and_greppable_on_the_command_line_win_over_the_config() {
+        let merged = |args: [&str; 2], config: &str| {
+            let mut opts = Opts::try_read_from(args).unwrap();
+            opts.merge(&toml::from_str(config).unwrap());
+            (opts.greppable, opts.scripts_output)
+        };
+
+        assert_eq!(
+            merged(["rustscan", "--scripts-output=json"], "greppable = true"),
+            (false, ScriptsOutput::Json)
+        );
+        let (greppable, _) = merged(["rustscan", "-g"], "scripts_output = \"json\"");
+        assert!(greppable);
+    }
+
+    #[test]
+    fn script_options_that_make_no_sense_are_rejected() {
+        for args in [
+            ["rustscan", "--scripts-parallel=0", "--accessible"],
+            ["rustscan", "--scripts-output=json", "--greppable"],
+        ] {
+            assert!(Opts::try_read_from(args).is_err(), "{:?}", args);
         }
     }
 

@@ -1,0 +1,524 @@
+//! Runs the `rustscan` binary with custom scripts against ports on this
+//! machine.
+//!
+//! The folder the scripts are in has a space and an `&` in its name, so every
+//! test also checks that paths are quoted.
+
+use serde_json::Value;
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{Ipv4Addr, TcpListener, ToSocketAddrs};
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+/// A script config and folder, removed when the test is over.
+struct Scripts {
+    root: PathBuf,
+}
+
+impl Scripts {
+    fn new(test: &str) -> Self {
+        let name = format!("rustscan {test} & co {}", std::process::id());
+        let root = std::env::temp_dir().join(name);
+        fs::create_dir_all(root.join("scripts")).unwrap();
+
+        let scripts = Self { root };
+        let config = format!(
+            "tags = [\"test\"]\ndirectory = '{}'\n",
+            scripts.folder().display()
+        );
+        fs::write(scripts.config(), config).unwrap();
+        scripts
+    }
+
+    fn config(&self) -> PathBuf {
+        self.root.join("config.toml")
+    }
+
+    fn folder(&self) -> PathBuf {
+        self.root.join("scripts")
+    }
+
+    /// Adds a file to the folder as it is.
+    fn add_file(self, name: &str, content: &str) -> Self {
+        fs::write(self.folder().join(name), content).unwrap();
+        self
+    }
+
+    /// Adds a script for the shell of this system. `header` holds settings to
+    /// add, and `arguments` is what the script is called with.
+    #[cfg(not(windows))]
+    fn add(self, name: &str, header: &str, arguments: &str, body: &str) -> Self {
+        let content = format!(
+            "#!/bin/sh\n#tags = [\"test\"]\n#{header}\n#call_format = \"sh {{{{script}}}} {arguments}\"\n\n{body}\n"
+        );
+        self.add_file(&format!("{name}.sh"), &content)
+    }
+
+    #[cfg(windows)]
+    fn add(self, name: &str, header: &str, arguments: &str, body: &str) -> Self {
+        let content = format!(
+            "@echo off\r\n:: tags = [\"test\"]\r\n:: {header}\r\n:: call_format = \"{{{{script}}}} {arguments}\"\r\n\r\n{body}\r\n"
+        );
+        self.add_file(&format!("{name}.bat"), &content)
+    }
+
+    fn command(&self, arguments: &[&str]) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_rustscan"));
+        command
+            .args(["--no-config", "--no-banner", "--accessible", "-b", "10"])
+            .arg("--scripts-config")
+            .arg(self.config())
+            .stdin(Stdio::null());
+        if !arguments.contains(&"--scripts") {
+            command.args(["--scripts", "custom"]);
+        }
+        command.args(arguments);
+        command
+    }
+
+    /// Runs RustScan and returns what it printed.
+    fn run(&self, arguments: &[&str]) -> String {
+        let output = self.command(arguments).output().unwrap();
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{}{}", stdout, stderr);
+        stdout
+    }
+
+    /// Runs RustScan with JSON output and returns the hosts.
+    fn run_json(&self, arguments: &[&str]) -> Vec<Value> {
+        let output = self.run(&[&["--scripts-output", "json"], arguments].concat());
+        output
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+}
+
+impl Drop for Scripts {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+/// Opens a port on 127.0.0.1.
+fn listen() -> (TcpListener, String) {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = listener.local_addr().unwrap().port().to_string();
+    (listener, port)
+}
+
+/// What the only script that ran on the only host printed.
+fn only_stdout(hosts: &[Value]) -> &str {
+    assert_eq!(hosts.len(), 1, "{:?}", hosts);
+    assert_eq!(
+        hosts[0]["scripts"].as_array().unwrap().len(),
+        1,
+        "{:?}",
+        hosts
+    );
+    let script = &hosts[0]["scripts"][0];
+    assert_eq!(script["error"], Value::Null, "{:?}", hosts);
+    script["stdout"].as_str().unwrap().trim_end()
+}
+
+const PRINT_ARGUMENTS: &str = if cfg!(windows) {
+    "echo ran with %*"
+} else {
+    "echo \"ran with $*\""
+};
+const FAIL: &str = if cfg!(windows) {
+    "echo half done\r\necho it broke 1>&2\r\nexit /b 3"
+} else {
+    "echo half done\necho 'it broke' >&2\nexit 3"
+};
+/// Prints something, and then hangs in another program than the shell.
+const HANG: &str = if cfg!(windows) {
+    "echo started\r\nping -n 60 127.0.0.1 >nul"
+} else {
+    "echo started\nsleep 60\necho done"
+};
+
+#[test]
+fn json_has_the_result_of_a_script_on_an_open_port() {
+    let (_listener, port) = listen();
+    let scripts = Scripts::new("json").add(
+        "a",
+        &format!("port = \"{port}\""),
+        "{{ip}} {{port}} {{open_port_count}} {{hostname}}",
+        PRINT_ARGUMENTS,
+    );
+
+    let hosts = scripts.run_json(&["-a", "127.0.0.1", "-p", &port]);
+
+    let port_number: u16 = port.parse().unwrap();
+    assert_eq!(
+        only_stdout(&hosts),
+        format!("ran with 127.0.0.1 {port} 1 127.0.0.1")
+    );
+    assert_eq!(hosts[0]["ip"], "127.0.0.1");
+    assert_eq!(hosts[0]["hostname"], Value::Null);
+    assert_eq!(hosts[0]["open_ports"], serde_json::json!([port_number]));
+    let script = &hosts[0]["scripts"][0];
+    assert_eq!(script["ports"], serde_json::json!([port_number]));
+    assert_eq!(script["exit_code"], 0);
+    assert_eq!(script["timed_out"], false);
+}
+
+#[test]
+fn text_output_shows_what_scripts_print_and_why_they_fail() {
+    let (_listener, port) = listen();
+    let scripts = Scripts::new("text")
+        .add("a", "", "{{ip}} {{port}}", PRINT_ARGUMENTS)
+        .add("b", "", "", FAIL);
+
+    let output = scripts.run(&["-a", "127.0.0.1", "-p", &port]);
+
+    assert!(
+        output.contains(&format!("Open 127.0.0.1:{port}")),
+        "{}",
+        output
+    );
+    assert!(
+        output.contains(&format!("ran with 127.0.0.1 {port}")),
+        "{}",
+        output
+    );
+    assert!(output.contains("half done"), "{}", output);
+    let error = " on 127.0.0.1: Exit code = 3: it broke";
+    assert!(output.contains(error), "{}", output);
+}
+
+#[test]
+fn arguments_after_two_dashes_go_to_the_script() {
+    let (_listener, port) = listen();
+    let scripts = Scripts::new("extra").add("a", "", "{{ip}}", PRINT_ARGUMENTS);
+
+    let hosts = scripts.run_json(&["-a", "127.0.0.1", "-p", &port, "--", "-x", "1"]);
+
+    assert_eq!(only_stdout(&hosts), "ran with 127.0.0.1 -x 1");
+}
+
+#[test]
+fn scripts_only_run_if_their_port_is_open() {
+    let (_listener, port) = listen();
+    let scripts = Scripts::new("trigger").add("a", "port = 1", "{{ip}}", PRINT_ARGUMENTS);
+
+    let hosts = scripts.run_json(&["-a", "127.0.0.1", "-p", &port]);
+
+    assert_eq!(hosts[0]["scripts"], serde_json::json!([]));
+}
+
+#[test]
+fn each_port_runs_the_script_once_per_port() {
+    let (_listener, first) = listen();
+    let (_other_listener, second) = listen();
+    let scripts = Scripts::new("each").add("a", "", "{{each_port}} {{ports}}", PRINT_ARGUMENTS);
+
+    let hosts = scripts.run_json(&["-a", "127.0.0.1", "-p", &format!("{first},{second}")]);
+
+    let mut ports: [u16; 2] = [first.parse().unwrap(), second.parse().unwrap()];
+    ports.sort_unstable();
+    let [first, second] = ports;
+    for (i, port) in ports.iter().enumerate() {
+        let script = &hosts[0]["scripts"][i];
+        assert_eq!(script["ports"], serde_json::json!([port]));
+        assert_eq!(
+            script["stdout"].as_str().unwrap().trim_end(),
+            format!("ran with {port} {first},{second}")
+        );
+    }
+}
+
+/// The scan ends before the last port of the host.
+#[test]
+fn scripts_run_if_the_scan_stops_early() {
+    let (_listener, first) = listen();
+    let (_other_listener, second) = listen();
+    let scripts = Scripts::new("stop").add("a", "", "{{open_port_count}}", PRINT_ARGUMENTS);
+
+    let ports = format!("{first},{second}");
+    let hosts = scripts.run_json(&["-a", "127.0.0.1", "-p", &ports, "--stop-after", "1"]);
+
+    assert_eq!(only_stdout(&hosts), "ran with 1");
+}
+
+#[test]
+fn hostname_is_the_name_the_user_gave() {
+    // This can be the IPv4 or the IPv6 address.
+    let address = ("localhost", 0).to_socket_addrs().unwrap().next().unwrap();
+    let listener = TcpListener::bind(address).unwrap();
+    let port = listener.local_addr().unwrap().port().to_string();
+    let scripts = Scripts::new("hostname").add("a", "", "{{hostname}}", PRINT_ARGUMENTS);
+
+    let hosts = scripts.run_json(&["-a", "localhost", "-p", &port]);
+
+    assert_eq!(only_stdout(&hosts), "ran with localhost");
+    assert_eq!(hosts[0]["hostname"], "localhost");
+}
+
+#[test]
+fn a_script_that_takes_too_long_is_stopped() {
+    let (_listener, port) = listen();
+    let scripts = Scripts::new("timeout")
+        .add("a", "timeout = 2", "", HANG)
+        .add("b", "", "", HANG);
+    let start = Instant::now();
+
+    let hosts = scripts.run_json(&["-a", "127.0.0.1", "-p", &port, "--scripts-timeout", "1"]);
+
+    assert!(start.elapsed() < Duration::from_secs(30));
+    for (i, seconds) in [2, 1].iter().enumerate() {
+        let script = &hosts[0]["scripts"][i];
+        assert_eq!(script["timed_out"], true);
+        assert_eq!(script["exit_code"], Value::Null);
+        assert_eq!(script["stdout"].as_str().unwrap().trim_end(), "started");
+        assert_eq!(script["error"], format!("Stopped after {seconds} seconds"));
+    }
+}
+
+/// #670: scripts used to wait for the scan of every host.
+#[test]
+fn scripts_run_while_other_hosts_are_still_being_scanned() {
+    let (_listener, port) = listen();
+    let scripts = Scripts::new("early").add("a", "", "{{ip}}", PRINT_ARGUMENTS);
+
+    // The interval puts 5 seconds between the scans of the two hosts.
+    let mut rustscan = scripts
+        .command(&["-a", "127.0.0.1,192.0.2.1", "-p", &port, "-t", "100"])
+        .args(["--host-group", "1", "--interval", "5000"])
+        .args(["--scripts-output", "json"])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut output = BufReader::new(rustscan.stdout.take().unwrap());
+    let mut line = String::new();
+    output.read_line(&mut line).unwrap();
+    let first_result = Instant::now();
+    let mut rest = String::new();
+    output.read_to_string(&mut rest).unwrap();
+
+    assert!(rustscan.wait().unwrap().success());
+    assert!(line.contains("ran with 127.0.0.1"), "{}", line);
+    assert_eq!(rest, "");
+    assert!(first_result.elapsed() > Duration::from_secs(1));
+}
+
+/// Only Linux has all of 127.0.0.0/8 without setting it up.
+#[test]
+#[cfg(target_os = "linux")]
+fn no_more_scripts_run_at_once_than_allowed() {
+    let listener = TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap();
+    let port = listener.local_addr().unwrap().port().to_string();
+    let scripts = Scripts::new("parallel").add(
+        "a",
+        "",
+        "{{ip}}",
+        "cd \"$(dirname \"$0\")/..\"\n\
+         touch \"running $1\"\n\
+         sleep 0.5\n\
+         ls | grep -c running\n\
+         sleep 0.2\n\
+         rm \"running $1\"",
+    );
+
+    let addresses = "127.0.0.1,127.0.0.2,127.0.0.3,127.0.0.4,127.0.0.5,127.0.0.6";
+    for limit in [1, 3] {
+        let parallel = format!("--scripts-parallel={limit}");
+        let hosts = scripts.run_json(&["-a", addresses, "-p", &port, &parallel]);
+
+        assert_eq!(hosts.len(), 6);
+        let most = hosts
+            .iter()
+            .map(|host| host["scripts"][0]["stdout"].as_str().unwrap().trim_end())
+            .map(|running| running.parse::<u16>().unwrap())
+            .max();
+        assert_eq!(most, Some(limit));
+    }
+}
+
+#[test]
+fn list_explains_the_selection_without_scanning() {
+    let scripts = Scripts::new("list")
+        .add("a", "services = \"https\"", "{{ip}}", PRINT_ARGUMENTS)
+        .add_file(
+            "b.sh",
+            "#!/bin/sh\n#tags = [\"other\"]\n#call_format = \"b\"\n",
+        )
+        .add_file(
+            "c.sh",
+            "#!/bin/sh\n#tags = [\"test\"]\n#call_fromat = \"c\"\n",
+        )
+        .add_file("notes.txt", "Some notes.\n");
+
+    let output = scripts.run(&["--scripts", "list"]);
+
+    for expected in [
+        "when: open: https (port 443,8443)",
+        "b.sh: it does not have the tag test",
+        "c.sh: its header is invalid: ",
+        "notes.txt: it has no script header",
+    ] {
+        assert!(output.contains(expected), "{}\n{}", expected, output);
+    }
+}
+
+#[test]
+fn a_broken_script_is_reported_and_the_others_run() {
+    let (_listener, port) = listen();
+    let scripts = Scripts::new("broken")
+        .add("a", "", "{{ip}}", PRINT_ARGUMENTS)
+        .add_file(
+            "b.sh",
+            "#!/bin/sh\n#tags = \"test\"\n#call_format = \"b\"\n",
+        );
+
+    let output = scripts.run(&["-a", "127.0.0.1", "-p", &port]);
+
+    assert!(output.contains("ran with 127.0.0.1"), "{}", output);
+    assert!(output.contains("Skipping the script"), "{}", output);
+    assert!(output.contains("b.sh: line 2: "), "{}", output);
+}
+
+#[test]
+fn json_lists_hosts_without_running_scripts() {
+    let (_listener, port) = listen();
+    let scripts = Scripts::new("none").add("a", "", "{{ip}}", PRINT_ARGUMENTS);
+
+    let hosts = scripts.run_json(&["-a", "127.0.0.1", "-p", &port, "--scripts", "none"]);
+
+    assert_eq!(hosts.len(), 1);
+    assert_eq!(hosts[0]["scripts"], serde_json::json!([]));
+}
+
+/// Whether the program is there. It has to be in CI.
+fn is_installed(programs: &[&str]) -> bool {
+    let is_installed = programs.iter().any(|program| {
+        let output = Command::new(program).arg("--version").output();
+        output.is_ok_and(|output| output.status.success())
+    });
+    assert!(
+        is_installed || std::env::var_os("GITHUB_ACTIONS").is_none(),
+        "{:?} is not installed",
+        programs
+    );
+    is_installed
+}
+
+/// #513: the example from the wiki, which starts with an empty line and has
+/// no `python3` to run it on most Windows machines.
+#[test]
+fn the_python_example_from_the_wiki_runs() {
+    if !is_installed(&["python3", "python", "py"]) {
+        return;
+    }
+    let (_listener, port) = listen();
+    let example = "
+#!/usr/bin/python3
+#tags = [\"core_approved\", \"example\", \"test\",]
+#developer = [ \"example\", \"https://example.org\" ]
+#trigger_port = \"80\"
+#call_format = \"python3 {{script}} {{ip}} {{port}}\"
+
+# Scriptfile parser stops at the first blank line with parsing.
+import sys
+
+print('Python script ran with arguments', str(sys.argv))
+";
+    let scripts = Scripts::new("wiki").add_file("example.py", &example.replace("80", &port));
+
+    let hosts = scripts.run_json(&["-a", "127.0.0.1", "-p", &port]);
+
+    let stdout = only_stdout(&hosts);
+    assert!(
+        stdout.starts_with("Python script ran with arguments ['"),
+        "{}",
+        stdout
+    );
+    assert!(
+        stdout.ends_with(&format!("example.py', '127.0.0.1', '{port}']")),
+        "{}",
+        stdout
+    );
+}
+
+/// Answers each connection with `answer`, after reading what it was sent
+/// unless the server speaks first.
+fn serve(listener: TcpListener, speaks_first: bool, answer: &'static str) {
+    thread::spawn(move || {
+        for connection in listener.incoming() {
+            let mut connection = connection.unwrap();
+            if !speaks_first {
+                // The scan itself connects and sends nothing.
+                if !matches!(connection.read(&mut [0; 1024]), Ok(1..)) {
+                    continue;
+                }
+            }
+            let _ = connection.write_all(answer.as_bytes());
+        }
+    });
+}
+
+/// Runs one of the scripts in `examples/scripts` on a port that is not the one
+/// it is for.
+fn run_example(name: &str, listener: TcpListener, port: &str) -> String {
+    let example = fs::read_to_string(format!("examples/scripts/{name}")).unwrap();
+    let services = example
+        .lines()
+        .find(|line| line.starts_with("#services = "))
+        .unwrap();
+    let example = example
+        .replace(services, &format!("#port = {port}"))
+        .replace("{{service}}", "http")
+        .replace("\"example\"]", "\"test\"]");
+    let scripts = Scripts::new(name).add_file(name, &example);
+
+    let hosts = scripts.run_json(&["-a", "127.0.0.1", "-p", port]);
+
+    drop(listener);
+    only_stdout(&hosts).to_owned()
+}
+
+#[test]
+fn python_example_prints_the_title_of_a_page() {
+    if !is_installed(&["python3", "python", "py"]) {
+        return;
+    }
+    let (listener, port) = listen();
+    let page = "HTTP/1.0 404 Not Found\r\n\r\n<html><title>\nR&amp;D</title></html>";
+    serve(listener.try_clone().unwrap(), false, page);
+
+    let output = run_example("http_title.py", listener, &port);
+
+    assert_eq!(output, format!("http://127.0.0.1:{port}/ 404 'R&D'"));
+}
+
+#[test]
+#[cfg(unix)]
+fn shell_example_prints_a_banner() {
+    if !is_installed(&["bash"]) {
+        return;
+    }
+    let (listener, port) = listen();
+    serve(listener.try_clone().unwrap(), true, "SSH-2.0-Test\r\n");
+
+    let output = run_example("banner.sh", listener, &port);
+
+    assert_eq!(output, format!("127.0.0.1 port {port}: SSH-2.0-Test"));
+}
+
+#[test]
+fn perl_example_finds_an_open_redis() {
+    if !is_installed(&["perl"]) {
+        return;
+    }
+    let (listener, port) = listen();
+    serve(listener.try_clone().unwrap(), false, "+PONG\r\n");
+
+    let output = run_example("redis_open.pl", listener, &port);
+
+    assert_eq!(output, format!("127.0.0.1 port {port}: open to everyone"));
+}
