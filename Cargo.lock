@@ -1449,6 +1449,7 @@ dependencies = [
  "log",
  "once_cell",
  "parameterized",
+ "percent-encoding",
  "rand 0.10.4",
  "rlimit",
  "serde",
@@ -1457,6 +1458,7 @@ dependencies = [
  "text_placeholder",
  "tokio",
  "toml",
+ "url",
  "windows-sys 0.61.2",
 ]
 

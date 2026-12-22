@@ -2,13 +2,16 @@
 use crate::generated::get_parsed_data;
 use crate::port_strategy::PortStrategy;
 use crate::tui::{colors_enabled, println_safe};
-use log::{debug, warn};
+use log::{debug, error};
 
 mod socket_iterator;
 use socket_iterator::SocketIterator;
 
 mod errors;
 use errors::{diagnostic_error, is_descriptor_exhaustion, ScanErrors};
+
+mod proxy;
+pub use proxy::{Proxy, ProxyUrl};
 
 #[cfg_attr(not(target_os = "linux"), path = "syn_unsupported.rs")]
 mod syn;
@@ -121,6 +124,7 @@ pub struct Scanner {
     report_closed: bool,
     interval: Duration,
     stop_after: Option<NonZeroUsize>,
+    proxy: Option<Proxy>,
     syn: bool,
 }
 
@@ -162,6 +166,7 @@ impl Scanner {
             report_closed: false,
             interval: Duration::ZERO,
             stop_after: None,
+            proxy: None,
             syn: false,
         }
     }
@@ -206,8 +211,18 @@ impl Scanner {
         self
     }
 
+    /// Connects to the targets through a SOCKS5 proxy instead of directly.
+    ///
+    /// The timeout then covers connecting to the proxy as well. UDP scans
+    /// don't use the proxy.
+    #[must_use]
+    pub fn with_proxy(mut self, proxy: Proxy) -> Self {
+        self.proxy = Some(proxy);
+        self
+    }
+
     /// Scans TCP ports with SYN probes (a "half-open" scan) instead of
-    /// connecting to them. UDP scans are not affected.
+    /// connecting to them. UDP scans and scans through a proxy ignore this.
     ///
     /// This needs Linux and permission to open raw sockets. The scanner runs
     /// a connect scan when they are not available; call [`check_syn_scan`]
@@ -268,10 +283,11 @@ impl Scanner {
             (self.ips.len() * ports.len()),
             self.interval);
 
-        if self.syn && !self.udp {
+        // SYN probes cannot be sent through a proxy, and must not bypass it.
+        if self.syn && !self.udp && self.proxy.is_none() {
             match self.syn_scan(&ports).await {
                 Ok(found) => return found,
-                Err(e) => warn!("No SYN scan possible, running a connect scan: {e}"),
+                Err(e) => error!("No SYN scan possible, running a connect scan instead: {e}"),
             }
         }
 
@@ -497,7 +513,14 @@ impl Scanner {
     /// ```
     ///
     async fn connect(&self, socket: SocketAddr) -> io::Result<TcpStream> {
-        timeout(self.timeout, TcpStream::connect(socket))
+        let connect = async {
+            match &self.proxy {
+                // Boxed to keep the state of direct connections small.
+                Some(proxy) => Box::pin(proxy.connect(socket)).await,
+                None => TcpStream::connect(socket).await,
+            }
+        };
+        timeout(self.timeout, connect)
             .await
             .unwrap_or_else(|_elapsed| Err(timed_out()))
     }

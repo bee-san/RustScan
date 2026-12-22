@@ -51,7 +51,7 @@ const ACK: u8 = 0x10;
 /// the process has neither root nor `CAP_NET_RAW`, or when the platform is
 /// not supported.
 pub fn check_syn_scan(ips: &[IpAddr]) -> io::Result<()> {
-    domains(ips).try_for_each(|domain| Sockets::open(domain).map(drop))
+    domains(ips).try_for_each(|domain| raw_socket(domain).map(drop))
 }
 
 /// A port that has not answered yet.
@@ -329,14 +329,7 @@ struct Sockets {
 
 impl Sockets {
     fn open(domain: Domain) -> io::Result<Self> {
-        let sender = Socket::new(domain, Type::RAW.nonblocking(), Some(Protocol::TCP));
-        let sender = sender.map_err(|e| {
-            if e.kind() == io::ErrorKind::PermissionDenied {
-                io::Error::new(e.kind(), "raw sockets need root or CAP_NET_RAW")
-            } else {
-                e
-            }
-        })?;
+        let sender = raw_socket(domain)?;
         // It would also receive a copy of every TCP packet. Drop them all.
         sender.attach_filter(&[SockFilter::new((BPF_RET | BPF_K) as u16, 0, 0, 0)])?;
 
@@ -359,6 +352,16 @@ impl Sockets {
             reservation,
         })
     }
+}
+
+fn raw_socket(domain: Domain) -> io::Result<Socket> {
+    Socket::new(domain, Type::RAW.nonblocking(), Some(Protocol::TCP)).map_err(|e| {
+        if e.kind() == io::ErrorKind::PermissionDenied {
+            io::Error::new(e.kind(), "raw sockets need root or CAP_NET_RAW")
+        } else {
+            e
+        }
+    })
 }
 
 /// What a packet says about the port it came from.

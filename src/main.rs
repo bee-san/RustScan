@@ -7,10 +7,9 @@ use rustscan::input::{self, Config, Opts, ScanType, ScriptsRequired};
 use rustscan::port_strategy::PortStrategy;
 use rustscan::scanner::{check_syn_scan, PortStatus, Scanner};
 use rustscan::scripts::{init_scripts, Script, ScriptFile};
-use rustscan::tui::{print_colored_or_plain, println_safe};
+use rustscan::tui::{banner_gradient, print_colored_or_plain, println_safe};
 use rustscan::{detail, funny_opening, output, warning};
 
-use colorful::{Color, Colorful};
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::string::ToString;
@@ -18,7 +17,6 @@ use std::time::Duration;
 
 use rustscan::address::parse_addresses;
 
-extern crate colorful;
 extern crate dirs;
 
 // Average value for Ubuntu
@@ -27,6 +25,10 @@ const DEFAULT_FILE_DESCRIPTORS_LIMIT: usize = 8000;
 // Safest batch size based on experimentation
 #[cfg(unix)]
 const AVERAGE_BATCH_SIZE: usize = 3000;
+
+// Where the two banner gradients start on the colour wheel, in degrees.
+const GREEN_HUE: f32 = 120.0;
+const YELLOW_HUE: f32 = 60.0;
 
 #[macro_use]
 extern crate log;
@@ -47,7 +49,7 @@ fn main() {
     let config = Config::read(opts.config_path.clone());
     opts.merge(&config);
 
-    if let Err(message) = opts.validate_platform() {
+    if let Err(message) = opts.validate_platform().and(opts.validate_proxy()) {
         eprintln!("error: {message}");
         std::process::exit(2);
     }
@@ -113,6 +115,16 @@ fn main() {
     }
     if let Some(count) = opts.stop_after {
         scanner = scanner.with_stop_after(count);
+    }
+    if let Some(url) = &opts.proxy {
+        let wait = Duration::from_millis(opts.timeout.into());
+        match scan_runtime().and_then(|runtime| runtime.block_on(url.find(wait))) {
+            Ok(proxy) => scanner = scanner.with_proxy(proxy),
+            Err(e) => {
+                eprintln!("error: could not use the proxy at {url}: {e}");
+                std::process::exit(1);
+            }
+        }
     }
     if syn_scan {
         scanner = scanner.with_syn_scan();
@@ -298,12 +310,14 @@ fn effective_batch_size(opts: &Opts) -> usize {
 /// (blocking DNS lookups and file reads) happens before it is created, so it
 /// can never stall the scan, and scripts run after it is gone.
 fn run_scan(scanner: &Scanner) -> std::io::Result<Vec<PortStatus>> {
-    let runtime = tokio::runtime::Builder::new_current_thread()
+    Ok(scan_runtime()?.block_on(scanner.run_with_status()))
+}
+
+fn scan_runtime() -> std::io::Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_current_thread()
         .enable_io()
         .enable_time()
-        .build()?;
-
-    Ok(runtime.block_on(scanner.run_with_status()))
+        .build()
 }
 
 /// Prints the opening title of RustScan
@@ -316,12 +330,12 @@ fn print_opening(opts: &Opts) {
 `-' `-'`-----'`----'  `-'  `----'  `---' `-'  `-'`-' `-'
 The Modern Day Port Scanner."#;
 
-    print_colored_or_plain(s.gradient(Color::Green).bold(), s);
+    print_colored_or_plain(banner_gradient(s, GREEN_HUE), s);
     let info = r#"________________________________________
 : http://discord.skerritt.blog         :
 : https://github.com/RustScan/RustScan :
  --------------------------------------"#;
-    print_colored_or_plain(info.gradient(Color::Yellow).bold(), info);
+    print_colored_or_plain(banner_gradient(info, YELLOW_HUE), info);
     funny_opening!();
 
     let config_path = opts
@@ -405,7 +419,8 @@ fn infer_batch_size(opts: &Opts, ulimit: usize) -> usize {
     }
     // When the ulimit is higher than the batch size let the user know that the
     // batch size can be increased unless they specified the ulimit themselves.
-    else if ulimit + 2 > batch_size && (opts.ulimit.is_none()) {
+    // With a proxy, the proxy is the limit.
+    else if ulimit + 2 > batch_size && opts.ulimit.is_none() && opts.proxy.is_none() {
         detail!(format!("File limit higher than batch size. Can increase speed by increasing batch size '-b {}'.", ulimit - 100),
         opts.greppable, opts.accessible);
     }
