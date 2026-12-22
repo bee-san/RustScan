@@ -19,6 +19,17 @@ pub enum ScanOrder {
     Random,
 }
 
+/// How TCP ports are scanned.
+///   - Connect opens a full connection to each port. Works for every user.
+///   - Syn only sends the first packet of the handshake (a "half-open" scan).
+///     Needs Linux, and root or `CAP_NET_RAW`.
+#[derive(Deserialize, Debug, ValueEnum, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ScanType {
+    Connect,
+    Syn,
+}
+
 /// Represents the scripts variant.
 ///   - none will avoid running any script, only portscan results will be shown.
 ///   - default will run the default embedded nmap script, that's part of RustScan since the beginning.
@@ -213,6 +224,18 @@ pub struct Opts {
     #[arg(long, value_enum, ignore_case = true, default_value = "serial")]
     pub scan_order: ScanOrder,
 
+    /// How to scan TCP ports. "connect" opens a full connection to each port.
+    /// "syn" only sends the first packet of the handshake, which needs Linux
+    /// and root or CAP_NET_RAW; without them a connect scan is run instead.
+    #[arg(
+        long,
+        value_enum,
+        ignore_case = true,
+        default_value = "connect",
+        conflicts_with = "udp"
+    )]
+    pub scan_type: ScanType,
+
     /// Level of scripting required for the run.
     #[arg(long, value_enum, ignore_case = true, default_value = "default")]
     pub scripts: ScriptsRequired,
@@ -342,7 +365,7 @@ impl Opts {
 
         merge_required!(
             addresses, greppable, accessible, batch_size, timeout, tries, scan_order, scripts,
-            command, udp, no_banner, closed, interval
+            command, udp, no_banner, closed, interval, scan_type
         );
     }
 
@@ -420,6 +443,7 @@ impl Default for Opts {
             udp: false,
             closed: false,
             interval: 0,
+            scan_type: ScanType::Connect,
             cli_args: HashSet::new(),
         }
     }
@@ -450,6 +474,7 @@ pub struct Config {
     no_banner: Option<bool>,
     closed: Option<bool>,
     interval: Option<u64>,
+    scan_type: Option<ScanType>,
 }
 
 #[cfg(not(tarpaulin_include))]
@@ -469,6 +494,7 @@ impl Config {
     /// udp = false
     /// closed = false
     /// interval = 0
+    /// scan_type = "connect"
     ///
     pub fn read(custom_config_path: Option<PathBuf>) -> Self {
         let mut content = String::new();
@@ -545,7 +571,7 @@ mod tests {
     use parameterized::parameterized;
     use std::collections::HashSet;
 
-    use super::{Config, Opts, PortRanges, ScanOrder, ScriptsRequired};
+    use super::{Config, Opts, PortRanges, ScanOrder, ScanType, ScriptsRequired};
 
     impl Config {
         fn default() -> Self {
@@ -569,6 +595,7 @@ mod tests {
                 no_banner: None,
                 closed: Some(false),
                 interval: None,
+                scan_type: None,
             }
         }
     }
@@ -936,6 +963,38 @@ mod tests {
 
         let opts = Opts::parse_from(["rustscan", "-a", "127.0.0.1"]);
         assert_eq!(opts.interval, 0);
+    }
+
+    #[test]
+    fn scan_type_defaults_to_connect() {
+        let opts = Opts::parse_from(["rustscan", "-a", "127.0.0.1"]);
+        assert_eq!(opts.scan_type, ScanType::Connect);
+
+        let opts = Opts::parse_from(["rustscan", "-a", "127.0.0.1", "--scan-type", "SYN"]);
+        assert_eq!(opts.scan_type, ScanType::Syn);
+    }
+
+    #[test]
+    fn scan_type_can_be_set_in_the_config_file() {
+        let config: Config = toml::from_str("scan_type = \"syn\"").unwrap();
+
+        let mut opts = Opts::try_read_from(["rustscan", "-a", "127.0.0.1"]).unwrap();
+        opts.merge(&config);
+        assert_eq!(opts.scan_type, ScanType::Syn);
+
+        let mut opts =
+            Opts::try_read_from(["rustscan", "-a", "127.0.0.1", "--scan-type", "connect"]).unwrap();
+        opts.merge(&config);
+        assert_eq!(opts.scan_type, ScanType::Connect);
+    }
+
+    #[test]
+    fn scan_type_is_for_tcp_only() {
+        for scan_type in ["syn", "connect"] {
+            let args = ["rustscan", "-a", "::1", "--udp", "--scan-type", scan_type];
+            assert!(Opts::try_parse_from(args).is_err());
+        }
+        assert!(Opts::try_parse_from(["rustscan", "-a", "::1", "--udp"]).is_ok());
     }
 
     fn config_with_top_ports() -> Config {

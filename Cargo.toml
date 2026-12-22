@@ -46,6 +46,10 @@ libc = "0.2"
 # Only used to raise the open-file limit (`ulimit`) on Unix.
 rlimit = "0.12.0"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# Raw sockets for the SYN scan. Tokio already depends on it.
+socket2 = { version = "0.6", features = ["all"] }
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Networking_WinSock"] }
 

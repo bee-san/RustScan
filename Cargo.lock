@@ -1453,6 +1453,7 @@ dependencies = [
  "rlimit",
  "serde",
  "serde_derive",
+ "socket2 0.6.5",
  "text_placeholder",
  "tokio",
  "toml",

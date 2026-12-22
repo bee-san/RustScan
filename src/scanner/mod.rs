@@ -2,13 +2,17 @@
 use crate::generated::get_parsed_data;
 use crate::port_strategy::PortStrategy;
 use crate::tui::{colors_enabled, println_safe};
-use log::debug;
+use log::{debug, warn};
 
 mod socket_iterator;
 use socket_iterator::SocketIterator;
 
 mod errors;
 use errors::{diagnostic_error, is_descriptor_exhaustion, ScanErrors};
+
+#[cfg_attr(not(target_os = "linux"), path = "syn_unsupported.rs")]
+mod syn;
+pub use syn::check_syn_scan;
 
 use colored::Colorize;
 use futures::stream::{FuturesUnordered, StreamExt};
@@ -114,6 +118,7 @@ pub struct Scanner {
     print_open_ports: bool,
     report_closed: bool,
     interval: Duration,
+    syn: bool,
 }
 
 /// The outcome for a single socket, as returned by [`Scanner::run_with_status`].
@@ -153,6 +158,7 @@ impl Scanner {
             print_open_ports: false,
             report_closed: false,
             interval: Duration::ZERO,
+            syn: false,
         }
     }
 
@@ -185,6 +191,19 @@ impl Scanner {
     #[must_use]
     pub fn with_interval(mut self, interval: Duration) -> Self {
         self.interval = interval;
+        self
+    }
+
+    /// Scans TCP ports with SYN probes (a "half-open" scan) instead of
+    /// connecting to them. UDP scans are not affected.
+    ///
+    /// This needs Linux and permission to open raw sockets. The scanner runs
+    /// a connect scan when they are not available; call [`check_syn_scan`]
+    /// first to find out. A SYN scan uses no file descriptor per port, so
+    /// `batch_size` need not stay below the open file limit.
+    #[must_use]
+    pub fn with_syn_scan(mut self) -> Self {
+        self.syn = true;
         self
     }
 
@@ -236,6 +255,13 @@ impl Scanner {
             ports.len(),
             (self.ips.len() * ports.len()),
             self.interval);
+
+        if self.syn && !self.udp {
+            match self.syn_scan(&ports).await {
+                Ok(found) => return found,
+                Err(e) => warn!("No SYN scan possible, running a connect scan: {e}"),
+            }
+        }
 
         if self.interval.is_zero() {
             let sockets = SocketIterator::new(&self.ips, &ports);
@@ -678,6 +704,12 @@ mod tests {
     #[test]
     fn closed_port_reporting_is_opt_in() {
         assert!(test_scanner().with_closed_ports().report_closed);
+    }
+
+    #[test]
+    fn syn_scan_is_opt_in() {
+        assert!(!test_scanner().syn);
+        assert!(test_scanner().with_syn_scan().syn);
     }
 
     #[test]
