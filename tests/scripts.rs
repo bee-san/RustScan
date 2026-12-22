@@ -197,9 +197,9 @@ fn arguments_after_two_dashes_go_to_the_script() {
     let (_listener, port) = listen();
     let scripts = Scripts::new("extra").add("a", "", "{{ip}}", PRINT_ARGUMENTS);
 
-    let hosts = scripts.run_json(&["-a", "127.0.0.1", "-p", &port, "--", "-x", "1"]);
+    let hosts = scripts.run_json(&["-a", "127.0.0.1", "-p", &port, "--", "-x", "log-{{ip}}"]);
 
-    assert_eq!(only_stdout(&hosts), "ran with 127.0.0.1 -x 1");
+    assert_eq!(only_stdout(&hosts), "ran with 127.0.0.1 -x log-127.0.0.1");
 }
 
 #[test]
