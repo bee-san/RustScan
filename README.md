@@ -62,6 +62,7 @@ Some antivirus programs flag RustScan as a "hacktool", "riskware" or "potentiall
 | :book: [Installation Guide][toc-install] | :books: [Documentation][links-table-2] | :parrot: [Discord][discord] |
 |                                          | :penguin: [ARM Support](docs/arm-support.md) |                           |
 |                                          | :page_facing_up: [Exporting Nmap Reports](docs/exporting-nmap-reports.md) |                           |
+|                                          | :globe_with_meridians: [Scanning Through a Proxy](docs/proxies.md) |                           |
 
 ## 🙋 Table of Contents
 
@@ -69,6 +70,7 @@ Some antivirus programs flag RustScan as a "hacktool", "riskware" or "potentiall
 - 🐋 [Docker Usage][toc-docker-usage]
 - 🐧 [ARM Support](docs/arm-support.md)
 - 📄 [Exporting Nmap Reports](docs/exporting-nmap-reports.md)
+- 🌐 [Scanning Through a Proxy](docs/proxies.md)
 - 🦜 [Discord][discord]
 - 🤸 [Usage][usage-1]
 
