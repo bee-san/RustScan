@@ -264,11 +264,11 @@ pub struct Opts {
     #[arg(long, value_name = "COUNT")]
     pub stop_after: Option<NonZeroUsize>,
 
-    /// Connect through a SOCKS5 proxy: socks5://[user:password@]host[:port].
-    /// Host names are still looked up by this computer. Scripts and Nmap don't
-    /// use the proxy, so they are skipped unless you pass --scripts. The
-    /// default batch size is 250 with a proxy. Slow proxies, such as Tor, need
-    /// a higher --timeout.
+    /// Connect through a SOCKS5 proxy. Examples: 'socks5://127.0.0.1:1080',
+    /// 'socks5://user:password@proxy.example:1080'. Host names are still looked
+    /// up by this computer. Scripts and Nmap don't use the proxy, so they are
+    /// skipped unless you pass --scripts. The default batch size is 250 with a
+    /// proxy. Slow proxies, such as Tor, need a higher --timeout.
     #[arg(long, value_name = "URL")]
     pub proxy: Option<ProxyUrl>,
 
