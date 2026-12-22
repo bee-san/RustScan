@@ -104,6 +104,9 @@ fn main() {
     if opts.interval > 0 {
         scanner = scanner.with_interval(Duration::from_millis(opts.interval));
     }
+    if let Some(count) = opts.stop_after {
+        scanner = scanner.with_stop_after(count);
+    }
     debug!("Scanner finished building: {scanner:?}");
 
     let mut portscan_bench = NamedTimer::start("Portscan");
