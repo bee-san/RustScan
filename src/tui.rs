@@ -1,5 +1,7 @@
 //! Utilities for terminal output during scanning.
 
+use ansi_term::{ANSIStrings, Colour};
+use colorful::HSL;
 use std::io::Write;
 
 /// Prints a single line to stdout without ever panicking.
@@ -58,6 +60,76 @@ pub fn print_colored_or_plain(colored: impl std::fmt::Display, plain: impl std::
     } else {
         println_safe(format_args!("{plain}"));
     }
+}
+
+/// How far the hue moves per character of a banner line, in degrees.
+const GRADIENT_STEP: f32 = 1.5;
+
+/// Relative luminance of every banner colour, on the WCAG scale from 0
+/// (black) to 1 (white).
+///
+/// At 0.25 the contrast is 6:1 on black and 3.5:1 on white, so the banner can
+/// be read on dark and light terminals without having to know which one it is
+/// printed on. It leans towards dark ones because they are more common.
+const BANNER_LUMINANCE: f32 = 0.25;
+
+/// Paints each line of `text` in bold with a gradient that starts at
+/// `start_hue` (in degrees), in colours that are readable on both dark and
+/// light backgrounds.
+pub fn banner_gradient(text: &str, start_hue: f32) -> String {
+    let lines: Vec<String> = text
+        .lines()
+        .map(|line| {
+            let mut hue = start_hue;
+            let chars: Vec<_> = line
+                .chars()
+                .map(|c| {
+                    let (r, g, b) = banner_color(hue);
+                    hue = (hue + GRADIENT_STEP) % 360.0;
+                    Colour::RGB(r, g, b).bold().paint(c.to_string())
+                })
+                .collect();
+            ANSIStrings(&chars).to_string()
+        })
+        .collect();
+    lines.join("\n")
+}
+
+/// The fully saturated colour at `hue` (in degrees), darkened to
+/// [`BANNER_LUMINANCE`].
+fn banner_color(hue: f32) -> (u8, u8, u8) {
+    let (r, g, b) = HSL::new(hue / 360.0, 1.0, 0.5).hsl_to_rgb().unpack();
+    // Light adds up linearly, so scaling all channels keeps the hue. Colours
+    // that are already darker (pure blue) are left alone.
+    let scale = (BANNER_LUMINANCE / luminance((r, g, b))).min(1.0);
+    let darken = |channel| from_linear(to_linear(channel) * scale);
+    (darken(r), darken(g), darken(b))
+}
+
+/// Relative luminance of an sRGB colour, as defined by WCAG 2.
+fn luminance((r, g, b): (u8, u8, u8)) -> f32 {
+    0.2126 * to_linear(r) + 0.7152 * to_linear(g) + 0.0722 * to_linear(b)
+}
+
+/// Decodes an sRGB channel to linear light (0 to 1).
+fn to_linear(channel: u8) -> f32 {
+    let c = f32::from(channel) / 255.0;
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// Encodes linear light (0 to 1) as an sRGB channel.
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn from_linear(light: f32) -> u8 {
+    let c = if light <= 0.003_130_8 {
+        light * 12.92
+    } else {
+        1.055 * light.powf(1.0 / 2.4) - 0.055
+    };
+    (c * 255.0).round() as u8
 }
 
 /// Prints `tag name`, colored unless `NO_COLOR` is set.
@@ -121,11 +193,7 @@ macro_rules! detail {
 #[macro_export]
 macro_rules! output {
     ($name:expr) => {
-        $crate::tui::print_tagged(
-            ansi_term::Colour::RGB(0, 255, 9).bold().paint("[>]"),
-            "[>]",
-            $name,
-        );
+        $crate::tui::print_tagged(ansi_term::Colour::Green.bold().paint("[>]"), "[>]", $name);
     };
     ($name:expr, $greppable:expr, $accessible:expr) => {
         // if not greppable then print, otherwise no else statement so do not print.
@@ -135,7 +203,7 @@ macro_rules! output {
                 $crate::tui::println_safe(format_args!("{}", $name));
             } else {
                 $crate::tui::print_tagged(
-                    ansi_term::Colour::RGB(0, 255, 9).bold().paint("[>]"),
+                    ansi_term::Colour::Green.bold().paint("[>]"),
                     "[>]",
                     $name,
                 );
@@ -187,7 +255,7 @@ macro_rules! funny_opening {
 
 #[cfg(test)]
 mod tests {
-    use super::colors_enabled_for;
+    use super::{banner_color, banner_gradient, colors_enabled_for, luminance, GRADIENT_STEP};
     use std::ffi::OsStr;
 
     // `colors_enabled` itself reads the process environment, which parallel
@@ -208,5 +276,50 @@ mod tests {
                 value
             );
         }
+    }
+
+    /// WCAG contrast ratio between two colours.
+    fn contrast(a: (u8, u8, u8), b: (u8, u8, u8)) -> f32 {
+        let (a, b) = (luminance(a), luminance(b));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    #[test]
+    fn banner_is_readable_on_dark_and_light_backgrounds() {
+        // Text of this size needs 3:1; the banner lines are at most 60
+        // characters long and start at yellow (60) or green (120).
+        let backgrounds = [
+            ("black", (0, 0, 0)),
+            ("white", (255, 255, 255)),
+            ("Solarized dark", (0, 43, 54)),
+            ("Solarized light", (253, 246, 227)),
+        ];
+        for start in [60.0, 120.0] {
+            for i in 0..60_u8 {
+                let hue = start + f32::from(i) * GRADIENT_STEP;
+                for (name, background) in backgrounds {
+                    let ratio = contrast(banner_color(hue), background);
+                    assert!(ratio >= 3.0, "hue {} on {}: {}", hue, name, ratio);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn banner_gradient_only_adds_escape_codes() {
+        let text = "two colours\n\nin 3 lines";
+        let painted = banner_gradient(text, 120.0);
+
+        // Every escape code starts with ESC and ends at the first `m`.
+        let plain: String = painted
+            .split('\x1b')
+            .enumerate()
+            .map(|(i, part)| match part.split_once('m') {
+                Some((_, rest)) if i > 0 => rest,
+                _ => part,
+            })
+            .collect();
+        assert_eq!(plain, text);
+        assert_ne!(painted, text);
     }
 }
