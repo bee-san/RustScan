@@ -371,6 +371,42 @@ fn list_explains_the_selection_without_scanning() {
     }
 }
 
+/// Windows does not take the home folder from the environment.
+#[test]
+#[cfg(unix)]
+fn scripts_are_found_in_the_home_folder() {
+    let home = Scripts::new("home").add("a", "", "{{ip}}", PRINT_ARGUMENTS);
+    let list = |config: &str| {
+        fs::write(home.root.join(".rustscan_scripts.toml"), config).unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_rustscan"))
+            .args(["--no-config", "--scripts", "list"])
+            .env("HOME", &home.root)
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&[output.stdout, output.stderr].concat()).into_owned()
+    };
+    let is_found = |output: &str| output.contains("a.sh\n    when: any port is open");
+    let config = "tags = [\"test\"]\n";
+
+    let output = list(config);
+    assert!(output.contains("Can't find scripts folder"), "{}", output);
+
+    let output = list(&format!("{config}directory = \"~/scripts\"\n"));
+    assert!(is_found(&output), "{}", output);
+
+    // Where older versions looked.
+    fs::copy(home.folder().join("a.sh"), home.root.join("a.sh")).unwrap();
+    let output = list(config);
+    assert!(is_found(&output), "{}", output);
+    assert!(!output.contains("config.toml"), "{}", output);
+
+    fs::rename(home.folder(), home.root.join(".rustscan_scripts")).unwrap();
+    let output = list(config);
+    assert!(is_found(&output), "{}", output);
+    let folder = format!("Folder: {}/.rustscan_scripts\n", home.root.display());
+    assert!(output.contains(&folder), "{}", output);
+}
+
 #[test]
 fn a_broken_script_is_reported_and_the_others_run() {
     let (_listener, port) = listen();
