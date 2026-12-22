@@ -10,14 +10,16 @@
 //! [`PacketRing`] receives every answer, so the scan needs no file descriptor
 //! per port. Both need root or `CAP_NET_RAW`.
 
-use super::errors::{diagnostic_error, ScanErrors};
+use super::errors::diagnostic_error;
 use super::packet_ring::PacketRing;
-use super::{timed_out, PortStatus, Scanner, SocketIterator, WORK_PER_TURN};
+use super::{
+    timed_out, GroupedSocketIterator, PortStatus, ScanResults, Scanner, SocketIterator,
+    WORK_PER_TURN,
+};
 
-use itertools::Itertools;
+use itertools::{iproduct, Itertools};
 use libc::{BPF_ABS, BPF_B, BPF_H, BPF_IMM, BPF_IND, BPF_JEQ, BPF_JMP};
 use libc::{BPF_K, BPF_LD, BPF_LDX, BPF_MSH, BPF_RET};
-use log::debug;
 use socket2::{Domain, Protocol, SockFilter, Socket, Type};
 use std::cmp::Reverse;
 use std::collections::hash_map::{Entry, RandomState};
@@ -65,36 +67,38 @@ impl Scanner {
     ///
     /// Fails only when the raw sockets cannot be set up, before any probe is
     /// sent.
-    pub(super) async fn syn_scan(&self, ports: &[u16]) -> io::Result<Vec<PortStatus>> {
+    pub(super) async fn syn_scan(
+        &self,
+        ports: &[u16],
+        results: &mut ScanResults<'_>,
+    ) -> io::Result<()> {
         // Answers are matched by address and port, so probe every pair once.
         let ips: Vec<IpAddr> = self.ips.iter().copied().map(wire_ip).unique().collect();
         let ports: Vec<u16> = ports.iter().copied().unique().collect();
 
         let mut network = Network::open(&ips)?;
-        let mut found = Vec::new();
-        let mut errors = ScanErrors::new(log::log_enabled!(log::Level::Debug), ips.len() * 1000);
-
-        // With an interval, scan one port (on every address) at a time.
-        let ports_per_round = if self.interval.is_zero() {
-            ports.len().max(1)
-        } else {
-            1
-        };
-        for (i, ports) in ports.chunks(ports_per_round).enumerate() {
-            if i > 0 {
-                sleep(self.interval).await;
-            }
-            let targets = SocketIterator::new(&ips, ports);
-            self.probe(targets, &mut network, &mut found, &mut errors)
-                .await;
-            if self.found_enough(&found) {
-                break;
-            }
+        if let Some(hosts) = &mut results.hosts {
+            hosts.set_ports_per_host(ports.len());
         }
 
-        debug!("Typical SYN scan errors {:?}", errors.messages());
-        debug!("Sockets found: {found:?}");
-        Ok(found)
+        let groups = self.host_groups(&ips);
+        if self.interval.is_zero() {
+            let targets = GroupedSocketIterator::new(groups, &ports);
+            self.probe(targets, &mut network, results).await;
+        } else {
+            // Scan one port (on every address of the group) at a time.
+            for (i, (ips, port)) in iproduct!(groups, &ports).enumerate() {
+                if i > 0 {
+                    sleep(self.interval).await;
+                }
+                let targets = SocketIterator::new(ips, std::slice::from_ref(port));
+                self.probe(targets, &mut network, results).await;
+                if results.found_enough() {
+                    break;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Probes every target, keeping at most `batch_size` of them unanswered.
@@ -104,11 +108,11 @@ impl Scanner {
     /// returns early once `with_stop_after`'s count is reached.
     async fn probe(
         &self,
-        mut targets: SocketIterator<'_>,
+        targets: impl Iterator<Item = SocketAddr>,
         network: &mut Network,
-        found: &mut Vec<PortStatus>,
-        errors: &mut ScanErrors,
+        results: &mut ScanResults<'_>,
     ) {
+        let mut targets = targets.peekable();
         let debugging = log::log_enabled!(log::Level::Debug);
         let mut waiting: HashMap<SocketAddr, Probe> = HashMap::new();
         // When each waiting target needs its next packet, or runs out of
@@ -123,12 +127,16 @@ impl Scanner {
                 }
                 if open {
                     self.fmt_ports(target);
-                    if self.record(Ok(PortStatus::Open(target)), found, errors) {
+                    if results.record(target.ip(), Ok(PortStatus::Open(target))) {
                         return;
                     }
                 } else if self.report_closed {
                     self.fmt_closed_port(target);
-                    self.record(Ok(PortStatus::Closed(target)), found, errors);
+                    results.record(target.ip(), Ok(PortStatus::Closed(target)));
+                } else {
+                    let refused = io::ErrorKind::ConnectionRefused.into();
+                    let error = diagnostic_error(refused, target.ip(), debugging);
+                    results.record(target.ip(), Err(error));
                 }
             }
 
@@ -163,7 +171,7 @@ impl Scanner {
                     if probe.tries_left == 0 {
                         waiting.remove(&target);
                         let error = diagnostic_error(timed_out(), target.ip(), debugging);
-                        self.record(Err(error), found, errors);
+                        results.record(target.ip(), Err(error));
                         continue;
                     }
                     probe.tries_left -= 1;
@@ -183,12 +191,12 @@ impl Scanner {
                     Err(e) => {
                         waiting.remove(&target);
                         let error = diagnostic_error(e, target.ip(), debugging);
-                        self.record(Err(error), found, errors);
+                        results.record(target.ip(), Err(error));
                     }
                 }
             }
 
-            let more_to_start = waiting.len() < self.batch_size && targets.size_hint().0 > 0;
+            let more_to_start = waiting.len() < self.batch_size && targets.peek().is_some();
             match due.peek() {
                 // Nothing to do until a packet arrives or can be sent, or
                 // the next target is due.

@@ -1,6 +1,6 @@
 //! Provides functions to parse input IP addresses, CIDRs or files.
 use std::cell::LazyCell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::fs::{self, File};
 use std::io::{prelude::*, BufReader};
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
@@ -16,6 +16,30 @@ use log::debug;
 
 use crate::input::Opts;
 use crate::warning;
+
+/// The addresses to scan.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Targets {
+    /// Without duplicates and excluded addresses.
+    pub ips: Vec<IpAddr>,
+    /// The host names the user gave, by the address they resolved to. If
+    /// several names have the same address, this is the first of them.
+    pub hostnames: HashMap<IpAddr, String>,
+}
+
+impl Targets {
+    /// Adds the addresses that `source` stands for.
+    fn add(&mut self, source: &str, ips: Vec<IpAddr>) {
+        if IpAddr::from_str(source).is_err() && IpInet::from_str(source).is_err() {
+            for ip in &ips {
+                self.hostnames
+                    .entry(*ip)
+                    .or_insert_with(|| source.to_owned());
+            }
+        }
+        self.ips.extend(ips);
+    }
+}
 
 /// Parses the string(s) into IP addresses.
 ///
@@ -40,14 +64,19 @@ use crate::warning;
 /// start your runtime (as the `rustscan` binary does) or from
 /// `tokio::task::spawn_blocking`, not directly from async code.
 pub fn parse_addresses(input: &Opts) -> Vec<IpAddr> {
-    parse_addresses_with_resolver(input, || get_resolver(&input.resolver))
+    parse_targets(input).ips
 }
 
-fn parse_addresses_with_resolver(
+/// Like [`parse_addresses`], but keeps the host names. It blocks as well.
+pub fn parse_targets(input: &Opts) -> Targets {
+    parse_targets_with_resolver(input, || get_resolver(&input.resolver))
+}
+
+fn parse_targets_with_resolver(
     input: &Opts,
     create_resolver: impl FnOnce() -> Resolver,
-) -> Vec<IpAddr> {
-    let mut ips: Vec<IpAddr> = Vec::new();
+) -> Targets {
+    let mut targets = Targets::default();
     let mut unresolved_addresses: Vec<&str> = Vec::new();
     // Most scans use literal IPs or CIDRs. Defer the resolver's runtime and
     // hosts-file loading until a DNS fallback actually needs them, then reuse
@@ -58,7 +87,7 @@ fn parse_addresses_with_resolver(
     for address in &input.addresses {
         let parsed_ips = parse_address_with_resolver(address, &resolver);
         if !parsed_ips.is_empty() {
-            ips.extend(parsed_ips);
+            targets.add(address, parsed_ips);
         } else {
             unresolved_addresses.push(address);
         }
@@ -94,9 +123,7 @@ fn parse_addresses_with_resolver(
             continue;
         }
 
-        if let Ok(x) = read_ips_from_file(file_path, &resolver) {
-            ips.extend(x);
-        } else {
+        if read_targets_from_file(file_path, &resolver, &mut targets).is_err() {
             warning!(
                 format!("Host {file_path:?} could not be resolved."),
                 input.greppable,
@@ -109,9 +136,11 @@ fn parse_addresses_with_resolver(
 
     // Remove duplicated/excluded IPs.
     let mut seen = BTreeSet::new();
-    ips.retain(|ip| seen.insert(*ip) && !excluded_cidrs.iter().any(|cidr| cidr.contains(ip)));
+    targets
+        .ips
+        .retain(|ip| seen.insert(*ip) && !excluded_cidrs.iter().any(|cidr| cidr.contains(ip)));
 
-    ips
+    targets
 }
 
 /// Given a string, parse it as a host, IP address, or CIDR.
@@ -334,31 +363,55 @@ fn read_resolver_from_file(path: &str) -> Result<Vec<IpAddr>, std::io::Error> {
 }
 
 #[cfg(not(tarpaulin_include))]
-/// Parses an input file of IPs and uses those
-fn read_ips_from_file<'a>(
-    ips: &std::path::Path,
+/// Parses an input file of IPs and adds those to the targets
+fn read_targets_from_file<'a>(
+    path: &std::path::Path,
     backup_resolver: &impl Fn() -> &'a Resolver,
-) -> Result<Vec<IpAddr>, std::io::Error> {
-    let file = File::open(ips)?;
+    targets: &mut Targets,
+) -> Result<(), std::io::Error> {
+    let file = File::open(path)?;
     let reader = BufReader::new(file);
-
-    let mut ips: Vec<IpAddr> = Vec::new();
 
     for address_line in reader.lines() {
         if let Ok(address) = address_line {
-            ips.extend(parse_address_with_resolver(&address, backup_resolver));
+            let ips = parse_address_with_resolver(&address, backup_resolver);
+            targets.add(&address, ips);
         } else {
             debug!("Line in file is not valid");
         }
     }
 
-    Ok(ips)
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{cidr_size, parse_addresses, parse_addresses_with_resolver, Opts};
+    use super::{cidr_size, parse_addresses, parse_targets_with_resolver, Opts, Targets};
+    use hickory_resolver::Resolver;
     use std::net::{IpAddr, Ipv4Addr};
+
+    fn parse_addresses_with_resolver(
+        input: &Opts,
+        create_resolver: impl FnOnce() -> Resolver,
+    ) -> Vec<IpAddr> {
+        parse_targets_with_resolver(input, create_resolver).ips
+    }
+
+    #[test]
+    fn targets_remember_the_first_host_name_of_an_address() {
+        let ip = |last| IpAddr::from([192, 0, 2, last]);
+        let mut targets = Targets::default();
+
+        targets.add("192.0.2.1", vec![ip(1)]);
+        targets.add("192.0.2.0/30", vec![ip(0), ip(1), ip(2), ip(3)]);
+        targets.add("example.com", vec![ip(3), ip(4)]);
+        targets.add("www.example.com", vec![ip(4)]);
+
+        assert_eq!(targets.ips.len(), 8);
+        assert_eq!(targets.hostnames.len(), 2);
+        assert_eq!(targets.hostnames[&ip(3)], "example.com");
+        assert_eq!(targets.hostnames[&ip(4)], "example.com");
+    }
 
     #[test]
     fn literal_targets_and_exclusions_do_not_initialize_a_resolver() {

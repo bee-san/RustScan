@@ -16,6 +16,15 @@ rustscan -a 10.1.1.2 -- -oA ./report
 This writes `report.nmap`, `report.xml` and `report.gnmap` next to where you
 ran the command.
 
+Nmap runs once for each host, so give every host its own files if you scan more
+than one. `{{ip}}` is replaced with the address of the host:
+
+```sh
+rustscan -a 10.1.1.0/24 -- -oA './report-{{ip}}'
+```
+
+See the [scripting guide](scripting.md#placeholders) for the other placeholders.
+
 ## Docker runs
 
 The container cannot see your filesystem unless you mount a directory into it.

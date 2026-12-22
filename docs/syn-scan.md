@@ -57,8 +57,8 @@ same warning and runs a connect scan:
   same way as in a connect scan.
 - `--udp` and `--proxy` cannot be combined with a SYN scan.
 - A port that is given twice is scanned once.
-- Only the port scan changes. Scripts still run afterwards, and the default one
-  starts Nmap, which does connect to the open ports.
+- Only the port scan changes. Scripts still run on the hosts it finds, and the
+  default one starts Nmap, which does connect to the open ports.
 
 A SYN scan is not invisible. Firewalls and intrusion detection systems know it
 well, and many half-open connections can look like a SYN flood.

@@ -4,7 +4,7 @@
 //! does not allow sending TCP over them. Both would need packet capture (BPF
 //! devices and Npcap).
 
-use super::{PortStatus, Scanner};
+use super::{ScanResults, Scanner};
 use std::io;
 use std::net::IpAddr;
 
@@ -21,7 +21,11 @@ pub fn check_syn_scan(_ips: &[IpAddr]) -> io::Result<()> {
 }
 
 impl Scanner {
-    pub(super) async fn syn_scan(&self, _ports: &[u16]) -> io::Result<Vec<PortStatus>> {
-        check_syn_scan(&self.ips).map(|()| Vec::new())
+    pub(super) async fn syn_scan(
+        &self,
+        _ports: &[u16],
+        _results: &mut ScanResults<'_>,
+    ) -> io::Result<()> {
+        check_syn_scan(&self.ips)
     }
 }

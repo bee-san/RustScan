@@ -73,9 +73,40 @@ impl Iterator for SocketIterator<'_> {
 // `Product` and `slice::Iter` are both fused, so we are too.
 impl FusedIterator for SocketIterator<'_> {}
 
+/// Goes through every port of the first group of IPs like [`SocketIterator`],
+/// then through every port of the next group, and so on.
+pub struct GroupedSocketIterator<'s> {
+    groups: slice::Chunks<'s, IpAddr>,
+    ports: &'s [u16],
+    current: SocketIterator<'s>,
+}
+
+impl<'s> GroupedSocketIterator<'s> {
+    pub fn new(groups: slice::Chunks<'s, IpAddr>, ports: &'s [u16]) -> Self {
+        Self {
+            groups,
+            ports,
+            current: SocketIterator::new(&[], ports),
+        }
+    }
+}
+
+impl Iterator for GroupedSocketIterator<'_> {
+    type Item = SocketAddr;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            if let Some(socket) = self.current.next() {
+                return Some(socket);
+            }
+            self.current = SocketIterator::new(self.groups.next()?, self.ports);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::SocketIterator;
+    use super::{GroupedSocketIterator, SocketIterator};
     use std::net::{IpAddr, SocketAddr};
 
     #[test]
@@ -94,6 +125,30 @@ mod tests {
         assert_eq!(Some(SocketAddr::new(addrs[0], ports[2])), it.next());
         assert_eq!(Some(SocketAddr::new(addrs[1], ports[2])), it.next());
         assert_eq!(None, it.next());
+    }
+
+    #[test]
+    fn groups_are_finished_one_after_another() {
+        let ips: Vec<IpAddr> = (1..=3).map(|i| IpAddr::from([192, 0, 2, i])).collect();
+        let ports = [22, 80];
+        let sockets = |group: usize| -> Vec<(usize, u16)> {
+            GroupedSocketIterator::new(ips.chunks(group), &ports)
+                .map(|socket| {
+                    let host = ips.iter().position(|ip| *ip == socket.ip()).unwrap();
+                    (host, socket.port())
+                })
+                .collect()
+        };
+
+        assert_eq!(
+            sockets(2),
+            [(0, 22), (1, 22), (0, 80), (1, 80), (2, 22), (2, 80)]
+        );
+        assert_eq!(
+            sockets(3),
+            [(0, 22), (1, 22), (2, 22), (0, 80), (1, 80), (2, 80)]
+        );
+        assert_eq!(GroupedSocketIterator::new(ips.chunks(2), &[]).next(), None);
     }
 
     #[test]
