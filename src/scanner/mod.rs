@@ -2,10 +2,10 @@
 use crate::generated::get_parsed_data;
 use crate::port_strategy::PortStrategy;
 use crate::tui::{colors_enabled, println_safe};
-use log::debug;
+use log::{debug, error};
 
 mod socket_iterator;
-use socket_iterator::SocketIterator;
+use socket_iterator::{GroupedSocketIterator, SocketIterator};
 
 mod host_tracker;
 pub use host_tracker::HostScan;
@@ -16,6 +16,12 @@ use errors::{diagnostic_error, is_descriptor_exhaustion, ScanErrors};
 
 mod proxy;
 pub use proxy::{Proxy, ProxyUrl};
+
+#[cfg_attr(not(target_os = "linux"), path = "syn_unsupported.rs")]
+mod syn;
+pub use syn::check_syn_scan;
+#[cfg(target_os = "linux")]
+mod packet_ring;
 
 use colored::Colorize;
 use futures::future::FutureExt;
@@ -126,6 +132,7 @@ pub struct Scanner {
     host_group: usize,
     stop_after: Option<NonZeroUsize>,
     proxy: Option<Proxy>,
+    syn: bool,
 }
 
 /// What a scan has found so far.
@@ -174,6 +181,19 @@ impl ScanResults<'_> {
         self.stop_after
             .is_some_and(|count| self.open_ports >= count.get())
     }
+
+    /// Reports the hosts that are left, and returns what was found.
+    fn finish(mut self) -> Vec<PortStatus> {
+        if let Some(hosts) = self.hosts.take() {
+            hosts.finish();
+        }
+        debug!(
+            "Typical socket connection errors {:?}",
+            self.errors.messages()
+        );
+        debug!("Sockets found: {:?}", self.found_sockets);
+        self.found_sockets
+    }
 }
 
 /// The outcome for a single socket, as returned by [`Scanner::run_with_status`].
@@ -216,6 +236,7 @@ impl Scanner {
             host_group: 0,
             stop_after: None,
             proxy: None,
+            syn: false,
         }
     }
 
@@ -278,6 +299,19 @@ impl Scanner {
     #[must_use]
     pub fn with_proxy(mut self, proxy: Proxy) -> Self {
         self.proxy = Some(proxy);
+        self
+    }
+
+    /// Scans TCP ports with SYN probes (a "half-open" scan) instead of
+    /// connecting to them. UDP scans and scans through a proxy ignore this.
+    ///
+    /// This needs Linux and permission to open raw sockets. The scanner runs
+    /// a connect scan when they are not available; call [`check_syn_scan`]
+    /// first to find out. A SYN scan uses no file descriptor per port, so
+    /// `batch_size` need not stay below the open file limit.
+    #[must_use]
+    pub fn with_syn_scan(mut self) -> Self {
+        self.syn = true;
         self
     }
 
@@ -352,16 +386,21 @@ impl Scanner {
             (self.ips.len() * ports.len()),
             self.interval);
 
-        let group_size = match self.host_group {
-            0 => self.ips.len().max(1),
-            hosts => hosts,
-        };
-        let groups = self.ips.chunks(group_size);
+        // SYN probes cannot be sent through a proxy, and must not bypass it.
+        if self.syn && !self.udp && self.proxy.is_none() {
+            // Boxed, to keep the future of the other scans small.
+            match Box::pin(self.syn_scan(&ports, &mut results)).await {
+                Ok(()) => return results.finish(),
+                Err(e) => error!("No SYN scan possible, running a connect scan instead: {e}"),
+            }
+        }
+
+        let groups = self.host_groups(&self.ips);
 
         if self.interval.is_zero() {
             // The next group starts while the last sockets of the one before
             // are still in flight, so the batch stays full.
-            let sockets = groups.flat_map(|ips| SocketIterator::new(ips, &ports));
+            let sockets = GroupedSocketIterator::new(groups, &ports);
             self.scan_sockets(sockets, &udp_payloads, &mut results)
                 .await;
         } else {
@@ -380,16 +419,15 @@ impl Scanner {
             }
         }
 
-        if let Some(hosts) = results.hosts.take() {
-            hosts.finish();
-        }
+        results.finish()
+    }
 
-        debug!(
-            "Typical socket connection errors {:?}",
-            results.errors.messages()
-        );
-        debug!("Sockets found: {:?}", results.found_sockets);
-        results.found_sockets
+    /// Splits `ips` into the groups that are scanned one after another.
+    fn host_groups<'i>(&self, ips: &'i [IpAddr]) -> std::slice::Chunks<'i, IpAddr> {
+        ips.chunks(match self.host_group {
+            0 => ips.len().max(1),
+            hosts => hosts,
+        })
     }
 
     /// Scans every socket yielded by `sockets`, keeping at most `batch_size`
@@ -816,6 +854,12 @@ mod tests {
     #[test]
     fn closed_port_reporting_is_opt_in() {
         assert!(test_scanner().with_closed_ports().report_closed);
+    }
+
+    #[test]
+    fn syn_scan_is_opt_in() {
+        assert!(!test_scanner().syn);
+        assert!(test_scanner().with_syn_scan().syn);
     }
 
     #[test]

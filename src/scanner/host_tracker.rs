@@ -39,6 +39,12 @@ impl<'c> HostTracker<'c> {
         }
     }
 
+    /// For a scan that leaves out duplicate ports. Call it before `record`.
+    #[cfg(target_os = "linux")]
+    pub(super) fn set_ports_per_host(&mut self, ports: usize) {
+        self.ports_per_host = ports;
+    }
+
     /// Takes the outcome of one port of `ip`.
     pub(super) fn record(&mut self, ip: IpAddr, result: &io::Result<PortStatus>) {
         if let Ok(status) = result {

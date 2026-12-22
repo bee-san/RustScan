@@ -3,9 +3,9 @@
 #![allow(clippy::doc_markdown, clippy::if_not_else, clippy::non_ascii_literal)]
 
 use rustscan::benchmark::{Benchmark, NamedTimer};
-use rustscan::input::{self, Config, Opts, ScriptsOutput, ScriptsRequired};
+use rustscan::input::{self, Config, Opts, ScanType, ScriptsOutput, ScriptsRequired};
 use rustscan::port_strategy::PortStrategy;
-use rustscan::scanner::{HostScan, PortStatus, Scanner};
+use rustscan::scanner::{check_syn_scan, HostScan, PortStatus, Scanner};
 use rustscan::scripts::{
     init_scripts, list_scripts, Host, RunnerOptions, ScriptRunner, SelectedScripts,
 };
@@ -124,7 +124,14 @@ fn main() {
     } else {
         0
     };
-    let batch_size = effective_batch_size(&opts, scripts_during_scan);
+    let syn_scan = can_syn_scan(&opts, &ips);
+    // The open file limit does not matter to a SYN scan, which sends every
+    // probe over the same socket.
+    let batch_size = if syn_scan {
+        opts.batch_size
+    } else {
+        effective_batch_size(&opts, scripts_during_scan)
+    };
     debug!("Effective batch size: {batch_size}");
 
     let mut scanner = Scanner::new(
@@ -158,6 +165,9 @@ fn main() {
                 std::process::exit(1);
             }
         }
+    }
+    if syn_scan {
+        scanner = scanner.with_syn_scan();
     }
     debug!("Scanner finished building: {scanner:?}");
 
@@ -276,6 +286,23 @@ fn no_open_ports_warning(
         target,
         batch_size,
         "'rustscan -b <batch_size> -a <ip address>'"))
+}
+
+/// Whether to run a SYN scan: the user asked for one and the system allows it.
+///
+/// Says so when it has to fall back to a connect scan. That goes to stderr,
+/// so that it also shows in greppable mode.
+fn can_syn_scan(opts: &Opts, ips: &[IpAddr]) -> bool {
+    if opts.scan_type != ScanType::Syn || opts.udp {
+        return false;
+    }
+    match check_syn_scan(ips) {
+        Ok(()) => true,
+        Err(e) => {
+            eprintln!("warning: no SYN scan possible: {e}. Running a connect scan instead.");
+            false
+        }
+    }
 }
 
 /// Determines the actual batch size used by the scanner.

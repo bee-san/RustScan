@@ -43,3 +43,11 @@ jobs:
 
       - name: Run tests
         run: just test
+
+      # Raw sockets need root, so `just test` skips these.
+      - name: Run the SYN scan tests
+        if: runner.os == 'Linux'
+        run: >-
+          cargo test --locked
+          --config 'target."cfg(target_os = \"linux\")".runner = "sudo"'
+          --test syn_scan -- --ignored
