@@ -13,6 +13,8 @@ use errors::{diagnostic_error, is_descriptor_exhaustion, ScanErrors};
 #[cfg_attr(not(target_os = "linux"), path = "syn_unsupported.rs")]
 mod syn;
 pub use syn::check_syn_scan;
+#[cfg(target_os = "linux")]
+mod packet_ring;
 
 use colored::Colorize;
 use futures::stream::{FuturesUnordered, StreamExt};
