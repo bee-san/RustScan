@@ -67,7 +67,7 @@ well, and many half-open connections can look like a SYN flood.
 
 These are medians of 5 to 9 runs against a container with 300 open and 2,000
 filtered ports, with the default options (all 65,535 ports, batch size 4,500).
-Both scan types found all 300 ports in every run.
+Both scan types found every open port in every run.
 
 | Network                          | Connect | SYN    |
 | -------------------------------- | ------- | ------ |
