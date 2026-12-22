@@ -58,7 +58,7 @@
 //! - The `{{script}}` part will be replaced with the scriptfile full path
 //!   gathered while parsing available scripts.
 //! - The `{{ip}}` part will be replaced with the ip we got from the scan.
-//! - The `{{port}}` part will be reaplced with the ports separated with the
+//! - The `{{port}}` part will be replaced with the ports separated with the
 //!   `ports_separator` found in the script file
 //!
 //! And when there is only `{{ip}}` and `{{port}}` is in the format, only those
@@ -120,25 +120,7 @@ pub fn init_scripts(scripts: &ScriptsRequired) -> Result<Vec<ScriptFile>> {
             let parsed_scripts = parse_scripts(script_paths);
             debug!("Scripts parsed \n{parsed_scripts:?}");
 
-            // Only Scripts that contain all the tags found in ScriptConfig will be selected.
-            if let Some(config_hashset) = script_config.tags {
-                for script in parsed_scripts {
-                    if let Some(script_hashset) = &script.tags {
-                        if script_hashset
-                            .iter()
-                            .all(|tag| config_hashset.contains(tag))
-                        {
-                            scripts_to_run.push(script);
-                        } else {
-                            debug!(
-                                "\nScript tags does not match config tags {:?} {}",
-                                script_hashset,
-                                script.path.unwrap().display()
-                            );
-                        }
-                    }
-                }
-            }
+            scripts_to_run = select_scripts(parsed_scripts, script_config.tags.as_deref());
             debug!("\nScript(s) to run {scripts_to_run:?}");
         }
     }
@@ -213,6 +195,32 @@ fn verify_script_programs(scripts_to_run: &[ScriptFile]) -> Result<()> {
         }
     }
     Ok(())
+}
+
+// Keep tag selection independent of the user's home-directory configuration.
+fn select_scripts(scripts: Vec<ScriptFile>, required_tags: Option<&[String]>) -> Vec<ScriptFile> {
+    let Some(required_tags) = required_tags else {
+        return Vec::new();
+    };
+    scripts
+        .into_iter()
+        .filter(|script| {
+            script.tags.as_ref().is_some_and(|tags| {
+                let matches = required_tags.iter().all(|tag| tags.contains(tag));
+                if !matches {
+                    debug!(
+                        "\nScript tags does not match config tags {:?} {}",
+                        tags,
+                        script
+                            .path
+                            .as_ref()
+                            .map_or_else(String::new, |path| path.display().to_string())
+                    );
+                }
+                matches
+            })
+        })
+        .collect()
 }
 
 pub fn parse_scripts(scripts: Vec<PathBuf>) -> Vec<ScriptFile> {
@@ -314,8 +322,14 @@ impl Script {
         let mut to_run = String::new();
 
         if final_call_format.contains("{{script}}") {
+            let script_path = self.path.as_ref().ok_or_else(|| {
+                anyhow!("Script format uses {{{{script}}}} but the script has no file path.")
+            })?;
+            let script_path = script_path.to_str().ok_or_else(|| {
+                anyhow!("Script path {} is not valid UTF-8.", script_path.display())
+            })?;
             let exec_parts_script: ExecPartsScript = ExecPartsScript {
-                script: self.path.unwrap().to_str().unwrap().to_string(),
+                script: script_path.to_string(),
                 ip: self.ip.to_string(),
                 port: ports_str,
                 ipversion: match &self.ip {
@@ -338,6 +352,26 @@ impl Script {
         debug!("\nScript format to run {to_run}");
         execute_script(&to_run)
     }
+}
+
+/// Builds the error for a script that exited non-zero.
+///
+/// A bare exit code never explains the failure (the opacity behind #513's
+/// back-and-forth), so the child's stderr is appended, trimmed and bounded.
+/// Empty stderr keeps the historical `Exit code = N` message unchanged.
+fn script_failure_message(code: i32, stderr: &[u8]) -> String {
+    const MAX_STDERR_CHARS: usize = 500;
+
+    let stderr = String::from_utf8_lossy(stderr);
+    let stderr = stderr.trim();
+    if stderr.is_empty() {
+        return format!("Exit code = {code}");
+    }
+    let mut shown: String = stderr.chars().take(MAX_STDERR_CHARS).collect();
+    if stderr.chars().count() > MAX_STDERR_CHARS {
+        shown.push('…');
+    }
+    format!("Exit code = {code}: {shown}")
 }
 
 #[cfg(not(tarpaulin_include))]
@@ -375,7 +409,7 @@ fn execute_script(script: &str) -> Result<String> {
             };
 
             if es != 0 {
-                return Err(anyhow!("Exit code = {}", es));
+                return Err(anyhow!("{}", script_failure_message(es, &output.stderr)));
             }
             Ok(String::from_utf8_lossy(&output.stdout).into_owned())
         }
@@ -487,6 +521,48 @@ mod tests {
     }
 
     #[test]
+    fn configured_tags_are_required_and_additional_script_tags_are_allowed() {
+        // These are parsed metadata only; no script is executed.
+        let script = |tags: &str| {
+            toml::from_str::<ScriptFile>(&format!(
+                "tags = {tags}\ncall_format = \"fixture {{{{ip}}}} {{{{port}}}}\"\n"
+            ))
+            .unwrap()
+        };
+        let scripts = vec![
+            script(r#"["core_approved", "example", "extra"]"#),
+            script(r#"["core_approved"]"#),
+            script(r#"["unrelated"]"#),
+        ];
+        let config: ScriptConfig =
+            toml::from_str(r#"tags = ["core_approved", "example"]"#).unwrap();
+        let selected = select_scripts(scripts, config.tags.as_deref());
+        assert_eq!(selected.len(), 1);
+        assert_eq!(
+            selected[0].tags.as_deref(),
+            Some(
+                [
+                    "core_approved".to_owned(),
+                    "example".to_owned(),
+                    "extra".to_owned()
+                ]
+                .as_slice()
+            )
+        );
+    }
+
+    #[test]
+    fn tag_selection_keeps_empty_and_absent_configuration_explicit() {
+        let tagged: ScriptFile = toml::from_str(r#"tags = ["example"]"#).unwrap();
+        let untagged: ScriptFile = toml::from_str("").unwrap();
+        // No selection configured keeps the existing opt-in behavior.
+        assert!(select_scripts(vec![tagged.clone(), untagged.clone()], None).is_empty());
+        // An explicitly empty list requires no tags, but files without any
+        // tag metadata remain excluded as before.
+        assert_eq!(select_scripts(vec![tagged, untagged], Some(&[])).len(), 1);
+    }
+
+    #[test]
     fn find_and_parse_scripts() {
         let scripts = find_scripts("fixtures/.rustscan_scripts".into()).unwrap();
         let scripts = parse_scripts(scripts);
@@ -592,7 +668,9 @@ mod tests {
 
     #[test]
     fn missing_script_program_is_reported() {
-        let scripts = vec![script_with_call_format("definitely-not-a-real-binary {{ip}}")];
+        let scripts = vec![script_with_call_format(
+            "definitely-not-a-real-binary {{ip}}",
+        )];
         let err = verify_script_programs(&scripts).unwrap_err();
         assert!(err.to_string().contains("definitely-not-a-real-binary"));
     }
@@ -613,5 +691,68 @@ mod tests {
             script_with_call_format("/opt/custom/nmap {{ip}}"),
         ];
         assert!(verify_script_programs(&scripts).is_ok());
+    }
+
+    #[test]
+    fn script_failure_message_keeps_bare_exit_code_for_empty_stderr() {
+        assert_eq!(script_failure_message(2, b""), "Exit code = 2");
+        assert_eq!(script_failure_message(127, b"  \n "), "Exit code = 127");
+    }
+
+    #[test]
+    fn script_failure_message_appends_trimmed_stderr() {
+        let message = script_failure_message(2, b"python: can't open file 'x.py'\n");
+
+        assert_eq!(message, "Exit code = 2: python: can't open file 'x.py'");
+    }
+
+    #[test]
+    fn script_failure_message_bounds_long_and_lossy_stderr() {
+        let long = "e".repeat(600);
+        let message = script_failure_message(1, long.as_bytes());
+
+        assert!(message.starts_with("Exit code = 1: "));
+        assert!(message.ends_with('…'));
+        assert_eq!(message.chars().count(), "Exit code = 1: ".len() + 500 + 1);
+
+        // Invalid UTF-8 must not panic; it degrades to replacement characters.
+        let message = script_failure_message(1, b"bad \xff bytes");
+        assert!(message.contains("bad � bytes"));
+    }
+
+    #[test]
+    fn script_run_without_path_returns_error_instead_of_panicking() {
+        // Returns before any template is executed, so no process is spawned.
+        let script = Script::build(
+            None,
+            "127.0.0.1".parse().unwrap(),
+            vec![80],
+            None,
+            None,
+            None,
+            Some("run {{script}} {{ip}} {{port}}".to_owned()),
+        );
+
+        let err = script.run().unwrap_err();
+        assert!(err.to_string().contains("no file path"));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn script_run_with_non_utf8_path_returns_error() {
+        use std::os::unix::ffi::OsStrExt;
+        let bad_path = PathBuf::from(std::ffi::OsStr::from_bytes(b"/tmp/\xffbad.txt"));
+        let script = Script::build(
+            Some(bad_path),
+            "127.0.0.1".parse().unwrap(),
+            vec![80],
+            None,
+            None,
+            None,
+            Some("run {{script}} {{ip}} {{port}}".to_owned()),
+        );
+
+        let err = script.run().unwrap_err();
+        assert!(err.to_string().contains("not valid UTF-8"));
     }
 }
