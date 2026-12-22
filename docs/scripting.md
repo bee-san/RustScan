@@ -32,7 +32,9 @@ for each host:
 rustscan -a 10.0.0.0/24 -- -sCV -oN 'report-{{ip}}.txt'
 ```
 
-With `--greppable`, scripts never run.
+With `--greppable`, scripts never run. With [`--proxy`](proxies.md), they only
+run if you add `--scripts default` or `--scripts custom`, because they connect
+directly and not through the proxy.
 
 ## Your first script
 

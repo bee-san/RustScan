@@ -20,7 +20,7 @@ clap = { version = "4.6.1", features = ["derive", "wrap_help"] }
 colored = "3.1.1"
 # Async runtime for the scanner. hickory-resolver already depends on tokio, so
 # this adds no crates; only the features the scanner itself uses are listed.
-tokio = { version = "1.44.2", features = ["rt", "net", "time"] }
+tokio = { version = "1.44.2", features = ["rt", "net", "time", "io-util"] }
 # Only `FuturesUnordered`/`StreamExt` are used; the executor is not needed.
 futures = { version = "0.3", default-features = false, features = ["std"] }
 log = "0.4.32"
@@ -40,6 +40,9 @@ itertools = "0.15.0"
 hickory-resolver = { version = "0.24.3", features = ["dns-over-rustls"] }
 anyhow = "1.0.40"
 once_cell = "1.21.4"
+# For `--proxy` URLs. hickory-resolver already depends on both.
+url = "2.5"
+percent-encoding = "2.3"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

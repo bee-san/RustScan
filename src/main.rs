@@ -51,7 +51,7 @@ fn main() {
     let config = Config::read(opts.config_path.clone());
     opts.merge(&config);
 
-    if let Err(message) = opts.validate_platform() {
+    if let Err(message) = opts.validate_platform().and(opts.validate_proxy()) {
         eprintln!("error: {message}");
         std::process::exit(2);
     }
@@ -148,6 +148,16 @@ fn main() {
     }
     if let Some(count) = opts.stop_after {
         scanner = scanner.with_stop_after(count);
+    }
+    if let Some(url) = &opts.proxy {
+        let wait = Duration::from_millis(opts.timeout.into());
+        match scan_runtime().and_then(|runtime| runtime.block_on(url.find(wait))) {
+            Ok(proxy) => scanner = scanner.with_proxy(proxy),
+            Err(e) => {
+                eprintln!("error: could not use the proxy at {url}: {e}");
+                std::process::exit(1);
+            }
+        }
     }
     debug!("Scanner finished building: {scanner:?}");
 
@@ -339,15 +349,18 @@ fn run_scan(
     scanner: &Scanner,
     on_host_done: Option<&mut (impl FnMut(HostScan) + Send)>,
 ) -> std::io::Result<Vec<PortStatus>> {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_io()
-        .enable_time()
-        .build()?;
-
+    let runtime = scan_runtime()?;
     Ok(match on_host_done {
         Some(on_host_done) => runtime.block_on(scanner.run_with_hosts(on_host_done)),
         None => runtime.block_on(scanner.run_with_status()),
     })
+}
+
+fn scan_runtime() -> std::io::Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .enable_time()
+        .build()
 }
 
 /// Prints the opening title of RustScan
@@ -449,7 +462,8 @@ fn infer_batch_size(opts: &Opts, ulimit: usize) -> usize {
     }
     // When the ulimit is higher than the batch size let the user know that the
     // batch size can be increased unless they specified the ulimit themselves.
-    else if ulimit + 2 > batch_size && (opts.ulimit.is_none()) {
+    // With a proxy, the proxy is the limit.
+    else if ulimit + 2 > batch_size && opts.ulimit.is_none() && opts.proxy.is_none() {
         detail!(format!("File limit higher than batch size. Can increase speed by increasing batch size '-b {}'.", ulimit - 100),
         opts.greppable, opts.accessible);
     }

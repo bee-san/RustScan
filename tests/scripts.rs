@@ -435,6 +435,23 @@ fn json_lists_hosts_without_running_scripts() {
     assert_eq!(hosts[0]["scripts"], serde_json::json!([]));
 }
 
+#[test]
+fn warnings_stay_out_of_json_output() {
+    // Nothing answers here, so RustScan stops after it has read its options.
+    let (listener, proxy) = listen();
+    drop(listener);
+    let output = Command::new(env!("CARGO_BIN_EXE_rustscan"))
+        .args(["--no-config", "-a", "127.0.0.1", "-p", "1"])
+        .args(["--proxy", &format!("socks5://127.0.0.1:{proxy}")])
+        .args(["--scripts-output", "json"])
+        .output()
+        .unwrap();
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("warning: Skipping scripts"), "{}", stderr);
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "");
+}
+
 /// Whether the program is there. It has to be in CI.
 fn is_installed(programs: &[&str]) -> bool {
     let is_installed = programs.iter().any(|program| {
