@@ -78,16 +78,17 @@ RustScan reads `~/.rustscan_scripts.toml`, or the file given with
 | `ports` | Leaves out scripts that are for other ports only. Scripts that don't name a port stay selected. Example: `["80", "8000-8100"]` |
 | `directory` | The folder with the scripts, instead of `~/.rustscan_scripts`. It can start with `~/`. |
 
-These options can also be set in RustScan's own config file, where they are
-called `scripts`, `scripts_config`, `scripts_parallel`, `scripts_timeout`,
-`scripts_output` and `host_group`.
+This file is only for selecting scripts. The command line options on this page
+can be set in RustScan's own config file, as `scripts`, `scripts_config`,
+`scripts_parallel`, `scripts_timeout`, `scripts_output` and `host_group`.
 
 ## The script header
 
 The header is made of comments at the top of the script, with one
 [TOML](https://toml.io) setting per line. It starts at the first comment that
 sets one of the keys below, and ends at the first line that is not a comment.
-Above it there can be a shebang and other comments, but no code.
+Only empty lines and other comments can be above it, apart from the first line
+of the file, which can be anything.
 
 Comments can start with `#`, `--`, `//`, `::` or `rem`.
 

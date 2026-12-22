@@ -15,6 +15,7 @@ mod errors;
 use errors::{diagnostic_error, is_descriptor_exhaustion, ScanErrors};
 
 use colored::Colorize;
+use futures::future::FutureExt;
 use futures::stream::{FuturesUnordered, StreamExt};
 use itertools::iproduct;
 use std::collections::BTreeMap;
@@ -403,8 +404,11 @@ impl Scanner {
                 let mut started = false;
                 if ftrs.len() < self.batch_size {
                     if let Some(socket) = sockets.next() {
+                        // `map` keeps the future small, an `async` block would
+                        // hold the scan twice.
+                        let ip = socket.ip();
                         let scan = self.scan_socket(socket, udp_payloads.clone());
-                        ftrs.push(async move { (socket.ip(), scan.await) });
+                        ftrs.push(scan.map(move |result| (ip, result)));
                         started = true;
                         work += 1;
                     }
