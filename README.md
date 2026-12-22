@@ -43,6 +43,10 @@ Arch:
   pacman -S rustscan
 ```
 
+### Antivirus warnings
+
+Some antivirus programs flag RustScan as a "hacktool", "riskware" or "potentially unwanted" program because it is a port scanner. See [Antivirus warnings](docs/antivirus-warnings.md) for how to check your download and report a false positive.
+
 # ✨ Features
 
 - Scans all 65k ports in **3 seconds**.
