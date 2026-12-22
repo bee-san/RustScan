@@ -154,6 +154,18 @@ We have 2 usage guides. [Basic Usage][usage-1] and [Things you may want to do][u
 
 We also have documentation about our config file [here][config-file-here].
 
+## Choosing ports
+
+RustScan scans every port by default. Use `-p` to name ports, ranges of ports, or both:
+
+```console
+rustscan -a 127.0.0.1 -p 1-22,661-669,8888
+```
+
+`-e` takes the same format and leaves those ports out. Ports go from 1 to 65535, and a port named twice is scanned once. `-r` accepts this format too, but can't be combined with `-p`.
+
+In the config file, write `range = "1-22,661-669,8888"`. `ports` (the list used by `--top`) and `exclude_ports` take the same text, or a list such as `[80, 443, "8000-8090"]`.
+
 # 🎪 Community
 
 [Contributing][community-1] Read this to learn how.
