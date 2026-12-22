@@ -235,7 +235,8 @@ impl Network {
             Ok(Link {
                 domain,
                 sender: UdpSocket::from_std(sockets.sender.into())?,
-                receiver: AsyncFd::new(sockets.receiver)?,
+                // SAFETY: the ring owns its socket and only closes it when dropped.
+                receiver: unsafe { AsyncFd::register(sockets.receiver)? },
                 source_port: sockets.source_port,
                 _reservation: sockets.reservation,
             })
