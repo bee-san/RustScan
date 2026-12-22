@@ -65,7 +65,7 @@ fn compare(ip: &str) {
 
     let (open, closed) = run(&scanner(&ips, first, last).with_syn_scan());
     for socket in &expected {
-        assert!(open.contains(socket), "{socket} is open");
+        assert!(open.contains(socket), "{} is open", socket);
     }
     assert_eq!(
         open.len() + closed.len(),
@@ -76,7 +76,7 @@ fn compare(ip: &str) {
     drop(listeners);
     let (open, _) = run(&scanner(&ips, first, last).with_syn_scan());
     for socket in &expected {
-        assert!(!open.contains(socket), "{socket} is closed");
+        assert!(!open.contains(socket), "{} is closed", socket);
     }
 }
 
