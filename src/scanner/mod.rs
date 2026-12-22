@@ -285,7 +285,8 @@ impl Scanner {
 
         // SYN probes cannot be sent through a proxy, and must not bypass it.
         if self.syn && !self.udp && self.proxy.is_none() {
-            match self.syn_scan(&ports).await {
+            // Boxed, to keep the future of the other scans small.
+            match Box::pin(self.syn_scan(&ports)).await {
                 Ok(found) => return found,
                 Err(e) => error!("No SYN scan possible, running a connect scan instead: {e}"),
             }
