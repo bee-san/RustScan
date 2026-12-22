@@ -86,7 +86,7 @@ separately discussed follow-up once Option A exists.
 Trade-offs:
 
 - (+) Cleanest dependency isolation; the core binary stays lean.
-- (−) Second release artifact across six build jobs (build.yml), second
+- (−) Second release artifact across the build matrix (build.yml), second
   install path, and version-skew questions between the binaries.
 - (−) More process/review overhead for the same user value as Option A.
 
@@ -133,7 +133,7 @@ Option B (auto-launch) or C (split crate) later.
 
 ## 6. Series shape (staged implementation, after discussion)
 
-One row per pull request, in dependency order, eachgreen on its own:
+One row per pull request, in dependency order, each green on its own:
 
 | # | PR | Files | Depends on | Tested by | Lands alone? |
 | - | -- | ----- | ---------- | --------- | ------------ |
