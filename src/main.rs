@@ -9,10 +9,9 @@ use rustscan::scanner::{HostScan, PortStatus, Scanner};
 use rustscan::scripts::{
     init_scripts, list_scripts, Host, RunnerOptions, ScriptRunner, SelectedScripts,
 };
-use rustscan::tui::{print_colored_or_plain, println_safe};
+use rustscan::tui::{banner_gradient, print_colored_or_plain, println_safe};
 use rustscan::{detail, funny_opening, warning};
 
-use colorful::{Color, Colorful};
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::string::ToString;
@@ -20,7 +19,6 @@ use std::time::Duration;
 
 use rustscan::address::{parse_targets, Targets};
 
-extern crate colorful;
 extern crate dirs;
 
 // Average value for Ubuntu
@@ -29,6 +27,10 @@ const DEFAULT_FILE_DESCRIPTORS_LIMIT: usize = 8000;
 // Safest batch size based on experimentation
 #[cfg(unix)]
 const AVERAGE_BATCH_SIZE: usize = 3000;
+
+// Where the two banner gradients start on the colour wheel, in degrees.
+const GREEN_HUE: f32 = 120.0;
+const YELLOW_HUE: f32 = 60.0;
 
 #[macro_use]
 extern crate log;
@@ -358,12 +360,12 @@ fn print_opening(opts: &Opts) {
 `-' `-'`-----'`----'  `-'  `----'  `---' `-'  `-'`-' `-'
 The Modern Day Port Scanner."#;
 
-    print_colored_or_plain(s.gradient(Color::Green).bold(), s);
+    print_colored_or_plain(banner_gradient(s, GREEN_HUE), s);
     let info = r#"________________________________________
 : http://discord.skerritt.blog         :
 : https://github.com/RustScan/RustScan :
  --------------------------------------"#;
-    print_colored_or_plain(info.gradient(Color::Yellow).bold(), info);
+    print_colored_or_plain(banner_gradient(info, YELLOW_HUE), info);
     funny_opening!();
 
     let config_path = opts
