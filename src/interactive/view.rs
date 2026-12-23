@@ -15,6 +15,8 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 /// From this width on, the hosts and the details are next to each other.
 const WIDE: u16 = 90;
+/// Enough for IPv4 addresses. The scripts need the rest more.
+const HOSTS_WIDTH: u16 = 49;
 const HOST_BAR_WIDTH: usize = 10;
 
 /// The colours, which all have a meaning that is also there without them.
@@ -90,8 +92,13 @@ fn keys(app: &App) -> Vec<(&'static str, &'static str)> {
     }
     if app.is_form_open {
         let escape = if app.scan.is_some() { "back" } else { "quit" };
+        let enter = if app.form.focus == Part::PrintCommand {
+            "quit and print the command"
+        } else {
+            "scan"
+        };
         return vec![
-            ("Enter", "scan"),
+            ("Enter", enter),
             ("Tab ↑↓", "move"),
             ("Space", "switch on or off"),
             ("Esc", escape),
@@ -143,43 +150,66 @@ fn draw_scan(frame: &mut Frame, area: Rect, scan: &mut Scan, theme: Theme, now: 
     let [head, body] = Layout::vertical([Constraint::Length(3), Constraint::Fill(1)]).areas(area);
     draw_progress(frame, head, scan, theme, now);
 
-    let halves = [Constraint::Fill(1), Constraint::Fill(1)];
-    let [hosts, details] = if area.width >= WIDE {
-        Layout::horizontal(halves).areas(body)
+    let half = Constraint::Fill(1);
+    let [hosts, details] = if area.width < WIDE {
+        Layout::vertical([half, half]).areas(body)
+    } else if scan.hosts.iter().any(|host| host.ip.is_ipv6()) {
+        Layout::horizontal([half, half]).areas(body)
     } else {
-        Layout::vertical(halves).areas(body)
+        Layout::horizontal([Constraint::Length(HOSTS_WIDTH), half]).areas(body)
     };
     draw_hosts(frame, hosts, scan, theme);
     draw_details(frame, details, scan, theme, now);
 }
 
-fn draw_progress(frame: &mut Frame, area: Rect, scan: &Scan, theme: Theme, now: Instant) {
-    let duration = scan.duration(now);
-    let state = if scan.is_stopped {
-        format!("Stopped after {}", describe_duration(duration))
-    } else if !scan.is_running() {
-        format!("Done in {}", describe_duration(duration))
-    } else if scan.started.is_none() {
-        "Looking up the targets".to_owned()
-    } else {
-        let mut state = format!("Scanning for {}", describe_duration(duration));
-        if let Some(left) = time_left(scan.scanned, scan.total(), duration) {
-            let _ = write!(state, ", about {} left", describe_duration(left));
-        }
-        state
-    };
+/// What is scanned and how far that is, in words.
+fn describe_scan(scan: &Scan, now: Instant) -> String {
+    if scan.started.is_none() {
+        let state = if scan.is_stopped {
+            "Stopped"
+        } else {
+            "Looking up the targets"
+        };
+        return state.to_owned();
+    }
 
-    let hosts = scan.hosts.len();
+    let duration = scan.duration(now);
+    let mut text = format!(
+        "{} {}, {} {} each. ",
+        thousands(scan.hosts.len()),
+        if scan.hosts.len() == 1 {
+            "host"
+        } else {
+            "hosts"
+        },
+        thousands(scan.ports_per_host),
+        if scan.ports_per_host == 1 {
+            "port"
+        } else {
+            "ports"
+        },
+    );
+    text.push_str(if scan.is_stopped {
+        "Stopped after "
+    } else if scan.is_running() {
+        "Scanning for "
+    } else {
+        "Done in "
+    });
+    text.push_str(&describe_duration(duration));
+    if scan.is_running() && !scan.is_stopped {
+        if let Some(left) = time_left(scan.scanned, scan.total(), duration) {
+            let _ = write!(text, ", about {} left", describe_duration(left));
+        }
+    }
+    text
+}
+
+fn draw_progress(frame: &mut Frame, area: Rect, scan: &Scan, theme: Theme, now: Instant) {
     let title = Line::from(vec![
         Span::styled("RustScan  ", theme.heading),
-        Span::raw(format!(
-            "{} {}, {} ports each. {state}",
-            thousands(hosts),
-            if hosts == 1 { "host" } else { "hosts" },
-            thousands(scan.ports_per_host),
-        )),
+        Span::raw(describe_scan(scan, now)),
     ]);
-
     let numbers = format!(
         " {:>3}%  {} of {} ports  ",
         percent(scan.scanned, scan.total()),
@@ -816,8 +846,7 @@ mod tests {
         }
         // Before the targets are known.
         press(&mut app, KeyCode::Enter);
-        assert!(!app.is_form_open);
-        render(&mut app, 100, 20, true);
+        assert!(screen(&mut app, 100, 20).contains("Looking up the targets"));
     }
 
     #[test]

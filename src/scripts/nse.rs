@@ -6,7 +6,7 @@
 //! why.
 
 use super::nmap_xml::{self, NseScript, ScriptList};
-use super::{command, Host, ScriptFile};
+use super::{command, process, Host, ScriptFile};
 use crate::input::Opts;
 use anyhow::{anyhow, Result};
 use itertools::Itertools;
@@ -212,9 +212,12 @@ impl Nmap {
     /// Asks Nmap which scripts `rules` select. This respects everything that
     /// decides where Nmap looks for them, such as `NMAPDIR` and `~/.nmap`.
     fn script_list(&self, rules: &str) -> Result<ScriptList> {
-        let output = Command::new(&self.program)
+        let mut command = Command::new(&self.program);
+        command
             .args(["--script-help", rules, "-oX", "-"])
-            .stdin(Stdio::null())
+            .stdin(Stdio::null());
+        process::detach(&mut command);
+        let output = command
             .output()
             .map_err(|error| anyhow!("Can't run {}: {error}", self.program.display()))?;
         if !output.status.success() {

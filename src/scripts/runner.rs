@@ -144,7 +144,7 @@ pub enum ScriptEvent {
 /// but hands over the results instead of printing them.
 ///
 /// Once `stop` is set, the script that is running is stopped and the others
-/// are left out.
+/// are left out. The scripts can't use the terminal, so that the caller can.
 pub fn run_scripts(
     scripts: &[ScriptFile],
     host: &Host,
@@ -371,6 +371,41 @@ mod tests {
             serde_json::to_string(&report).unwrap(),
             r#"{"ip":"192.0.2.1","hostname":"example.com","open_ports":[80,443],"scripts":[{"script":"a.py","command":"python3 a.py","ports":[80],"exit_code":0,"timed_out":false,"duration_ms":12,"stdout":"\"hi\"\n","stderr":"","error":null}]}"#
         );
+    }
+
+    #[test]
+    fn stopping_ends_the_running_script_and_leaves_out_the_others() {
+        let wait = if cfg!(windows) {
+            "ping -n 60 127.0.0.1"
+        } else {
+            "sleep 60"
+        };
+        let script = ScriptFile {
+            call_format: Some(wait.to_owned()),
+            ..ScriptFile::default()
+        };
+        let host = Host {
+            ip: "192.0.2.1".parse().unwrap(),
+            hostname: None,
+            open_ports: vec![80],
+            closed_ports: None,
+        };
+        let stop = AtomicBool::new(false);
+        let mut results = Vec::new();
+
+        let scripts = [script.clone(), script];
+        run_scripts(&scripts, &host, None, &stop, |event| match event {
+            ScriptEvent::Started(command) => {
+                assert_eq!(command, wait);
+                stop.store(true, Ordering::Relaxed);
+            }
+            ScriptEvent::Finished(result) => results.push(result),
+        });
+
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].error.as_deref(), Some("Stopped"));
+        assert!(!results[0].timed_out);
+        assert!(results[0].duration_ms < 30_000);
     }
 
     fn nmap_result(stdout: &str, error: Option<&str>, ip: &str) -> ScriptResult {

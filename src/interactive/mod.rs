@@ -61,7 +61,7 @@ pub fn run(mut opts: Opts) -> Result<(), String> {
 
     let result = Screen::open()
         .and_then(|mut screen| show(&mut screen.terminal, &mut app, &mut workers))
-        .map_err(|e| format!("the terminal does not work with --tui: {e}"));
+        .map_err(|e| format!("--tui ended early: {e}"));
     // Scripts that were stopped may have printed something before.
     for event in workers.stop().try_iter() {
         app.on_event(event, Instant::now());

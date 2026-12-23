@@ -207,27 +207,23 @@ mod in_a_terminal {
         );
     }
 
-    #[test]
-    fn runs_scripts_on_a_host() {
-        let (_listener, port) = listen();
-        let script = Script::new("run", "echo ports of {{ip}}: {{port}}");
-        let tui = Tui::start(
-            &[
-                "-a",
-                "127.0.0.1",
-                "-p",
-                &port,
-                "--scripts",
-                "custom",
-                "--scripts-config",
-                &script.config,
-            ],
-            "1",
-        );
+    /// Scans `port` and runs `script` once it has been found.
+    fn run_script(port: &str, script: &Script, no_color: &str) -> Tui {
+        let scan = ["-a", "127.0.0.1", "-p", port];
+        let scripts = ["--scripts", "custom", "--scripts-config", &script.config];
+        let tui = Tui::start(&[scan, scripts].concat(), no_color);
         tui.wait_for("1 open");
         tui.press("s");
         tui.wait_for("(x) Your scripts");
         tui.press("\r");
+        tui
+    }
+
+    #[test]
+    fn runs_scripts_on_a_host() {
+        let (_listener, port) = listen();
+        let script = Script::new("run", "echo ports of {{ip}}: {{port}}");
+        let tui = run_script(&port, &script, "1");
         let output = format!("ports of 127.0.0.1: {port}");
         tui.wait_for(&format!("│{output}"));
         assert!(!tui.has_colors());
@@ -241,27 +237,60 @@ mod in_a_terminal {
 
     #[test]
     #[cfg(unix)]
+    fn scripts_can_not_read_the_keys() {
+        let (_listener, port) = listen();
+        let script = Script::new("keys", "head -c 1 /dev/tty; echo $((6 * 7)) is the answer");
+        let tui = run_script(&port, &script, "");
+        tui.wait_for("│42 is the answer");
+        tui.press("q");
+        assert!(tui.finish().0.success());
+    }
+
+    /// Nmap reads keys from the terminal, whatever its input is.
+    #[test]
+    fn keys_work_while_nmap_runs() {
+        if Command::new("nmap").arg("--version").output().is_err() {
+            eprintln!("skipped, Nmap is not installed");
+            return;
+        }
+        let (_listener, port) = listen();
+        let script = Script::new("nmap", "");
+        let nse = script.folder.join("wait.nse");
+        let code = "local stdnse = require 'stdnse'\n\
+            description = 'Waits.'\n\
+            categories = {'safe'}\n\
+            portrule = function() return true end\n\
+            action = function() stdnse.sleep(20) end\n";
+        fs::write(&nse, code).unwrap();
+        let nse = nse.to_string_lossy();
+
+        let tui = Tui::start(&["-a", "127.0.0.1", "-p", &port, "--nse", &nse], "");
+        tui.wait_for("1 open");
+        tui.press("s");
+        tui.wait_for("(x) NSE scripts");
+        tui.press("\r");
+        tui.wait_for("Running for 1.");
+        for _ in 0..5 {
+            tui.press("o");
+            tui.wait_for("Hosts with open ports (1)");
+            tui.press("o");
+            tui.wait_for("Hosts (1)");
+        }
+        tui.wait_for("Running for");
+        tui.press("q");
+
+        let (status, text) = tui.finish();
+        assert!(status.success());
+        assert!(text.contains("Stopped"), "{}", text);
+    }
+
+    #[test]
+    #[cfg(unix)]
     fn quitting_stops_the_scripts() {
         let (_listener, port) = listen();
         let script = Script::new("quit", "echo $$ > {{script}}.pid; sleep 300; echo end");
         let pid_file = script.folder.join("scripts").join("test.txt.pid");
-        let tui = Tui::start(
-            &[
-                "-a",
-                "127.0.0.1",
-                "-p",
-                &port,
-                "--scripts",
-                "custom",
-                "--scripts-config",
-                &script.config,
-            ],
-            "",
-        );
-        tui.wait_for("1 open");
-        tui.press("s");
-        tui.wait_for("(x) Your scripts");
-        tui.press("\r");
+        let tui = run_script(&port, &script, "");
         tui.wait_for("Running for");
         let start = Instant::now();
         let pid = loop {

@@ -18,7 +18,8 @@ const CHECK_INTERVAL: Duration = Duration::from_millis(50);
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Limits<'s> {
     pub time: Option<Duration>,
-    /// Another thread sets this to stop the command.
+    /// Another thread sets this to stop the command. Such a command can't use
+    /// the terminal, and Ctrl+C there does not reach it.
     pub stop: Option<&'s AtomicBool>,
 }
 
@@ -80,6 +81,30 @@ fn shell(line: &str) -> Command {
     command
 }
 
+/// Keeps `command` away from the terminal. Nmap reads keys from there even if it
+/// has no input, and puts the terminal back to how it was when Nmap started.
+#[cfg(unix)]
+pub fn detach(command: &mut Command) {
+    use std::os::unix::process::CommandExt;
+
+    let start_session = || {
+        // SAFETY: `setsid` takes nothing and may be called after a fork.
+        unsafe { libc::setsid() };
+        Ok(())
+    };
+    // SAFETY: the function only makes that call.
+    unsafe { command.pre_exec(start_session) };
+}
+
+#[cfg(windows)]
+pub fn detach(command: &mut Command) {
+    use std::os::windows::process::CommandExt;
+
+    /// Gives the command a console of its own that is not shown.
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    command.creation_flags(CREATE_NO_WINDOW);
+}
+
 /// Runs `line` and collects its output. A command that is still running when it
 /// reaches one of the `limits` is stopped, along with everything it started.
 ///
@@ -87,11 +112,15 @@ fn shell(line: &str) -> Command {
 ///
 /// Returns an error if the shell can't be started.
 pub fn run(line: &str, limits: Limits) -> io::Result<Outcome> {
-    let mut child = shell(line)
+    let mut command = shell(line);
+    command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
+        .stderr(Stdio::piped());
+    if limits.stop.is_some() {
+        detach(&mut command);
+    }
+    let mut child = command.spawn()?;
     let until = Until {
         deadline: limits
             .time

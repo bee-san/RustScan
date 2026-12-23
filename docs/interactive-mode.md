@@ -3,7 +3,7 @@
 `--tui` shows a scan while it runs: how far each host is, the open ports as they
 are found, and the output of scripts that you run on the hosts you choose.
 
-![A scan of three hosts, with the output of a script](../pictures/interactive-mode.png)
+![A scan of four hosts, with the output of a script](../pictures/interactive-mode.png)
 
 ## Installing it
 
@@ -28,6 +28,8 @@ and `--scripts-output`, which are for use without a terminal.
 
 The form also shows the command that runs the same scan without `--tui`. Choose
 "Quit and print the command" to use it in a script.
+
+![The form with four targets and the command for them](../pictures/interactive-mode-form.png)
 
 ## Keys
 
@@ -56,7 +58,8 @@ mode, they only run when you ask for them, on one host. Choose between:
   `--nse`. RustScan asks before it runs scripts that can do harm.
 
 You don't have to wait until the scan is done. The scripts then run on the ports
-that have been found so far.
+that have been found so far. They can't ask you anything, such as a password for
+`sudo`, because RustScan uses the terminal itself.
 
 `--nse-args`, `--nse-path`, `--scripts-config`, `--scripts-timeout` and
 everything after `--` apply here too. `--scripts-parallel` sets on how many
