@@ -63,6 +63,7 @@ Some antivirus programs flag RustScan as a "hacktool", "riskware" or "potentiall
 |                                          | :penguin: [ARM Support](docs/arm-support.md) |                           |
 |                                          | :page_facing_up: [Exporting Nmap Reports](docs/exporting-nmap-reports.md) |                           |
 |                                          | :scroll: [Scripting Guide](docs/scripting.md) |                           |
+|                                          | :mag: [Nmap's NSE Scripts](docs/nse.md) |                           |
 |                                          | :globe_with_meridians: [Scanning Through a Proxy](docs/proxies.md) |                           |
 |                                          | :handshake: [SYN Scan](docs/syn-scan.md) |                           |
 |                                          | :stopwatch: [Adaptive Timing](docs/adaptive-timing.md) |                           |

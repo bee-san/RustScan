@@ -28,20 +28,29 @@
 //! `ScriptRunner` takes the hosts as their scans finish and runs the
 //! scripts through the system's shell, with the placeholders in their
 //! `call_format` filled in.
+//!
+//! ## `--nse`
+//!
+//! Nmap's own scripts are run by Nmap. To the runner, that is one more
+//! [`ScriptFile`], which takes the place of the default Nmap call.
 
 #![allow(clippy::module_name_repetitions)]
 
 mod command;
 mod header;
+mod nmap_xml;
+mod nse;
 mod process;
 mod runner;
 mod services;
 
 pub use command::{commands_for, ScriptCommand};
 pub use header::ScriptFile;
+pub use nmap_xml::NseResult;
+pub use nse::{list as list_nse_scripts, NseCall};
 pub use runner::{RunnerOptions, ScriptResult, ScriptRunner};
 
-use crate::input::{Opts, PortRanges, ScriptsRequired};
+use crate::input::{Opts, PortRanges, ScriptsOutput, ScriptsRequired};
 use anyhow::{anyhow, Result};
 use log::debug;
 use serde_derive::{Deserialize, Serialize};
@@ -81,33 +90,46 @@ pub struct SelectedScripts {
     pub warnings: Vec<String>,
 }
 
-/// Finds the scripts to run for `--scripts`.
+/// Finds the scripts to run for `--scripts` and `--nse`.
 ///
 /// # Errors
 ///
-/// Returns an error if the script config or folder can't be read, or if a
-/// script can't run because its program is not installed.
+/// Returns an error if the script config or folder can't be read, if a script
+/// can't run because its program is not installed, or if Nmap does not accept
+/// the value of `--nse`.
 pub fn init_scripts(opts: &Opts) -> Result<SelectedScripts> {
     let mut selected = match opts.scripts {
         ScriptsRequired::None | ScriptsRequired::List => SelectedScripts::default(),
+        // Shows nothing that the call for `--nse` does not show.
+        ScriptsRequired::Default if opts.nse.is_some() => SelectedScripts::default(),
         ScriptsRequired::Default => SelectedScripts {
             scripts: vec![default_script()],
             warnings: Vec::new(),
         },
         ScriptsRequired::Custom => ScriptFolder::read(opts.scripts_config.as_deref())?.select(),
     };
+    if let Some(rules) = &opts.nse {
+        let (script, warning) = nse::init(rules, opts)?;
+        selected.scripts.push(script);
+        selected.warnings.extend(warning);
+    }
 
+    // Everything after `--` goes to the end of the command.
+    let extra = opts.command.join(" ");
+    command::check_placeholders(&extra)?;
     for script in &mut selected.scripts {
         let name = script.name();
         let Some(call_format) = &mut script.call_format else {
             continue;
         };
         command::check_program(call_format, &name)?;
-        // Everything after `--` goes to the end of the command.
-        if !opts.command.is_empty() {
+        if !extra.is_empty() {
             call_format.push(' ');
-            call_format.push_str(&opts.command.join(" "));
-            command::check_placeholders(call_format)?;
+            call_format.push_str(&extra);
+        }
+        // Last, so that no other `-oX` can take its place.
+        if script.nse.is_some() && opts.scripts_output == ScriptsOutput::Json {
+            call_format.push_str(" -oX -");
         }
     }
 
@@ -151,28 +173,24 @@ fn read_scripts(directory: &Path) -> Result<Vec<ReadScript>> {
 
 impl ScriptFolder {
     fn read(config_path: Option<&Path>) -> Result<Self> {
-        let home = || dirs::home_dir().ok_or_else(|| anyhow!("Could not infer the home folder."));
         let config_path = match config_path {
             Some(path) => path.to_owned(),
-            None => home()?.join(".rustscan_scripts.toml"),
+            None => home_folder()?.join(".rustscan_scripts.toml"),
         };
         let config = ScriptConfig::read(&config_path)?;
         let mut directory = match config.directory.as_deref() {
-            Some(directory) => match directory.strip_prefix('~') {
-                Some(rest) if rest.starts_with(['/', '\\']) => home()?.join(&rest[1..]),
-                _ => PathBuf::from(directory),
-            },
-            None => home()?.join(".rustscan_scripts"),
+            Some(directory) => expand_home(directory)?,
+            None => home_folder()?.join(".rustscan_scripts"),
         };
 
         let mut files = read_scripts(&directory);
         if files.is_err() && config.directory.is_none() {
             // Older versions looked in the home folder itself. It is full of
             // other files, so say nothing about those.
-            let mut in_home = read_scripts(&home()?)?;
+            let mut in_home = read_scripts(&home_folder()?)?;
             in_home.retain(|(_, script)| matches!(script, Ok(Some(_))));
             if !in_home.is_empty() {
-                directory = home()?;
+                directory = home_folder()?;
                 files = Ok(in_home);
             }
         }
@@ -315,6 +333,18 @@ pub fn find_scripts(directory: &Path) -> Result<Vec<PathBuf>> {
     }
     files.sort();
     Ok(files)
+}
+
+fn home_folder() -> Result<PathBuf> {
+    dirs::home_dir().ok_or_else(|| anyhow!("Could not infer the home folder."))
+}
+
+/// Replaces the `~` at the start of a path in a config file.
+fn expand_home(path: &str) -> Result<PathBuf> {
+    match path.strip_prefix('~') {
+        Some(rest) if rest.starts_with(['/', '\\']) => Ok(home_folder()?.join(&rest[1..])),
+        _ => Ok(PathBuf::from(path)),
+    }
 }
 
 fn full_path(path: &Path) -> PathBuf {

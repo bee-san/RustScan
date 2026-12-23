@@ -41,6 +41,11 @@ jobs:
       - name: Install Just
         uses: extractions/setup-just@v4
 
+      # For the tests with NSE scripts, which are skipped without it.
+      - name: Install Nmap
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y nmap
+
       - name: Run tests
         run: just test
 
