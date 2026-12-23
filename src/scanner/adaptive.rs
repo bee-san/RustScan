@@ -17,10 +17,16 @@ use std::time::Duration;
 use tokio::net::TcpStream;
 use tokio::time::{sleep_until, timeout_at, Instant};
 
-/// How one try to connect to a port ended.
-struct Attempt {
+/// A port that is being scanned.
+#[derive(Clone, Copy)]
+struct Port {
     socket: SocketAddr,
     probe: Probe,
+}
+
+/// How one try to connect to a port ended.
+struct Attempt {
+    port: Port,
     elapsed: Duration,
     result: io::Result<()>,
 }
@@ -35,27 +41,39 @@ impl Scanner {
         results: &mut ScanResults<'_>,
     ) {
         let mut attempts = FuturesUnordered::new();
-        // Ports to try again, and when. They go before new ones.
-        let mut retries = VecDeque::new();
+        // Ports between two tries, and when the next one can start.
+        let mut paused: VecDeque<(Instant, Port)> = VecDeque::new();
+        // Ports whose next try can start.
+        let mut ready = VecDeque::new();
         let mut work = 0;
 
         loop {
-            let has_room = attempts.len() < lock(timing).batch_size();
-            let retry_at = retries.front().map(|&(at, _, _)| at);
-            let retry_at = retry_at.filter(|_| has_room);
-            let next = if retry_at.is_some_and(|at| at <= Instant::now()) {
-                retries
-                    .pop_front()
-                    .map(|(_, socket, probe)| (socket, probe))
-            } else if has_room {
-                sockets.next().map(|socket| (socket, lock(timing).start()))
-            } else {
-                None
-            };
-            let started = next.is_some();
-            if let Some((socket, probe)) = next {
-                attempts.push(attempt(socket, probe, timing));
+            let now = Instant::now();
+            while let Some(&(start, port)) = paused.front() {
+                if start > now {
+                    break;
+                }
+                paused.pop_front();
+                if lock(timing).is_urgent(&port.probe) {
+                    ready.push_front(port);
+                } else {
+                    ready.push_back(port);
+                }
             }
+
+            let has_room = attempts.len() < lock(timing).batch_size();
+            let mut next = None;
+            if has_room && (ready.is_empty() || lock(timing).wants_new_ports()) {
+                next = sockets.next().map(|socket| Port {
+                    socket,
+                    probe: lock(timing).start(),
+                });
+            }
+            if has_room && next.is_none() {
+                next = ready.pop_front();
+            }
+            let started = next.is_some();
+            attempts.extend(next.map(|port| attempt(port, timing)));
 
             // Poll once without waiting; this starts the new connection.
             let mut finished = match poll_fn(|cx| Poll::Ready(attempts.poll_next_unpin(cx))).await {
@@ -65,22 +83,25 @@ impl Scanner {
             if started || finished.is_some() {
                 work += 1;
             } else {
-                finished = match retry_at {
+                // Nothing to do until a try ends or the next one can start.
+                let start = paused.front().map(|&(start, _)| start);
+                finished = match start.filter(|_| has_room) {
                     None if attempts.is_empty() => return,
                     None => attempts.next().await,
-                    Some(at) if attempts.is_empty() => {
-                        sleep_until(at).await;
+                    Some(start) if attempts.is_empty() => {
+                        sleep_until(start).await;
                         None
                     }
-                    Some(at) => timeout_at(at, attempts.next()).await.ok().flatten(),
+                    Some(start) => timeout_at(start, attempts.next()).await.ok().flatten(),
                 };
                 work = 0;
             }
 
             if let Some(attempt) = finished {
-                let retry = next_try(&mut lock(timing), &attempt, attempts.len());
-                if let Some((pause, probe)) = retry {
-                    retries.push_back((Instant::now() + pause, attempt.socket, probe));
+                let next = next_try(&mut lock(timing), &attempt, attempts.len());
+                if let Some((pause, probe)) = next {
+                    let socket = attempt.port.socket;
+                    paused.push_back((Instant::now() + pause, Port { socket, probe }));
                 } else if self.record_attempt(attempt, results) {
                     return;
                 }
@@ -95,7 +116,7 @@ impl Scanner {
 
     /// Returns whether the scan can stop.
     fn record_attempt(&self, attempt: Attempt, results: &mut ScanResults<'_>) -> bool {
-        let socket = attempt.socket;
+        let socket = attempt.port.socket;
         let result = match attempt.result {
             Ok(()) => {
                 self.fmt_ports(socket);
@@ -117,8 +138,8 @@ impl Scanner {
 /// Tells `timing` how a try ended. Returns the next try if there is one, and
 /// how long to wait before it.
 fn next_try(timing: &mut Timing, attempt: &Attempt, in_flight: usize) -> Option<(Duration, Probe)> {
-    let &Attempt { probe, elapsed, .. } = attempt;
-    let ip = attempt.socket.ip();
+    let Port { socket, probe } = attempt.port;
+    let (ip, elapsed) = (socket.ip(), attempt.elapsed);
     let next = match &attempt.result {
         Err(e) if is_descriptor_exhaustion(e) => {
             // Waiting only helps if this scan has the files open.
@@ -136,9 +157,10 @@ fn next_try(timing: &mut Timing, attempt: &Attempt, in_flight: usize) -> Option<
     Some((timing.pause(ip, &next, elapsed), next))
 }
 
-/// Connects to `socket` and closes the connection again, unless `timing` says
+/// Connects to `port` and closes the connection again, unless `timing` says
 /// that it takes too long.
-async fn attempt(socket: SocketAddr, probe: Probe, timing: &Mutex<Timing>) -> Attempt {
+async fn attempt(port: Port, timing: &Mutex<Timing>) -> Attempt {
+    let Port { socket, probe } = port;
     let started = Instant::now();
     let mut connect = pin!(TcpStream::connect(socket));
     let result = loop {
@@ -158,8 +180,7 @@ async fn attempt(socket: SocketAddr, probe: Probe, timing: &Mutex<Timing>) -> At
         }
     });
     Attempt {
-        socket,
-        probe,
+        port,
         elapsed,
         result,
     }

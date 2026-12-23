@@ -91,6 +91,19 @@ impl Timing {
         self.batch.size
     }
 
+    /// Whether to start new ports before trying others again.
+    ///
+    /// Thousands of ports may have to be tried again by the time the batch
+    /// size is lowered. New ports show whether that helps, so they go first.
+    pub(super) fn wants_new_ports(&self) -> bool {
+        self.batch.is_reduced() && self.batch.round.to_start > 0
+    }
+
+    /// Whether to try this port again before others, for the same reason.
+    pub(super) fn is_urgent(&self, probe: &Probe) -> bool {
+        self.batch.is_reduced() && probe.round == Some(self.batch.round.id)
+    }
+
     /// Registers a port that is about to be scanned.
     pub(super) fn start(&mut self) -> Probe {
         Probe {
@@ -302,6 +315,10 @@ impl Batch {
             round: Round::new(0, max),
             max_port_time,
         }
+    }
+
+    fn is_reduced(&self) -> bool {
+        self.size < self.max
     }
 
     /// Takes a port that is done after `time`. `late` tells whether its answer
@@ -695,6 +712,25 @@ mod tests {
         assert_eq!(answer(85, 100), 4500, "not long enough");
         assert_eq!(answer(86, 19), 4500, "not enough of them");
         assert_eq!(answer(86, 1), 562);
+    }
+
+    #[test]
+    fn ports_that_judge_a_smaller_batch_size_go_first() {
+        let mut timing = timing(4500, 1);
+        let old = timing.start();
+        assert!(!timing.wants_new_ports());
+        assert!(!timing.is_urgent(&old));
+
+        lose_every_second_answer(&mut timing);
+        for _ in 0..562 {
+            assert!(timing.wants_new_ports());
+            let new = timing.start();
+            assert!(timing.is_urgent(&new));
+        }
+        assert!(!timing.wants_new_ports());
+        let next = timing.start();
+        assert!(!timing.is_urgent(&next));
+        assert!(!timing.is_urgent(&old));
     }
 
     #[test]

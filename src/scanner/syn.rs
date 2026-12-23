@@ -143,7 +143,7 @@ impl Scanner {
         // out of time, or be ready for its next try. Targets that answered are
         // skipped once they come up.
         let mut due = BinaryHeap::new();
-        // Targets that are ready for their next try. They go before new ones.
+        // Targets that are ready for their next try.
         let mut retries = VecDeque::new();
         let mut in_flight = 0;
 
@@ -179,14 +179,18 @@ impl Scanner {
                 if in_flight >= batch_size {
                     break;
                 }
-                let target = if let Some(target) = retries.pop_front() {
+                let mut new_target = None;
+                if retries.is_empty() || timing.wants_new_ports() {
+                    new_target = targets.next();
+                }
+                let target = if let Some(target) = new_target {
+                    waiting.insert(target, Port::new(timing.start(), now));
+                    target
+                } else if let Some(target) = retries.pop_front() {
                     let Some(port) = waiting.get_mut(&target) else {
                         continue;
                     };
                     port.start_try();
-                    target
-                } else if let Some(target) = targets.next() {
-                    waiting.insert(target, Port::new(timing.start(), now));
                     target
                 } else {
                     break;
@@ -212,7 +216,11 @@ impl Scanner {
                 };
 
                 if !port.in_flight {
-                    retries.push_back(target);
+                    if timing.is_urgent(&port.probe) {
+                        retries.push_front(target);
+                    } else {
+                        retries.push_back(target);
+                    }
                     continue;
                 }
                 if port.sent == 0 {
