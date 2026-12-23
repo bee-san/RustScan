@@ -31,11 +31,12 @@ long, and at least 300 ms. If more than 1% of the answers of a host need a
 second try, its ports get a third one. All tries together never take longer than
 a port takes without `--adaptive`.
 
-**Smaller batches.** If a quarter of the answers only come on the second or
-third try, the scan may be too fast for the target or something on the way, such
-as a VPN or a home router. RustScan then makes the batch a lot smaller, and
-doubles it again as long as few answers are lost. If a small batch does not help,
-the scan was not the problem, and it goes back to the full batch.
+**Smaller batches.** If 10% of the answers are late, the scan may be too fast for
+the target or for something on the way, such as a VPN or a home router. An answer
+is late if it needs a second try, or much longer than the fastest answer of the
+same host. RustScan then makes the batch a lot smaller, and doubles it again as
+long as nearly all answers are in time. If a small batch does not help, the scan
+was not the problem, and it goes back to the full batch.
 
 **No more "too many open files".** Instead of stopping, the scan goes on with a
 smaller batch.
@@ -57,7 +58,9 @@ It makes little or no difference if
   Two short tries would not be faster than a long one.
 
 A scan can take longer with `--adaptive` if many answers are lost, because it
-slows down to find the ports it would miss otherwise.
+slows down to find the ports it would miss otherwise. It can take up to about
+four times as long as a normal scan of a host that never answers, so 90 seconds
+for all ports. A lower `--batch-size` lets it get even slower.
 
 Leave it off if a firewall or proxy close to you answers for some of the ports of
 a target that is more than 300 ms away. The timeout would be too short for the

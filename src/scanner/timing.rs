@@ -23,13 +23,21 @@ const MIN_RETRY_TIMEOUT: Duration = Duration::from_millis(300);
 /// how long a round trip takes.
 const SYN_SENT_AGAIN: Duration = Duration::from_secs(1);
 
+/// An answer that takes this much longer than one and a half times the fastest
+/// one of its host is late: packets are queueing up somewhere, and will get lost
+/// next.
+const QUEUE_TIME: Duration = Duration::from_millis(25);
+
 /// The batch size is not lowered below this.
 const MIN_BATCH: usize = 64;
 
 /// How many answers it takes to judge a batch size.
 const MIN_ANSWERS: usize = 20;
 
-/// What the batch size is divided by when many answers are lost. Ports only
+/// The fewest ports to judge a batch size by.
+const MIN_ROUND: usize = 512;
+
+/// What the batch size is divided by when many answers are late. Ports only
 /// have a try or two left by then, so it has to help at once.
 const CUT: usize = 8;
 
@@ -42,6 +50,17 @@ pub(super) struct Probe {
     waited: Duration,
     /// The round that this port counts for, if any.
     round: Option<u32>,
+}
+
+impl Probe {
+    /// The same port, as if its first try had not ended yet.
+    #[cfg(target_os = "linux")]
+    pub(super) fn since_first_try(self) -> Self {
+        Self {
+            waited: Duration::ZERO,
+            ..self
+        }
+    }
 }
 
 /// The timing of one scan.
@@ -69,7 +88,7 @@ impl Timing {
 
     /// How many ports may wait for an answer at the same time.
     pub(super) fn batch_size(&self) -> usize {
-        self.batch.size()
+        self.batch.size
     }
 
     /// Registers a port that is about to be scanned.
@@ -140,8 +159,10 @@ impl Timing {
             return;
         }
         let lost = probe.attempt > 1 || rtt >= SYN_SENT_AGAIN;
-        self.hosts.entry(ip).or_default().answered(rtt, lost);
-        self.batch.finished(&probe, rtt, Some(lost));
+        let host = self.hosts.entry(ip).or_default();
+        host.answered(rtt, lost);
+        let late = lost || rtt > host.fastest * 3 / 2 + QUEUE_TIME;
+        self.batch.finished(&probe, probe.waited + rtt, Some(late));
     }
 
     /// The port did not answer within `waited`. Returns the next try, or
@@ -168,7 +189,7 @@ impl Timing {
 
     fn next_try(&mut self, probe: Probe, waited: Duration, tries: u8) -> Option<Probe> {
         if probe.attempt >= tries {
-            self.batch.finished(&probe, waited, None);
+            self.batch.finished(&probe, probe.waited + waited, None);
             return None;
         }
         Some(Probe {
@@ -191,6 +212,8 @@ struct Host {
     /// The smoothed round-trip time and how much it varies, as TCP computes
     /// them (RFC 6298).
     round_trip: Option<(Duration, Duration)>,
+    /// The shortest round trip.
+    fastest: Duration,
     answers: u32,
     /// Answers that took more than one try, or a second SYN.
     lost: u32,
@@ -203,18 +226,22 @@ impl Host {
         if rtt >= SYN_SENT_AGAIN {
             return;
         }
-        self.round_trip = Some(match self.round_trip {
-            None => (rtt, rtt / 2),
-            Some((mean, deviation)) => (
-                (mean * 7 + rtt) / 8,
-                (deviation * 3 + mean.abs_diff(rtt)) / 4,
-            ),
-        });
+        if let Some((mean, deviation)) = &mut self.round_trip {
+            *deviation = (*deviation * 3 + mean.abs_diff(rtt)) / 4;
+            *mean = (*mean * 7 + rtt) / 8;
+            self.fastest = self.fastest.min(rtt);
+        } else {
+            self.round_trip = Some((rtt, rtt / 2));
+            self.fastest = rtt;
+        }
     }
 
+    /// How long to wait for an answer. That is some time longer than usual,
+    /// also if every round trip so far took the same time.
     fn timeout(&self) -> Option<Duration> {
         let (mean, deviation) = self.round_trip?;
-        Some((mean + deviation * 4).max(MIN_TIMEOUT))
+        let timeout = mean + (deviation * 4).max(mean / 2);
+        Some(timeout.max(MIN_TIMEOUT))
     }
 
     /// Whether more than 1% of the answers took a second try.
@@ -225,25 +252,26 @@ impl Host {
 
 /// Finds the batch size.
 ///
-/// It starts with the one the user asked for. If many answers are lost there,
+/// It starts with the one the user asked for. If many answers are late there,
 /// something on the way or the target itself may be overloaded, so it goes
-/// down a lot, and then up again as long as few answers are lost.
+/// down a lot, and then up again as long as few answers are late.
 ///
-/// Losing answers does not always mean that the scan is too fast, though. Some
+/// Late answers do not always mean that the scan is too fast, though. Some
 /// systems only refuse a few hundred connections per second, for example, and
 /// no reasonable batch size changes that. If a small batch does not help, the
 /// scan goes on with the full one.
 #[derive(Debug)]
 struct Batch {
     max: usize,
-    chosen: usize,
-    /// The size at which many answers were lost.
+    size: usize,
+    /// How low the size may go, which depends on how long the ports of the last
+    /// round took.
+    smallest: usize,
+    /// The size at which many answers were late.
     too_big: Option<usize>,
     /// Whether smaller batches turned out not to help.
     keep_max: bool,
     round: Round,
-    /// The average time a port was being scanned.
-    port_time: Duration,
     /// The longest time a port may take.
     max_port_time: Duration,
 }
@@ -253,82 +281,86 @@ impl Batch {
         let max = max.max(1);
         Self {
             max,
-            chosen: max,
+            size: max,
+            smallest: MIN_BATCH,
             too_big: None,
             keep_max: false,
             round: Round::new(0, max),
-            port_time: Duration::ZERO,
             max_port_time,
         }
     }
 
-    fn size(&self) -> usize {
-        self.chosen.max(self.smallest())
-    }
-
-    /// The batch size that is needed to scan at a quarter of the speed of a
-    /// normal scan in which no port answers. Without this limit, a small batch
-    /// would take forever once it gets to ports that don't answer.
-    fn smallest(&self) -> usize {
-        let share = self.port_time.as_secs_f64() / self.max_port_time.as_secs_f64();
-        let size = (self.max as f64 * share) as usize / 4;
-        size.max(MIN_BATCH).min(self.max)
-    }
-
-    /// Takes a port that is done. `lost` tells whether the first answer was
-    /// lost, and is `None` if it never did.
-    fn finished(&mut self, probe: &Probe, waited: Duration, lost: Option<bool>) {
-        self.port_time = (self.port_time * 63 + probe.waited + waited) / 64;
-
+    /// Takes a port that is done after `time`. `late` tells whether its answer
+    /// was late, and is `None` if there was no answer.
+    fn finished(&mut self, probe: &Probe, time: Duration, late: Option<bool>) {
         if probe.round != Some(self.round.id) {
             return;
         }
         self.round.waiting -= 1;
-        if let Some(lost) = lost {
+        self.round.time += time;
+        if let Some(late) = late {
             self.round.answers += 1;
-            self.round.lost += usize::from(lost);
+            self.round.late += usize::from(late);
         }
 
-        let Round { answers, lost, .. } = self.round;
-        if lost >= MIN_ANSWERS && lost * 4 >= answers {
+        if self.round.waiting == 0 && self.round.to_start == 0 {
+            self.end_round();
+        } else if self.round.late >= MIN_ANSWERS && self.round.are_many_late() {
+            // More of them can only make it worse.
             self.decrease();
-        } else if self.round.is_over() {
-            if answers < MIN_ANSWERS {
-                self.round.to_start = self.size();
-            } else if lost * 20 <= answers {
-                self.increase();
-            } else {
-                self.resize(self.size());
-            }
         }
     }
 
-    fn decrease(&mut self) {
-        let size = self.size();
-        let smaller = (size / CUT).max(self.smallest());
-        if self.keep_max || smaller > size / 4 * 3 {
+    /// Chooses the size of the next round.
+    fn end_round(&mut self) {
+        // Scan at a quarter of the speed of a normal scan in which no port
+        // answers, or faster. A small batch would take forever otherwise once
+        // it gets to ports that don't answer.
+        let max_time = self.max_port_time.as_nanos() * self.round.ports as u128;
+        let size = (self.round.time.as_nanos() * self.max as u128)
+            .checked_div(max_time * 4)
+            .unwrap_or(0);
+        self.smallest = (size as usize).max(MIN_BATCH);
+
+        let is_known = self.round.answers >= MIN_ANSWERS;
+        let bigger = self.size.saturating_mul(2);
+        let size = if is_known && self.round.are_many_late() {
+            if self.decrease() {
+                return;
+            }
             self.keep_max = true;
-            self.resize(self.max);
+            self.max
+        } else if !is_known || (self.round.are_few_late() && self.is_safe(bigger)) {
+            bigger
         } else {
-            self.too_big = Some(size);
+            self.size
+        };
+        self.resize(size.max(self.smallest));
+    }
+
+    /// Returns whether there was a lower size to go to.
+    fn decrease(&mut self) -> bool {
+        let smaller = (self.size / CUT).max(self.smallest);
+        let is_possible = !self.keep_max && smaller <= self.size / 4 * 3;
+        if is_possible {
+            self.too_big = Some(self.size);
             self.resize(smaller);
         }
+        is_possible
     }
 
-    fn increase(&mut self) {
-        let size = self.size();
-        let bigger = (size * 2).min(self.max);
-        // Stay clear of the size that was too big.
-        let is_safe = self.too_big.is_none_or(|limit| bigger <= limit / 4 * 3);
-        self.resize(if is_safe { bigger } else { size });
+    /// Whether `size` is well below the one that was too big.
+    fn is_safe(&self, size: usize) -> bool {
+        self.too_big.is_none_or(|too_big| size <= too_big / 4 * 3)
     }
 
-    /// Changes the size and starts a new round to see how well it works.
+    /// Starts a new round with this size, or the largest one possible.
     fn resize(&mut self, size: usize) {
-        if size != self.chosen {
-            debug!("Adaptive timing: batch size {} -> {size}", self.size());
+        let size = size.min(self.max);
+        if size != self.size {
+            debug!("Adaptive timing: batch size {} -> {size}", self.size);
         }
-        self.chosen = size;
+        self.size = size;
         self.round = Round::new(self.round.id.wrapping_add(1), size);
     }
 
@@ -337,33 +369,37 @@ impl Batch {
         if max < self.max {
             debug!("Out of file descriptors, batch size at most {max}");
             self.max = max;
-            self.chosen = self.chosen.min(max);
+            self.size = self.size.min(max);
         }
     }
 }
 
-/// Counts the lost answers for the next ports that are started, as many as fit
-/// in a batch. Ports from before say nothing about the current batch size, and
-/// ports whose answer was lost take the longest, so the count is only complete
-/// when all of them are done.
+/// Counts the late answers for the next ports that are started. Ports from
+/// before say nothing about the current batch size, and ports whose answer was
+/// lost take the longest, so the count is only complete when all are done.
 #[derive(Debug)]
 struct Round {
     id: u32,
+    ports: usize,
     to_start: usize,
     waiting: usize,
+    /// How long all ports that are done took together.
+    time: Duration,
     answers: usize,
-    /// Answers that took more than one try, or a second SYN.
-    lost: usize,
+    late: usize,
 }
 
 impl Round {
     fn new(id: u32, batch_size: usize) -> Self {
+        let ports = batch_size.max(MIN_ROUND);
         Self {
             id,
-            to_start: batch_size,
+            ports,
+            to_start: ports,
             waiting: 0,
+            time: Duration::ZERO,
             answers: 0,
-            lost: 0,
+            late: 0,
         }
     }
 
@@ -374,8 +410,12 @@ impl Round {
         Some(self.id)
     }
 
-    fn is_over(&self) -> bool {
-        self.to_start == 0 && self.waiting == 0
+    fn are_many_late(&self) -> bool {
+        self.late * 10 >= self.answers
+    }
+
+    fn are_few_late(&self) -> bool {
+        self.late * 20 <= self.answers
     }
 }
 
@@ -468,6 +508,16 @@ mod tests {
 
         let other = IpAddr::from([192, 0, 2, 1]);
         assert_eq!(timing.timeout_for(other, &probe), TIMEOUT);
+    }
+
+    #[test]
+    fn timeouts_are_longer_than_the_usual_round_trip() {
+        let mut timing = timing(4500, 1);
+        for _ in 0..100 {
+            let probe = timing.start();
+            timing.answered(HOST, probe, ms(200));
+        }
+        assert_eq!(scan_silent_port(&mut timing), [ms(300), ms(600)]);
     }
 
     #[test]
@@ -569,7 +619,7 @@ mod tests {
     #[test]
     fn batch_size_stays_if_few_answers_are_lost() {
         let mut timing = timing(4500, 1);
-        for every in [100, 10, 5] {
+        for every in [100, 20, 11] {
             scan_with_loss(&mut timing, 20_000, every);
             assert_eq!(timing.batch_size(), 4500, "one in {} lost", every);
         }
@@ -581,7 +631,7 @@ mod tests {
         lose_every_second_answer(&mut timing);
         assert_eq!(timing.batch_size(), 562);
 
-        // One clean batch each.
+        // One good batch each.
         scan_with_loss(&mut timing, 562, 1000);
         assert_eq!(timing.batch_size(), 1124);
         scan_with_loss(&mut timing, 1124, 1000);
@@ -590,6 +640,23 @@ mod tests {
         // Doubling again would be too close to the size that was too big.
         scan_with_loss(&mut timing, 20_000, 1000);
         assert_eq!(timing.batch_size(), 2248);
+    }
+
+    #[test]
+    fn batch_size_goes_down_if_packets_are_queueing_up() {
+        let mut timing = timing(4500, 1);
+        let mut answer = |rtt, ports| {
+            for _ in 0..ports {
+                let probe = timing.start();
+                timing.answered(HOST, probe, ms(rtt));
+            }
+            timing.batch_size()
+        };
+
+        assert_eq!(answer(40, 10), 4500);
+        assert_eq!(answer(85, 100), 4500, "not long enough");
+        assert_eq!(answer(86, 19), 4500, "not enough of them");
+        assert_eq!(answer(86, 1), 562);
     }
 
     #[test]
@@ -606,28 +673,61 @@ mod tests {
     #[test]
     fn batch_size_is_restored_if_a_smaller_one_does_not_help() {
         let mut timing = timing(4500, 1);
-        let mut sizes = Vec::new();
-        for _ in 0..5 {
-            lose_every_second_answer(&mut timing);
-            sizes.push(timing.batch_size());
-        }
-        assert_eq!(sizes, [562, 70, 4500, 4500, 4500]);
+        lose_every_second_answer(&mut timing);
+        assert_eq!(timing.batch_size(), 562);
+        lose_every_second_answer(&mut timing);
+        assert_eq!(timing.batch_size(), 70);
+
+        scan_with_loss(&mut timing, MIN_ROUND - 1, 2);
+        assert_eq!(timing.batch_size(), 70);
+        scan_with_loss(&mut timing, 1, 2);
+        assert_eq!(timing.batch_size(), 4500);
+        scan_with_loss(&mut timing, 20_000, 2);
+        assert_eq!(timing.batch_size(), 4500);
     }
 
     #[test]
-    fn a_small_batch_grows_if_no_port_answers() {
+    fn small_batches_that_are_too_slow_do_not_help_either() {
         let mut timing = timing(4500, 1);
         lose_every_second_answer(&mut timing);
         lose_every_second_answer(&mut timing);
         assert_eq!(timing.batch_size(), 70);
 
-        // A quarter of the speed at which 4500 ports take 1500 ms each.
-        for _ in 0..1000 {
-            let mut probe = timing.start();
-            probe.attempt = u8::MAX;
-            assert!(timing.unanswered(HOST, probe, ms(400)).is_none());
+        // No answer is late, but with 300 ms per port 70 are too few.
+        let slow_host = IpAddr::from([192, 0, 2, 1]);
+        for _ in 0..MIN_ROUND {
+            let probe = timing.start();
+            timing.answered(slow_host, probe, ms(300));
         }
-        assert!((295..=300).contains(&timing.batch_size()));
+        assert_eq!(timing.batch_size(), 225);
+
+        for i in 0..MIN_ROUND {
+            let mut probe = timing.start();
+            if i % 2 == 0 {
+                probe = timing.unanswered(slow_host, probe, ms(450)).unwrap();
+            }
+            timing.answered(slow_host, probe, ms(300));
+        }
+        assert_eq!(timing.batch_size(), 4500);
+    }
+
+    #[test]
+    fn small_batches_grow_if_no_port_answers() {
+        let mut timing = timing(4500, 1);
+        lose_every_second_answer(&mut timing);
+        lose_every_second_answer(&mut timing);
+
+        let mut sizes = vec![timing.batch_size()];
+        while timing.batch_size() < 4500 {
+            for _ in 0..timing.batch_size().max(MIN_ROUND) {
+                let mut probe = timing.start();
+                probe.attempt = u8::MAX;
+                assert!(timing.unanswered(HOST, probe, ms(400)).is_none());
+            }
+            sizes.push(timing.batch_size());
+        }
+        // First to a quarter of the speed at which 4500 ports take 1500 ms.
+        assert_eq!(sizes, [70, 300, 600, 1200, 2400, 4500]);
     }
 
     #[test]
