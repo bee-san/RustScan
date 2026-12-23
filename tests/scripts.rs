@@ -9,6 +9,7 @@ use std::convert::TryInto;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, TcpListener, ToSocketAddrs};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 use std::thread;
@@ -529,8 +530,13 @@ print('Python script ran with arguments', str(sys.argv))
 /// unless the server speaks first.
 fn serve(listener: TcpListener, speaks_first: bool, answer: &'static str) {
     thread::spawn(move || {
-        for connection in listener.incoming() {
-            let mut connection = connection.unwrap();
+        loop {
+            // On macOS, a connection that is closed before it is accepted, like
+            // those of the scan, has no address, and `accept` panics.
+            let accepted = catch_unwind(AssertUnwindSafe(|| listener.accept()));
+            let Ok(Ok((mut connection, _))) = accepted else {
+                continue;
+            };
             if !speaks_first {
                 // The scan itself connects and sends nothing.
                 if !matches!(connection.read(&mut [0; 1024]), Ok(1..)) {
