@@ -1,4 +1,5 @@
 //! Provides a means to read, parse and hold configuration options for scans.
+use clap::builder::NonEmptyStringValueParser;
 use clap::parser::ValueSource;
 use clap::{ArgAction, ArgMatches, CommandFactory, FromArgMatches, Parser, ValueEnum};
 use itertools::Itertools;
@@ -363,6 +364,33 @@ pub struct Opts {
     )]
     pub scripts_output: ScriptsOutput,
 
+    /// Run Nmap with these NSE scripts, instead of the default Nmap call.
+    /// Takes the same as "nmap --script": names, categories, files, folders
+    /// with a "/" at the end, and expressions. Examples: 'vuln',
+    /// 'default and safe', './my-scripts/'. See docs/scripting.md.
+    #[arg(
+        long,
+        value_name = "SCRIPTS",
+        conflicts_with = "greppable",
+        value_parser = NonEmptyStringValueParser::new()
+    )]
+    pub nse: Option<String>,
+
+    /// Arguments for the NSE scripts, as for "nmap --script-args".
+    /// Example: 'http.useragent=test,brute.firstonly'
+    #[arg(long, value_name = "ARGS")]
+    pub nse_args: Option<String>,
+
+    /// Folder with your own NSE scripts. --nse then selects from these as
+    /// well as from the scripts that Nmap knows.
+    #[arg(long, value_name = "DIR")]
+    pub nse_path: Option<PathBuf>,
+
+    /// List all NSE scripts and their categories, or those that --nse
+    /// selects, without scanning.
+    #[arg(long)]
+    pub nse_list: bool,
+
     /// How many hosts to scan at a time. Scripts start on a host once all its
     /// ports are scanned, so with fewer hosts at a time the first scripts
     /// start sooner. 0 scans all hosts together, which is the gentlest on each
@@ -508,6 +536,31 @@ impl Opts {
         Ok(())
     }
 
+    /// Checks that the options for NSE scripts come with some scripts to run.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if they were given without `--nse`.
+    pub fn validate_nse(&self) -> Result<(), String> {
+        let is_given = |id| self.cli_args.contains(id);
+        if self.nse.is_none() && !self.nse_list && (is_given("nse_args") || is_given("nse_path")) {
+            return Err("--nse-args and --nse-path need --nse. \
+                 To run every script in a folder, use --nse ./folder/"
+                .to_owned());
+        }
+        Ok(())
+    }
+
+    /// Whether scripts or Nmap run on hosts with open ports. Greppable mode
+    /// only lists the ports.
+    pub fn runs_scripts(&self) -> bool {
+        let is_selected = matches!(
+            self.scripts,
+            ScriptsRequired::Default | ScriptsRequired::Custom
+        );
+        !self.greppable && (is_selected || self.nse.is_some())
+    }
+
     /// Reads the command line arguments into an Opts struct and merge
     /// values found within the user configuration file. Options given on the
     /// command line take precedence over the configuration file.
@@ -515,12 +568,17 @@ impl Opts {
         if !self.no_config {
             self.merge_required(config);
             self.merge_optional(config);
-            // These exclude each other, so asking for JSON on the command
-            // line overrides `greppable` in the config file.
-            if self.scripts_output == ScriptsOutput::Json
-                && self.cli_args.contains("scripts_output")
-            {
+            // These exclude each other, so asking for JSON or NSE scripts on
+            // the command line overrides `greppable` in the config file.
+            let wants_json = self.scripts_output == ScriptsOutput::Json
+                && self.cli_args.contains("scripts_output");
+            if wants_json || self.cli_args.contains("nse") {
                 self.greppable = false;
+            }
+            // `--scripts none` has to be enough to turn off `nse` in the
+            // config file, and `--scripts default` to get the default back.
+            if self.cli_args.contains("scripts") && !self.cli_args.contains("nse") {
+                self.nse = None;
             }
         }
         self.apply_top_ports(config);
@@ -579,6 +637,9 @@ impl Opts {
             exclude_ports,
             exclude_addresses,
             scripts_config,
+            nse,
+            nse_args,
+            nse_path,
             host_group,
             stop_after,
             proxy
@@ -597,14 +658,19 @@ impl Opts {
             self.batch_size = PROXY_BATCH_SIZE;
         }
 
-        // Greppable mode never runs scripts.
-        if self.greppable || matches!(self.scripts, ScriptsRequired::None | ScriptsRequired::List) {
+        if self.nse_list || !self.runs_scripts() {
             return;
         }
-        let message = if self.cli_args.contains("scripts") {
+        // Only keep what was asked for on the command line.
+        if !self.cli_args.contains("scripts") {
+            self.scripts = ScriptsRequired::None;
+        }
+        if !self.cli_args.contains("nse") {
+            self.nse = None;
+        }
+        let message = if self.runs_scripts() {
             "Scripts and Nmap connect to the target directly, not through the proxy."
         } else {
-            self.scripts = ScriptsRequired::None;
             "Skipping scripts and Nmap, because they would connect to the target directly instead \
              of through the proxy. Add '--scripts default' to run them anyway."
         };
@@ -681,6 +747,10 @@ impl Default for Opts {
             scripts_parallel: 4,
             scripts_timeout: 0,
             scripts_output: ScriptsOutput::Text,
+            nse: None,
+            nse_args: None,
+            nse_path: None,
+            nse_list: false,
             host_group: None,
             config_path: None,
             exclude_ports: None,
@@ -720,6 +790,9 @@ pub struct Config {
     scripts_parallel: Option<u16>,
     scripts_timeout: Option<u64>,
     scripts_output: Option<ScriptsOutput>,
+    nse: Option<String>,
+    nse_args: Option<String>,
+    nse_path: Option<PathBuf>,
     host_group: Option<usize>,
     #[serde(default, deserialize_with = "deserialize_ports")]
     exclude_ports: Option<Vec<u16>>,
@@ -755,6 +828,9 @@ impl Config {
     /// scripts_parallel = 4
     /// scripts_timeout = 60
     /// scripts_output = "json"
+    /// nse = "default and safe"
+    /// nse_args = "http.useragent=test"
+    /// nse_path = "/home/you/nse"
     /// host_group = 16
     /// stop_after = 1
     /// proxy = "socks5://127.0.0.1:1080"
@@ -858,6 +934,9 @@ mod tests {
                 scripts_parallel: None,
                 scripts_timeout: None,
                 scripts_output: None,
+                nse: None,
+                nse_args: None,
+                nse_path: None,
                 host_group: None,
                 exclude_ports: None,
                 exclude_addresses: None,
@@ -1460,6 +1539,74 @@ mod tests {
 
         let opts = merged(&[&proxy[..], &["--scripts", "default"]].concat(), "");
         assert_eq!(opts.scripts, ScriptsRequired::Default);
+    }
+
+    #[test]
+    fn nse_options_come_from_cli_then_config() {
+        let config = "nse = 'safe'\nnse_args = 'a=1'\nnse_path = 'mine'\ngreppable = true";
+
+        let opts = merged(&[], config);
+        assert_eq!(opts.nse.as_deref(), Some("safe"));
+        assert_eq!(opts.nse_args.as_deref(), Some("a=1"));
+        assert_eq!(opts.nse_path, Some("mine".into()));
+        assert!(!opts.runs_scripts());
+
+        let opts = merged(&["--nse", "vuln", "--nse-args", "b=2"], config);
+        assert_eq!(opts.nse.as_deref(), Some("vuln"));
+        assert_eq!(opts.nse_args.as_deref(), Some("b=2"));
+        assert!(opts.runs_scripts());
+    }
+
+    #[test]
+    fn scripts_on_the_command_line_turn_off_nse_in_the_config() {
+        let nse = |args: &[&str]| merged(args, "nse = 'safe'").nse;
+
+        assert_eq!(nse(&["--scripts", "none"]), None);
+        assert_eq!(nse(&["--scripts", "default"]), None);
+        assert_eq!(
+            nse(&["--scripts", "none", "--nse", "vuln"]).as_deref(),
+            Some("vuln")
+        );
+    }
+
+    #[test]
+    fn nse_runs_without_other_scripts() {
+        assert!(merged(&["--nse", "vuln"], "scripts = 'none'").runs_scripts());
+        assert!(!merged(&["--scripts", "none"], "").runs_scripts());
+        assert!(!merged(&["-g"], "nse = 'vuln'").runs_scripts());
+    }
+
+    #[test]
+    fn nse_options_that_make_no_sense_are_rejected() {
+        for args in [
+            &["rustscan", "--nse", "vuln", "--greppable"][..],
+            &["rustscan", "--nse", ""],
+        ] {
+            assert!(Opts::try_read_from(args).is_err(), "{:?}", args);
+        }
+
+        assert!(merged(&["--nse-path", "mine"], "").validate_nse().is_err());
+        assert!(merged(&["--nse-args", "a=1"], "").validate_nse().is_err());
+        for args in [
+            &["--nse-path", "mine", "--nse", "vuln"][..],
+            &["--nse-path", "mine", "--nse-list"],
+        ] {
+            assert!(merged(args, "").validate_nse().is_ok(), "{:?}", args);
+        }
+        // Not used yet, but no reason to stop every scan.
+        assert!(merged(&[], "nse_path = 'mine'").validate_nse().is_ok());
+    }
+
+    #[test]
+    fn proxy_only_keeps_nse_from_the_command_line() {
+        let proxy = ["--proxy", "socks5://127.0.0.1"];
+
+        let opts = merged(&proxy, "nse = 'safe'");
+        assert!(!opts.runs_scripts());
+
+        let opts = merged(&[&proxy[..], &["--nse", "vuln"]].concat(), "");
+        assert_eq!(opts.nse.as_deref(), Some("vuln"));
+        assert_eq!(opts.scripts, ScriptsRequired::None);
     }
 
     #[test]

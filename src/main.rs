@@ -7,7 +7,8 @@ use rustscan::input::{self, Config, Opts, ScanType, ScriptsOutput, ScriptsRequir
 use rustscan::port_strategy::PortStrategy;
 use rustscan::scanner::{check_syn_scan, HostScan, PortStatus, Scanner};
 use rustscan::scripts::{
-    init_scripts, list_scripts, Host, RunnerOptions, ScriptRunner, SelectedScripts,
+    init_scripts, list_nse_scripts, list_scripts, Host, RunnerOptions, ScriptRunner,
+    SelectedScripts,
 };
 use rustscan::tui::{banner_gradient, print_colored_or_plain, println_safe};
 use rustscan::{detail, funny_opening, warning};
@@ -51,15 +52,21 @@ fn main() {
     let config = Config::read(opts.config_path.clone());
     opts.merge(&config);
 
-    if let Err(message) = opts.validate_platform().and(opts.validate_proxy()) {
+    let valid = opts.validate_platform().and(opts.validate_proxy());
+    if let Err(message) = valid.and(opts.validate_nse()) {
         eprintln!("error: {message}");
         std::process::exit(2);
     }
 
     debug!("Main() `opts` arguments are {opts:?}");
 
-    if opts.scripts == ScriptsRequired::List {
-        match list_scripts(&opts) {
+    if opts.nse_list || opts.scripts == ScriptsRequired::List {
+        let list = if opts.nse_list {
+            list_nse_scripts(&opts)
+        } else {
+            list_scripts(&opts)
+        };
+        match list {
             Ok(list) => println_safe(format_args!("{list}")),
             Err(e) => exit_with_error(&e.to_string()),
         }
@@ -67,8 +74,7 @@ fn main() {
     }
 
     let json = opts.scripts_output == ScriptsOutput::Json && !opts.greppable;
-    // Greppable mode only lists the open ports, no script ever runs.
-    let run_scripts = !opts.greppable && opts.scripts != ScriptsRequired::None;
+    let run_scripts = opts.runs_scripts();
     // From here on, this silences everything else on stdout, which is what
     // JSON needs too.
     opts.greppable |= json;

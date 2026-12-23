@@ -1,6 +1,6 @@
 //! Turns a script's `call_format` into a command line for the system's shell.
 
-use super::{services, Host, ScriptFile};
+use super::{nse, services, Host, ScriptFile};
 use anyhow::{anyhow, Result};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
@@ -18,7 +18,11 @@ const PLACEHOLDERS: [&str; 9] = [
     "open_port_count",
 ];
 
-/// The shell that runs the commands, which decides how a path is quoted.
+/// Placeholders whose value can contain anything, so it has to be quoted. The
+/// two for `--nse` are not for users.
+const QUOTED_PLACEHOLDERS: [&str; 3] = ["script", "nse", "nse_args"];
+
+/// The shell that runs the commands, which decides how text is quoted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Shell {
     /// `sh -c`
@@ -113,9 +117,7 @@ fn placeholder_value(
             IpAddr::V6(_) => "6".to_owned(),
         },
         "hostname" => host
-            .hostname
-            .as_deref()
-            .filter(|name| is_plain_hostname(name))
+            .plain_hostname()
             .map_or_else(|| host.ip.to_string(), ToOwned::to_owned),
         "port" | "ports" => join(ports.iter().map(ToString::to_string).collect()),
         "each_port" => join(list.iter().map(ToString::to_string).collect()),
@@ -125,8 +127,22 @@ fn placeholder_value(
                 .collect(),
         ),
         "open_port_count" => host.open_ports.len().to_string(),
-        _ => return Err(unknown_placeholder(name)),
+        _ => match (name, &script.nse) {
+            ("nse", Some(call)) => call.scripts.clone(),
+            ("nse_args", Some(call)) => call.args.clone(),
+            ("target", Some(_)) => nse::target(host),
+            _ => return Err(unknown_placeholder(name)),
+        },
     })
+}
+
+impl Host {
+    /// The name the user gave, if it is safe to use in a command.
+    pub(super) fn plain_hostname(&self) -> Option<&str> {
+        self.hostname
+            .as_deref()
+            .filter(|name| is_plain_hostname(name))
+    }
 }
 
 /// Host names go into a shell command, and may come from a list somebody else
@@ -178,8 +194,8 @@ fn placeholders(format: &str) -> impl Iterator<Item = &str> {
     })
 }
 
-/// Fills in the placeholders. The script's path is quoted for the shell if it
-/// needs to be, everything else is safe as it is.
+/// Fills in the placeholders. The script's path and the values of `--nse` are
+/// quoted for the shell if needed, everything else is safe as it is.
 fn render(
     format: &str,
     shell: Shell,
@@ -193,8 +209,8 @@ fn render(
         quote = quote_after(before, quote, shell);
         line.push_str(before);
         let value = value(name)?;
-        if name == "script" {
-            line.push_str(&quote_path(&value, quote, shell));
+        if QUOTED_PLACEHOLDERS.contains(&name) {
+            line.push_str(&quote_text(&value, quote, shell));
         } else {
             line.push_str(&value);
         }
@@ -222,20 +238,26 @@ fn quote_after(text: &str, mut quote: Option<char>, shell: Shell) -> Option<char
     quote
 }
 
-/// Quotes `path` so that the shell passes it on unchanged. `quote` is the kind
+/// Quotes `text` as an argument for the shell of this system, if needed.
+pub fn quote(text: &str) -> String {
+    quote_text(text, None, SHELL)
+}
+
+/// Quotes `text` so that the shell passes it on unchanged. `quote` is the kind
 /// of quotes the `call_format` already put around it.
-fn quote_path(path: &str, quote: Option<char>, shell: Shell) -> String {
+fn quote_text(text: &str, quote: Option<char>, shell: Shell) -> String {
     let is_plain = |c: char| c.is_alphanumeric() || "_-./:\\".contains(c);
 
     match (shell, quote) {
-        // A Windows path can't contain a double quote.
-        (Shell::Cmd, Some(_)) => path.to_owned(),
-        (Shell::Cmd, None) if path.chars().all(is_plain) => path.to_owned(),
-        (Shell::Cmd, None) => format!("\"{path}\""),
-        (Shell::Posix, Some('\'')) => path.replace('\'', r"'\''"),
+        // Only the path of a script, which can't contain a double quote.
+        (Shell::Cmd, Some(_)) => text.to_owned(),
+        (_, None) if text.is_empty() => "\"\"".to_owned(),
+        (Shell::Cmd, None) if text.chars().all(is_plain) => text.to_owned(),
+        (Shell::Cmd, None) => quote_for_cmd(text),
+        (Shell::Posix, Some('\'')) => text.replace('\'', r"'\''"),
         (Shell::Posix, Some(_)) => {
             let mut quoted = String::new();
-            for c in path.chars() {
+            for c in text.chars() {
                 if matches!(c, '\\' | '"' | '$' | '`') {
                     quoted.push('\\');
                 }
@@ -243,9 +265,41 @@ fn quote_path(path: &str, quote: Option<char>, shell: Shell) -> String {
             }
             quoted
         }
-        (Shell::Posix, None) if path.chars().all(|c| is_plain(c) && c != '\\') => path.to_owned(),
-        (Shell::Posix, None) => format!("'{}'", path.replace('\'', r"'\''")),
+        (Shell::Posix, None) if text.chars().all(|c| is_plain(c) && c != '\\') => text.to_owned(),
+        (Shell::Posix, None) => format!("'{}'", text.replace('\'', r"'\''")),
     }
+}
+
+/// Puts `text` in double quotes, for `cmd.exe` and for the program it starts,
+/// which each have their own way to read them.
+fn quote_for_cmd(text: &str) -> String {
+    // The program takes `\"` for a quote that is part of the text. Only in
+    // front of a quote, backslashes have to be doubled.
+    let mut quoted = String::from('"');
+    let mut backslashes = 0;
+    for c in text.chars() {
+        if c == '"' {
+            quoted.push_str(&"\\".repeat(backslashes + 1));
+        }
+        backslashes = if c == '\\' { backslashes + 1 } else { 0 };
+        quoted.push(c);
+    }
+    quoted.push_str(&"\\".repeat(backslashes));
+    quoted.push('"');
+
+    if !text.contains(['"', '%']) {
+        return quoted;
+    }
+    // `cmd.exe` does not know `\"`, and fills in `%NAME%` even in quotes. With
+    // a `^` in front of each, it leaves all of these alone.
+    let mut escaped = String::new();
+    for c in quoted.chars() {
+        if "\"%^&|<>()!".contains(c) {
+            escaped.push('^');
+        }
+        escaped.push(c);
+    }
+    escaped
 }
 
 /// Checks that the program `format` starts with is installed.
@@ -276,7 +330,7 @@ pub fn check_program(format: &str, script_name: &str) -> Result<()> {
 }
 
 /// Every place `program` is found in `PATH`, in order.
-fn find_programs(program: &str) -> Vec<PathBuf> {
+pub fn find_programs(program: &str) -> Vec<PathBuf> {
     let Some(path) = std::env::var_os("PATH") else {
         return Vec::new();
     };
@@ -286,14 +340,14 @@ fn find_programs(program: &str) -> Vec<PathBuf> {
 }
 
 #[cfg(not(windows))]
-fn find_program_in(dir: &Path, program: &str) -> Option<PathBuf> {
+pub fn find_program_in(dir: &Path, program: &str) -> Option<PathBuf> {
     Some(dir.join(program)).filter(|path| path.is_file())
 }
 
 /// Finds what `cmd.exe` would run, which appends the extensions in `PATHEXT`
 /// to a bare name.
 #[cfg(windows)]
-fn find_program_in(dir: &Path, program: &str) -> Option<PathBuf> {
+pub fn find_program_in(dir: &Path, program: &str) -> Option<PathBuf> {
     let extensions = std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_owned());
     std::iter::once("")
         .chain(extensions.split(';').filter(|ext| !ext.is_empty()))
@@ -380,6 +434,10 @@ mod tests {
         );
         for name in PLACEHOLDERS {
             assert!(check_placeholders(&format!("x {{{{{name}}}}}")).is_ok());
+        }
+        // These are only for the Nmap call of `--nse`.
+        for name in ["nse", "nse_args", "target"] {
+            assert!(check_placeholders(&format!("x {{{{{name}}}}}")).is_err());
         }
     }
 
@@ -522,6 +580,54 @@ mod tests {
         assert_eq!(
             render("echo it's {{script}}", r"C:\a b.py"),
             r#"echo it's "C:\a b.py""#
+        );
+    }
+
+    #[test]
+    fn text_is_quoted_for_cmd() {
+        let quote = |text| quote_text(text, None, Shell::Cmd);
+
+        assert_eq!(quote("vuln"), "vuln");
+        assert_eq!(quote(""), r#""""#);
+        assert_eq!(quote("safe & (vuln)"), r#""safe & (vuln)""#);
+        assert_eq!(quote(r"C:\my scripts\"), r#""C:\my scripts\\""#);
+        assert_eq!(quote("50%"), r#"^"50^%^""#);
+        assert_eq!(quote(r#"a="b & c""#), r#"^"a=\^"b ^& c\^"^""#);
+        assert_eq!(quote(r#"a\"b"#), r#"^"a\\\^"b^""#);
+    }
+
+    /// Lets the shell of this system start a program that prints its
+    /// arguments, one per line.
+    #[test]
+    fn quoted_text_reaches_the_program_unchanged() {
+        let program = if cfg!(windows) {
+            r#"python -c "import sys; print('\n'.join(sys.argv[1:]))""#
+        } else {
+            r"printf '%s\n'"
+        };
+        let arguments = [
+            "vuln",
+            "",
+            "(safe or default) and http-*",
+            r"C:\my scripts\",
+            r"\\server\a b",
+            r#"http.useragent="Mozilla/5.0 (X; Y) & more",b='c'"#,
+            r#"end\" "#,
+            "%PATH% $PATH `id` ^ | < > ! {{ip}}",
+            "it's",
+        ];
+        let quoted: Vec<String> = arguments.iter().map(|text| quote(text)).collect();
+        let line = format!("{program} {}", quoted.join(" "));
+
+        let outcome = super::super::process::run(&line, None).unwrap();
+
+        let stdout = String::from_utf8(outcome.stdout).unwrap();
+        let printed: Vec<&str> = stdout.lines().collect();
+        assert_eq!(
+            printed,
+            arguments,
+            "{}",
+            String::from_utf8_lossy(&outcome.stderr)
         );
     }
 

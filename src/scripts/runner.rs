@@ -1,6 +1,7 @@
 //! Runs the selected scripts on hosts as soon as their scan is done.
 
 use super::command::{commands_for, ScriptCommand};
+use super::nmap_xml::{self, NseResult};
 use super::{process, Host, ScriptFile};
 use crate::input::ScriptsOutput;
 use crate::tui::println_safe;
@@ -8,6 +9,7 @@ use crate::{detail, output, warning};
 use log::debug;
 use serde_derive::Serialize;
 use std::convert::TryFrom;
+use std::net::IpAddr;
 use std::process::ExitStatus;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -43,6 +45,32 @@ pub struct ScriptResult {
     pub stderr: String,
     /// What went wrong, if anything did.
     pub error: Option<String>,
+    /// What each NSE script reported. Only set for `--nse`, with JSON output.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nse: Option<Vec<NseResult>>,
+}
+
+impl ScriptResult {
+    /// Adds the results from the XML that Nmap printed for the host `ip`.
+    fn read_nmap_xml(&mut self, ip: IpAddr) {
+        let (results, problem) = match nmap_xml::parse_scan(&self.stdout) {
+            Ok(scan) => {
+                // Nmap looks up host names again, and some have many addresses.
+                let other = scan.addresses.into_iter().find(|address| *address != ip);
+                let problem = other.map(|other| format!("Nmap scanned {other}, not {ip}"));
+                (scan.results, problem)
+            }
+            Err(error) => (
+                Vec::new(),
+                Some(format!("Can't read the XML from Nmap: {error}")),
+            ),
+        };
+        self.nse = Some(results);
+        // If Nmap failed, that is the reason for a problem with its output.
+        if self.error.is_none() {
+            self.error = problem;
+        }
+    }
 }
 
 /// A host and the results of its scripts: one line of the JSON output.
@@ -118,7 +146,13 @@ fn run_on_host(scripts: &[ScriptFile], host: &Host, options: &RunnerOptions) {
     if options.output == ScriptsOutput::Json {
         let scripts = runs
             .into_iter()
-            .map(|(script, command)| run_script(script, command, options.timeout))
+            .map(|(script, command)| {
+                let mut result = run_script(script, command, options.timeout);
+                if script.nse.is_some() {
+                    result.read_nmap_xml(host.ip);
+                }
+                result
+            })
             .collect();
         let json = serde_json::to_string(&HostReport { host, scripts })
             .expect("reports have only text keys");
@@ -280,6 +314,7 @@ mod tests {
             stdout: "\"hi\"\n".to_owned(),
             stderr: String::new(),
             error: None,
+            nse: None,
         };
         let report = HostReport {
             host: &host,
@@ -290,5 +325,48 @@ mod tests {
             serde_json::to_string(&report).unwrap(),
             r#"{"ip":"192.0.2.1","hostname":"example.com","open_ports":[80,443],"scripts":[{"script":"a.py","command":"python3 a.py","ports":[80],"exit_code":0,"timed_out":false,"duration_ms":12,"stdout":"\"hi\"\n","stderr":"","error":null}]}"#
         );
+    }
+
+    fn nmap_result(stdout: &str, error: Option<&str>, ip: &str) -> ScriptResult {
+        let mut result = ScriptResult {
+            stdout: stdout.to_owned(),
+            error: error.map(ToOwned::to_owned),
+            ..ScriptResult::default()
+        };
+        result.read_nmap_xml(ip.parse().unwrap());
+        result
+    }
+
+    #[test]
+    fn nmap_results_are_added() {
+        let scan = include_str!("../../fixtures/nse/scan.xml");
+
+        let result = nmap_result(scan, None, "127.0.0.1");
+        assert_eq!(result.error, None);
+        assert_eq!(result.nse.as_ref().unwrap().len(), 6);
+        let json = serde_json::to_value(&result).unwrap();
+        assert_eq!(
+            json["nse"][0],
+            serde_json::json!({
+                "id": "test-before", "port": null, "protocol": null,
+                "output": "before", "elements": null
+            })
+        );
+
+        let result = nmap_result(scan, None, "192.0.2.1");
+        assert_eq!(
+            result.error.unwrap(),
+            "Nmap scanned 127.0.0.1, not 192.0.2.1"
+        );
+    }
+
+    #[test]
+    fn output_of_nmap_that_is_not_xml_is_an_error() {
+        let result = nmap_result("", None, "127.0.0.1");
+        assert_eq!(result.nse, Some(Vec::new()));
+        assert!(result.error.unwrap().starts_with("Can't read the XML"));
+
+        let result = nmap_result("", Some("Exit code = 1"), "127.0.0.1");
+        assert_eq!(result.error.unwrap(), "Exit code = 1");
     }
 }

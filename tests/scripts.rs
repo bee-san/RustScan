@@ -1,15 +1,16 @@
-//! Runs the `rustscan` binary with custom scripts against ports on this
-//! machine.
+//! Runs the `rustscan` binary with custom scripts and NSE scripts against ports
+//! on this machine.
 //!
 //! The folder the scripts are in has a space and an `&` in its name, so every
 //! test also checks that paths are quoted.
 
 use serde_json::Value;
+use std::convert::TryInto;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, TcpListener, ToSocketAddrs};
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -471,12 +472,14 @@ fn warnings_stay_out_of_json_output() {
     assert_eq!(String::from_utf8_lossy(&output.stdout), "");
 }
 
+fn can_run(program: &str) -> bool {
+    let output = Command::new(program).arg("--version").output();
+    output.is_ok_and(|output| output.status.success())
+}
+
 /// Whether the program is there. It has to be in CI.
 fn is_installed(programs: &[&str]) -> bool {
-    let is_installed = programs.iter().any(|program| {
-        let output = Command::new(program).arg("--version").output();
-        output.is_ok_and(|output| output.status.success())
-    });
+    let is_installed = programs.iter().any(|program| can_run(program));
     assert!(
         is_installed || std::env::var_os("GITHUB_ACTIONS").is_none(),
         "{:?} is not installed",
@@ -597,4 +600,272 @@ fn perl_example_finds_an_open_redis() {
     let output = run_example("redis_open.pl", listener, &port);
 
     assert_eq!(output, format!("127.0.0.1 port {port}: open to everyone"));
+}
+
+/// An NSE script that returns what it was run on.
+const NSE_SCRIPT: &str = r#"
+description = [[Returns what it was run on.]]
+categories = {"safe"}
+portrule = function() return true end
+action = function(host, port)
+  return {
+    name = host.targetname or "",
+    port = port.number,
+    word = nmap.registry.args["my-check.word"] or "",
+  }
+end
+"#;
+
+impl Scripts {
+    /// Adds an NSE script for each of `categories`, named after them.
+    fn add_nse(self, categories: &[&str]) -> Self {
+        categories.iter().fold(self, |scripts, category| {
+            let script = NSE_SCRIPT.replace("safe", category);
+            scripts.add_file(&format!("my-{category}.nse"), &script)
+        })
+    }
+
+    /// Runs RustScan with only NSE scripts, from the folder of this test and
+    /// from Nmap.
+    fn run_nse(&self, arguments: &[&str]) -> Output {
+        self.command(&["--scripts", "none", "--nse-path"])
+            .arg(self.folder())
+            .args(arguments)
+            .output()
+            .unwrap()
+    }
+}
+
+/// Nmap is only installed on the Linux runners in CI.
+fn has_nmap() -> bool {
+    if cfg!(target_os = "linux") {
+        is_installed(&["nmap"])
+    } else {
+        can_run("nmap")
+    }
+}
+
+#[test]
+fn nse_results_are_in_the_json_output() {
+    if !has_nmap() {
+        return;
+    }
+    let (_listener, first) = listen();
+    let (_other_listener, second) = listen();
+    let mut ports: [u16; 2] = [first.parse().unwrap(), second.parse().unwrap()];
+    ports.sort_unstable();
+    let scripts = Scripts::new("nse").add_nse(&["safe", "intrusive"]);
+
+    let output = scripts.run_nse(&[
+        "--nse",
+        "my-*",
+        "--nse-args",
+        "my-check.word=\"it's {{two}} & words\"",
+        "--scripts-output",
+        "json",
+        "-a",
+        "127.0.0.1",
+        "-p",
+        &format!("{first},{second}"),
+    ]);
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{}", stderr);
+    let warning = "warning: 1 of the 2 NSE scripts to run are in these categories: intrusive";
+    assert!(stderr.contains(warning), "{}", stderr);
+
+    let host: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let result = &host["scripts"][0];
+    assert_eq!(result["script"], "nmap");
+    assert_eq!(result["error"], Value::Null, "{}", result);
+    let mut expected = Vec::new();
+    for port in ports {
+        for id in ["my-intrusive", "my-safe"] {
+            expected.push((id, port));
+        }
+    }
+    let found: Vec<(&str, u16)> = result["nse"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|script| {
+            let port = script["port"].as_u64().unwrap();
+            assert_eq!(
+                script["elements"],
+                serde_json::json!({
+                    "name": "", "port": port.to_string(), "word": "it's {{two}} & words"
+                })
+            );
+            (script["id"].as_str().unwrap(), port.try_into().unwrap())
+        })
+        .collect();
+    assert_eq!(found, expected);
+}
+
+#[test]
+fn nse_results_are_in_the_text_output() {
+    if !has_nmap() {
+        return;
+    }
+    let address = ("localhost", 0).to_socket_addrs().unwrap().next().unwrap();
+    let listener = TcpListener::bind(address).unwrap();
+    let port = listener.local_addr().unwrap().port().to_string();
+    let scripts = Scripts::new("nse text").add_nse(&["safe"]);
+
+    // `http-title` comes with Nmap, and would skip a port like this one
+    // without the plus sign.
+    let page = "HTTP/1.0 200 OK\r\n\r\n<title>Welcome</title>";
+    serve(listener, false, page);
+    let output = scripts.run_nse(&[
+        "--nse",
+        "my-safe,+http-title",
+        "-a",
+        "localhost",
+        "-p",
+        &port,
+    ]);
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{}", stdout);
+    for expected in [
+        &format!("{port}/tcp open"),
+        "my-safe:",
+        "name: localhost",
+        "http-title: Welcome",
+    ] {
+        assert!(stdout.contains(expected), "{}\n{}", expected, stdout);
+    }
+    assert!(!stdout.contains("permission to attack"), "{}", stdout);
+}
+
+#[test]
+fn nse_scripts_that_do_not_exist_are_reported_before_the_scan() {
+    if !has_nmap() {
+        return;
+    }
+    let scripts = Scripts::new("nse error").add_nse(&["safe"]);
+
+    let output = scripts.run_nse(&["--nse", "my-safe,no-such-script", "-a", "127.0.0.1"]);
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(output.status.code(), Some(1), "{}", stdout);
+    let error = "Nmap does not accept `--nse no-such-script`: 'no-such-script' did not match";
+    assert!(stdout.contains(error), "{}", stdout);
+}
+
+#[test]
+fn nse_list_shows_the_selected_scripts() {
+    if !has_nmap() {
+        return;
+    }
+    let scripts = Scripts::new("nse list").add_nse(&["safe", "dos"]);
+
+    let output = scripts.run_nse(&["--nse-list", "--nse", "safe and (my-* or http-title)"]);
+    let list = String::from_utf8_lossy(&output.stdout);
+    assert!(list.contains("selects 2 scripts:\n"), "{}", list);
+    assert!(list.contains("\n  http-title  default, "), "{}", list);
+    assert!(list.contains("\n  my-safe     safe  ("), "{}", list);
+
+    let output = scripts.run_nse(&["--nse-list"]);
+    let list = String::from_utf8_lossy(&output.stdout);
+    assert!(list.contains("\n  my-dos "), "{}", list);
+    assert!(list.contains("\n  ssl-cert "), "{}", list);
+}
+
+/// A program that takes the place of Nmap: it prints the files from
+/// `fixtures/nse`, and saves its arguments.
+fn add_fake_nmap(scripts: Scripts) -> Scripts {
+    let (name, program) = if cfg!(windows) {
+        (
+            "nmap.bat",
+            "@echo off\r\n\
+             if \"%~1\"==\"--script-help\" goto help\r\n\
+             >\"%~dp0arguments\" echo %*\r\n\
+             type \"%~dp0scan.xml\"\r\n\
+             exit /b\r\n\
+             :help\r\n\
+             type \"%~dp0script-help.xml\"\r\n",
+        )
+    } else {
+        (
+            "nmap",
+            "#!/bin/sh\n\
+             cd \"$(dirname \"$0\")\"\n\
+             if [ \"$1\" = --script-help ]; then exec cat script-help.xml; fi\n\
+             echo \"$*\" >arguments\n\
+             cat scan.xml\n",
+        )
+    };
+    let scripts = scripts
+        .add_file(name, program)
+        .add_file("scan.xml", include_str!("../fixtures/nse/scan.xml"))
+        .add_file(
+            "script-help.xml",
+            include_str!("../fixtures/nse/script-help.xml"),
+        );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let program = scripts.folder().join(name);
+        fs::set_permissions(program, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    scripts
+}
+
+/// Unlike the tests above, this one runs on every system.
+#[test]
+fn nmap_is_found_in_path_and_gets_the_nse_options() {
+    let (_listener, port) = listen();
+    let scripts = add_fake_nmap(Scripts::new("fake"));
+    let path = std::env::var_os("PATH").unwrap();
+    let path =
+        std::env::join_paths(std::iter::once(scripts.folder()).chain(std::env::split_paths(&path)))
+            .unwrap();
+
+    let output = scripts
+        .command(&["-a", "127.0.0.1", "-p", &port, "--scripts", "default"])
+        .args(["--nse", "(safe or vuln) and http-*", "--nse-args", "a=b"])
+        .args(["--scripts-output", "json", "--", "-sV"])
+        .env("PATH", path)
+        .output()
+        .unwrap();
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{}", stderr);
+    let host: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(host["scripts"].as_array().unwrap().len(), 1, "{}", host);
+    let result = &host["scripts"][0];
+    assert_eq!(result["error"], Value::Null, "{}", result);
+    assert_eq!(result["nse"][3]["id"], "test-text", "{}", result);
+
+    let arguments = fs::read_to_string(scripts.folder().join("arguments")).unwrap();
+    assert_eq!(
+        arguments.replace('"', "").trim_end(),
+        format!(
+            "-Pn -p {port} -4 --script (safe or vuln) and http-* --script-args a=b \
+             127.0.0.1 -sV -oX -"
+        )
+    );
+}
+
+#[test]
+fn nse_without_nmap_says_how_to_install_it() {
+    // It is also looked for outside of `PATH`.
+    if can_run("nmap") {
+        return;
+    }
+    let output = Scripts::new("no nmap")
+        .command(&["--nse-list"])
+        .env("PATH", "")
+        .output()
+        .unwrap();
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr);
+    assert!(
+        stderr.contains("Nmap, which is not installed"),
+        "{}",
+        stderr
+    );
+    assert!(stderr.contains("Install"), "{}", stderr);
 }

@@ -31,7 +31,7 @@ HTTP and SOCKS4 proxies are not supported.
   from there to the target. If open ports are missing, use a higher timeout
   (`-t 5000`) or a smaller batch size. Tor usually needs both.
 - **Scripts and Nmap are skipped**, because they would connect to the target
-  directly. `--scripts default` runs them anyway, without the proxy.
+  directly. `--scripts default` or `--nse` runs them anyway, without the proxy.
 - **Host names are looked up by your computer**, not by the proxy. Use IP
   addresses if your DNS server must not see the names.
 - **UDP scans don't work** with a proxy.

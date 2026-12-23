@@ -1,0 +1,12 @@
+<nse-scripts>
+<directory name="scripts" path="/usr/share/nmap/scripts/"></directory>
+<directory name="nselib" path="/usr/share/nmap/nselib/"></directory>
+<script filename="./mine//test-text.nse">
+<categories><category>intrusive</category></categories>
+<description>Returns text.</description>
+</script>
+<script filename="test-tables.nse">
+<categories><category>safe</category><category>discovery</category></categories>
+<description>Returns tables.</description>
+</script>
+</nse-scripts>
