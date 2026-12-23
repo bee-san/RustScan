@@ -126,6 +126,8 @@ fn describe(selection: &Selection, rules: &str) -> String {
         categories.join(", "),
         scripts.len()
     );
+    // On Windows, the separator after it can be a slash or a backslash.
+    let nmap_folder = selection.directory.trim_end_matches(['/', '\\']);
     let width = scripts.iter().map(|script| script.name().len()).max();
     for script in scripts {
         let mut categories = script.categories.clone();
@@ -137,7 +139,7 @@ fn describe(selection: &Selection, rules: &str) -> String {
             categories.join(", "),
             width = width.unwrap_or_default()
         );
-        if !script.path.starts_with(&selection.directory) {
+        if !script.path.starts_with(nmap_folder) {
             let _ = write!(text, "  ({})", script.path);
         }
         text.push('\n');
@@ -634,13 +636,13 @@ mod tests {
             rules: String::new(),
             scripts: vec![
                 script("/mine/z.nse", &["safe"]),
-                script("/nmap/http-title.nse", &["safe", "default"]),
+                script(r"C:\Nmap/scripts\http-title.nse", &["safe", "default"]),
             ],
-            directory: "/nmap/".to_owned(),
+            directory: r"C:\Nmap/scripts/".to_owned(),
         };
         assert_eq!(
             describe(&selection, "safe"),
-            "Folder: /nmap/\nCategories: default (1), safe (2)\n\n\
+            "Folder: C:\\Nmap/scripts/\nCategories: default (1), safe (2)\n\n\
              --nse \"safe\" selects 2 scripts:\n\
              \u{20} http-title  default, safe\n\
              \u{20} z           safe  (/mine/z.nse)\n\n\

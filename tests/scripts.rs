@@ -604,6 +604,7 @@ fn perl_example_finds_an_open_redis() {
 
 /// An NSE script that returns what it was run on.
 const NSE_SCRIPT: &str = r#"
+local nmap = require "nmap"
 description = [[Returns what it was run on.]]
 categories = {"safe"}
 portrule = function() return true end
