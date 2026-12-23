@@ -289,8 +289,8 @@ impl Form {
             words.push("--udp".to_owned());
         }
         for (id, option) in &self.other_options {
-            // These two exclude each other.
-            if !(self.udp && id == "scan_type") {
+            // These options are for TCP scans only.
+            if !(self.udp && matches!(id.as_str(), "scan_type" | "adaptive")) {
                 words.extend(option.iter().map(|word| quote(word)));
             }
         }
@@ -539,6 +539,7 @@ mod tests {
             "--closed",
             "--scan-type",
             "syn",
+            "--adaptive",
             "-x",
             "192.0.2.1,192.0.2.2",
             "--",
@@ -559,14 +560,15 @@ mod tests {
         assert_eq!(
             form.command(),
             format!(
-                "rustscan -a 192.0.2.0/28 -p 1-100 --scan-type=syn --exclude-ports=1-3,9 \
+                "rustscan -a 192.0.2.0/28 -p 1-100 --adaptive --scan-type=syn --exclude-ports=1-3,9 \
                  --exclude-ports=80 --exclude-addresses=192.0.2.1,192.0.2.2 --closed -- -A -oN {quoted}"
             )
         );
 
-        // `--udp` and `--scan-type` exclude each other.
+        // `--udp` excludes `--scan-type` and `--adaptive`.
         form.udp = true;
         assert!(!form.command().contains("--scan-type"));
+        assert!(!form.command().contains("--adaptive"));
         assert!(form.command().contains("--udp"));
         assert_eq!(form.options().unwrap().scan_type, ScanType::Connect);
     }

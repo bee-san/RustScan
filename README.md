@@ -66,6 +66,7 @@ Some antivirus programs flag RustScan as a "hacktool", "riskware" or "potentiall
 |                                          | :mag: [Nmap's NSE Scripts](docs/nse.md) |                           |
 |                                          | :globe_with_meridians: [Scanning Through a Proxy](docs/proxies.md) |                           |
 |                                          | :handshake: [SYN Scan](docs/syn-scan.md) |                           |
+|                                          | :stopwatch: [Adaptive Timing](docs/adaptive-timing.md) |                           |
 |                                          | :desktop_computer: [Interactive Mode](docs/interactive-mode.md) |                           |
 
 ## 🙋 Table of Contents
@@ -75,6 +76,7 @@ Some antivirus programs flag RustScan as a "hacktool", "riskware" or "potentiall
 - 🐧 [ARM Support](docs/arm-support.md)
 - 📄 [Exporting Nmap Reports](docs/exporting-nmap-reports.md)
 - 🤝 [SYN Scan](docs/syn-scan.md)
+- ⏱️ [Adaptive Timing](docs/adaptive-timing.md)
 - 🖥️ [Interactive Mode](docs/interactive-mode.md)
 - 🌐 [Scanning Through a Proxy](docs/proxies.md)
 - 🦜 [Discord][discord]
@@ -144,6 +146,8 @@ rustscan -a 192.168.0.0/24 --scripts custom --scripts-output json
 RustScan has a cool set of features called "Adaptive Learning". These features "learn" about the environment you are scanning and how _you_ use RustScan to **improve itself over time**.
 
 We use this umbrella term for any feature that fits this criterion. The list constantly changes, so [check out our wiki for more information][adaptive-learning].
+
+With `--adaptive`, RustScan also adjusts the timeout and the batch size to the target during a scan. [Read how it works and when to use it](docs/adaptive-timing.md).
 
 ## 👩‍🦯 Accessible
 

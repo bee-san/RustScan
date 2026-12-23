@@ -53,8 +53,8 @@ same warning and runs a connect scan:
 - `--batch-size` is the number of ports that are waiting for an answer. It is
   not limited by the open file limit, so `--ulimit` has no effect.
 - Like the operating system does for a connect scan, RustScan sends the SYN
-  again if there is no answer after a second. `--timeout` and `--tries` work the
-  same way as in a connect scan.
+  again if there is no answer after a second. `--timeout`, `--tries` and
+  [`--adaptive`](adaptive-timing.md) work the same way as in a connect scan.
 - `--udp` and `--proxy` cannot be combined with a SYN scan.
 - A port that is given twice is scanned once.
 - Only the port scan changes. Scripts still run on the hosts it finds, and the

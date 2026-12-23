@@ -63,18 +63,21 @@ fn compare(ip: &str) {
     let first = expected[0].port();
     let last = expected[19].port();
 
-    let (open, closed) = run(&scanner(&ips, first, last).with_syn_scan());
-    for socket in &expected {
-        assert!(open.contains(socket), "{} is open", socket);
+    let syn_scanner = || scanner(&ips, first, last).with_syn_scan();
+    for scanner in [syn_scanner(), syn_scanner().with_adaptive_timing()] {
+        let (open, closed) = run(&scanner);
+        for socket in &expected {
+            assert!(open.contains(socket), "{} is open", socket);
+        }
+        assert_eq!(
+            open.len() + closed.len(),
+            usize::from(last - first) + 1,
+            "every port of localhost answers"
+        );
     }
-    assert_eq!(
-        open.len() + closed.len(),
-        usize::from(last - first) + 1,
-        "every port of localhost answers"
-    );
 
     drop(listeners);
-    let (open, _) = run(&scanner(&ips, first, last).with_syn_scan());
+    let (open, _) = run(&syn_scanner());
     for socket in &expected {
         assert!(!open.contains(socket), "{} is closed", socket);
     }

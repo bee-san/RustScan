@@ -328,6 +328,9 @@ fn set_up_scanner(
     if syn_scan {
         scanner = scanner.with_syn_scan();
     }
+    if opts.adaptive {
+        scanner = scanner.with_adaptive_timing();
+    }
     debug!("Scanner finished building: {scanner:?}");
     Ok((scanner, batch_size))
 }

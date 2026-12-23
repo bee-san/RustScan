@@ -12,7 +12,11 @@ pub use host_tracker::HostScan;
 use host_tracker::HostTracker;
 
 mod errors;
-use errors::{diagnostic_error, is_descriptor_exhaustion, ScanErrors};
+use errors::{diagnostic_error, is_descriptor_exhaustion, ScanErrors, TOO_MANY_FILES};
+
+mod adaptive;
+mod timing;
+use timing::Timing;
 
 mod proxy;
 pub use proxy::{Proxy, ProxyUrl};
@@ -35,7 +39,7 @@ use std::{
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr},
     num::{NonZeroU8, NonZeroUsize},
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::Duration,
 };
 use tokio::io::Interest;
@@ -133,6 +137,7 @@ pub struct Scanner {
     stop_after: Option<NonZeroUsize>,
     proxy: Option<Proxy>,
     syn: bool,
+    adaptive: bool,
 }
 
 /// What a scan has found so far.
@@ -267,6 +272,7 @@ impl Scanner {
             stop_after: None,
             proxy: None,
             syn: false,
+            adaptive: false,
         }
     }
 
@@ -342,6 +348,22 @@ impl Scanner {
     #[must_use]
     pub fn with_syn_scan(mut self) -> Self {
         self.syn = true;
+        self
+    }
+
+    /// Adjusts the timing to the answers of the targets.
+    ///
+    /// The timeout given to [`Self::new`] is then the longest one, and a host
+    /// that answers quickly gets a shorter one. `batch_size` is the largest
+    /// batch size, which is lowered if many answers are lost or if the system
+    /// runs out of file descriptors. Ports that don't answer within a
+    /// shorter timeout are tried at least twice.
+    ///
+    /// UDP scans and scans through a proxy ignore this, and on Windows so do
+    /// scans that report closed ports.
+    #[must_use]
+    pub fn with_adaptive_timing(mut self) -> Self {
+        self.adaptive = true;
         self
     }
 
@@ -441,13 +463,19 @@ impl Scanner {
         }
 
         results.start(ports.len());
+
+        // Windows takes about a second to report a closed port, which is far
+        // longer than an open port needs to answer.
+        let is_too_early = cfg!(windows) && self.report_closed;
+        let timing = (self.adaptive && !self.udp && self.proxy.is_none() && !is_too_early)
+            .then(|| Mutex::new(self.timing()));
         let groups = self.host_groups(&self.ips);
 
         if self.interval.is_zero() {
             // The next group starts while the last sockets of the one before
             // are still in flight, so the batch stays full.
             let sockets = GroupedSocketIterator::new(groups, &ports);
-            self.scan_sockets(sockets, &udp_payloads, &mut results)
+            self.scan_batches(sockets, &udp_payloads, timing.as_ref(), &mut results)
                 .await;
         } else {
             // Scan one port (on every address of the group) at a time and wait
@@ -457,7 +485,7 @@ impl Scanner {
                     sleep(self.interval).await;
                 }
                 let sockets = SocketIterator::new(ips, std::slice::from_ref(port));
-                self.scan_sockets(sockets, &udp_payloads, &mut results)
+                self.scan_batches(sockets, &udp_payloads, timing.as_ref(), &mut results)
                     .await;
                 if results.found_enough() {
                     break;
@@ -474,6 +502,29 @@ impl Scanner {
             0 => ips.len().max(1),
             hosts => hosts,
         })
+    }
+
+    fn timing(&self) -> Timing {
+        Timing::new(
+            self.batch_size,
+            self.timeout,
+            self.tries.get(),
+            self.adaptive,
+        )
+    }
+
+    async fn scan_batches(
+        &self,
+        sockets: impl Iterator<Item = SocketAddr>,
+        udp_payloads: &Option<Arc<UdpPayloadLookup>>,
+        timing: Option<&Mutex<Timing>>,
+        results: &mut ScanResults<'_>,
+    ) {
+        match timing {
+            // Boxed, to keep the future of the other scans small.
+            Some(timing) => Box::pin(self.scan_adaptively(sockets, timing, results)).await,
+            None => self.scan_sockets(sockets, udp_payloads, results).await,
+        }
     }
 
     /// Scans every socket yielded by `sockets`, keeping at most `batch_size`
@@ -590,7 +641,7 @@ impl Scanner {
                         return Ok(PortStatus::Closed(socket));
                     }
 
-                    assert!(!is_descriptor_exhaustion(&e), "Too many open files. Please reduce batch size. The default is 5000. Try -b 2500.");
+                    assert!(!is_descriptor_exhaustion(&e), "{}", TOO_MANY_FILES);
 
                     if nr_try == tries {
                         return Err(diagnostic_error(
@@ -909,6 +960,12 @@ mod tests {
     }
 
     #[test]
+    fn adaptive_timing_is_opt_in() {
+        assert!(!test_scanner().adaptive);
+        assert!(test_scanner().with_adaptive_timing().adaptive);
+    }
+
+    #[test]
     fn no_interval_by_default() {
         assert!(test_scanner().interval.is_zero());
     }
@@ -980,6 +1037,7 @@ mod tests {
         assert_send(&scanner.run());
         assert_send(&scanner.run_with_status());
         assert_send(&scanner.run_with_hosts(&mut |_| {}));
+        assert_send(&test_scanner().with_adaptive_timing().run());
         assert_send(&scanner.run_with_events(&mut |_| {}));
     }
 
