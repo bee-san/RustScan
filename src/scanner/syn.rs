@@ -80,6 +80,7 @@ impl Scanner {
         if let Some(hosts) = &mut results.hosts {
             hosts.set_ports_per_host(ports.len());
         }
+        results.start(ports.len());
 
         let groups = self.host_groups(&ips);
         if self.interval.is_zero() {

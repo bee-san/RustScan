@@ -2,6 +2,9 @@ test:
     cargo test
     cargo clippy -- --deny warnings
     cargo clippy --tests -- --deny warnings
+    # The interactive mode is optional.
+    cargo test --features tui --bin rustscan --test interactive
+    cargo clippy --features tui --tests -- --deny warnings
     cargo fmt --check
     cargo doc --workspace --all-features --no-deps --document-private-items
 

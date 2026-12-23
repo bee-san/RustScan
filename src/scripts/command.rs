@@ -619,7 +619,7 @@ mod tests {
         let quoted: Vec<String> = arguments.iter().map(|text| quote(text)).collect();
         let line = format!("{program} {}", quoted.join(" "));
 
-        let outcome = super::super::process::run(&line, None).unwrap();
+        let outcome = super::super::process::run(&line, Default::default()).unwrap();
 
         let stdout = String::from_utf8(outcome.stdout).unwrap();
         let printed: Vec<&str> = stdout.lines().collect();

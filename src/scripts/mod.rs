@@ -48,7 +48,8 @@ pub use command::{commands_for, ScriptCommand};
 pub use header::ScriptFile;
 pub use nmap_xml::NseResult;
 pub use nse::{list as list_nse_scripts, NseCall};
-pub use runner::{RunnerOptions, ScriptResult, ScriptRunner};
+pub use runner::{run_scripts, RunnerOptions, ScriptEvent, ScriptResult, ScriptRunner};
+pub use services::name_of as service_name;
 
 use crate::input::{Opts, PortRanges, ScriptsOutput, ScriptsRequired};
 use anyhow::{anyhow, Result};

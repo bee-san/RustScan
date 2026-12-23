@@ -66,6 +66,7 @@ Some antivirus programs flag RustScan as a "hacktool", "riskware" or "potentiall
 |                                          | :mag: [Nmap's NSE Scripts](docs/nse.md) |                           |
 |                                          | :globe_with_meridians: [Scanning Through a Proxy](docs/proxies.md) |                           |
 |                                          | :handshake: [SYN Scan](docs/syn-scan.md) |                           |
+|                                          | :desktop_computer: [Interactive Mode](docs/interactive-mode.md) |                           |
 
 ## 🙋 Table of Contents
 
@@ -74,6 +75,7 @@ Some antivirus programs flag RustScan as a "hacktool", "riskware" or "potentiall
 - 🐧 [ARM Support](docs/arm-support.md)
 - 📄 [Exporting Nmap Reports](docs/exporting-nmap-reports.md)
 - 🤝 [SYN Scan](docs/syn-scan.md)
+- 🖥️ [Interactive Mode](docs/interactive-mode.md)
 - 🌐 [Scanning Through a Proxy](docs/proxies.md)
 - 🦜 [Discord][discord]
 - 🤸 [Usage][usage-1]
