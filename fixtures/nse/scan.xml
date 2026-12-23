@@ -1,0 +1,59 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE nmaprun>
+<?xml-stylesheet href="file:///usr/share/nmap/nmap.xsl" type="text/xsl"?>
+<!-- Nmap 7.95 scan initiated Wed Dec 23 01:12:05 2026 as: /usr/bin/nmap -Pn -p 18080,18081 -&#45;script test-tables.nse,mine/,test-before.nse,test-host.nse -oX - 127.0.0.1 -->
+<nmaprun scanner="nmap" args="/usr/bin/nmap -Pn -p 18080,18081 -&#45;script test-tables.nse,mine/,test-before.nse,test-host.nse -oX - 127.0.0.1" start="1797988325" startstr="Wed Dec 23 01:12:05 2026" version="7.95" xmloutputversion="1.05">
+<scaninfo type="connect" protocol="tcp" numservices="2" services="18080-18081"/>
+<verbose level="0"/>
+<debugging level="0"/>
+<prescript><script id="test-before" output="before"/></prescript><host starttime="1797988325" endtime="1797988325"><status state="up" reason="user-set" reason_ttl="0"/>
+<address addr="127.0.0.1" addrtype="ipv4"/>
+<hostnames>
+<hostname name="localhost" type="PTR"/>
+</hostnames>
+<ports><port protocol="tcp" portid="18080"><state state="open" reason="syn-ack" reason_ttl="0"/><script id="test-tables" output="&#xa;  list: &#xa;    a&#xa;    b&#xa;  port: 18080&#xa;  empty: &#xa;  mixed: &#xa;    x&#xa;    key: value&#xa;  rows: &#xa;    &#xa;      name: first&#xa;    &#xa;      name: second"><table key="list">
+<elem>a</elem>
+<elem>b</elem>
+</table>
+<elem key="port">18080</elem>
+<table key="empty">
+</table>
+<table key="mixed">
+<elem>x</elem>
+<elem key="key">value</elem>
+</table>
+<table key="rows">
+<table>
+<elem key="name">first</elem>
+</table>
+<table>
+<elem key="name">second</elem>
+</table>
+</table>
+</script><script id="test-text" output="two lines,&#xa;&lt;b&gt;&quot;quoted&quot;&lt;/b&gt; &amp; more"/></port>
+<port protocol="tcp" portid="18081"><state state="open" reason="syn-ack" reason_ttl="0"/><script id="test-text" output="two lines,&#xa;&lt;b&gt;&quot;quoted&quot;&lt;/b&gt; &amp; more"/><script id="test-tables" output="&#xa;  list: &#xa;    a&#xa;    b&#xa;  port: 18081&#xa;  empty: &#xa;  mixed: &#xa;    x&#xa;    key: value&#xa;  rows: &#xa;    &#xa;      name: first&#xa;    &#xa;      name: second"><table key="list">
+<elem>a</elem>
+<elem>b</elem>
+</table>
+<elem key="port">18081</elem>
+<table key="empty">
+</table>
+<table key="mixed">
+<elem>x</elem>
+<elem key="key">value</elem>
+</table>
+<table key="rows">
+<table>
+<elem key="name">first</elem>
+</table>
+<table>
+<elem key="name">second</elem>
+</table>
+</table>
+</script></port>
+</ports>
+<hostscript><script id="test-host" output="host 127.0.0.1"/></hostscript><times srtt="165" rttvar="3779" to="100000"/>
+</host>
+<runstats><finished time="1797988325" timestr="Wed Dec 23 01:12:05 2026" summary="Nmap done at Wed Dec 23 01:12:05 2026; 1 IP address (1 host up) scanned in 0.10 seconds" elapsed="0.10" exit="success"/><hosts up="1" down="0" total="1"/>
+</runstats>
+</nmaprun>

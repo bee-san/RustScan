@@ -3,6 +3,8 @@
 RustScan can run your own scripts on the hosts and ports it finds. A script can
 be written in any language, and can also be a single command.
 
+For the `.nse` scripts of Nmap, see [Nmap's NSE scripts](nse.md).
+
 - [Choosing what runs](#choosing-what-runs)
 - [Your first script](#your-first-script)
 - [The script config](#the-script-config)
@@ -23,6 +25,7 @@ be written in any language, and can also be a single command.
 | `--scripts none` | Runs nothing, and lists the open ports. |
 | `--scripts custom` | Runs your own scripts. |
 | `--scripts list` | Shows which scripts `custom` would run, and why. Does not scan. |
+| [`--nse vuln`](nse.md) | Runs Nmap with the NSE scripts you choose, instead of the default Nmap call. |
 
 Everything after `--` is added to the end of the command, for Nmap as well as
 for your own scripts. Placeholders work there too, for example to save a report
@@ -198,6 +201,8 @@ rustscan -a 192.0.2.7 --scripts custom --scripts-output json | jq .
 - With `--closed` there is also a list `closed_ports`, and hosts that only have
   closed ports are listed too.
 - With `--scripts none`, `scripts` is empty.
+- With `--nse`, there is also a list [`nse`](nse.md#json-output) with the result
+  of each NSE script.
 
 ## Examples
 

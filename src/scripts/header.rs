@@ -1,7 +1,7 @@
 //! Reads the header of a script file: `key = value` lines in TOML, written as
 //! comments near the top of the file.
 
-use super::{command, services};
+use super::{command, services, NseCall};
 use crate::input::{parse_ranges, PortRanges};
 use anyhow::{anyhow, Result};
 use serde::de::{Deserializer, Error};
@@ -57,6 +57,9 @@ pub struct ScriptFile {
     pub call_format: Option<String>,
     /// Seconds the script may run for; 0 means no limit.
     pub timeout: Option<u64>,
+    /// Only set for the Nmap call of `--nse`.
+    #[serde(skip)]
+    pub nse: Option<NseCall>,
 }
 
 impl ScriptFile {
