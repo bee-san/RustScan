@@ -11,6 +11,7 @@ use serde_derive::Serialize;
 use std::convert::TryFrom;
 use std::net::IpAddr;
 use std::process::ExitStatus;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -130,11 +131,48 @@ impl ScriptRunner {
     }
 }
 
+/// A step of [`run_scripts`].
+#[derive(Debug)]
+pub enum ScriptEvent {
+    /// This command line runs now.
+    Started(String),
+    /// It ended, or could not start.
+    Finished(ScriptResult),
+}
+
+/// Runs `scripts` on `host` one after another, like a [`ScriptRunner`] does,
+/// but hands over the results instead of printing them.
+///
+/// Once `stop` is set, the script that is running is stopped and the others
+/// are left out.
+pub fn run_scripts(
+    scripts: &[ScriptFile],
+    host: &Host,
+    timeout: Option<Duration>,
+    stop: &AtomicBool,
+    mut on_event: impl FnMut(ScriptEvent),
+) {
+    for (script, command) in commands_on(scripts, host) {
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
+        if let Ok(command) = &command {
+            on_event(ScriptEvent::Started(command.line.clone()));
+        }
+        let result = run_script(script, command, timeout, Some(stop));
+        on_event(ScriptEvent::Finished(result));
+    }
+}
+
 fn next_host(hosts: &Mutex<Receiver<Host>>) -> Option<Host> {
     hosts.lock().unwrap().recv().ok()
 }
 
-fn run_on_host(scripts: &[ScriptFile], host: &Host, options: &RunnerOptions) {
+/// The commands that `scripts` run on `host`.
+fn commands_on<'s>(
+    scripts: &'s [ScriptFile],
+    host: &Host,
+) -> Vec<(&'s ScriptFile, anyhow::Result<ScriptCommand>)> {
     let mut runs = Vec::new();
     for script in scripts {
         match commands_for(script, host) {
@@ -142,12 +180,17 @@ fn run_on_host(scripts: &[ScriptFile], host: &Host, options: &RunnerOptions) {
             Err(error) => runs.push((script, Err(error))),
         }
     }
+    runs
+}
+
+fn run_on_host(scripts: &[ScriptFile], host: &Host, options: &RunnerOptions) {
+    let runs = commands_on(scripts, host);
 
     if options.output == ScriptsOutput::Json {
         let scripts = runs
             .into_iter()
             .map(|(script, command)| {
-                let mut result = run_script(script, command, options.timeout);
+                let mut result = run_script(script, command, options.timeout, None);
                 if script.nse.is_some() {
                     result.read_nmap_xml(host.ip);
                 }
@@ -175,7 +218,7 @@ fn run_on_host(scripts: &[ScriptFile], host: &Host, options: &RunnerOptions) {
                 options.accessible
             );
         }
-        let result = run_script(script, command, options.timeout);
+        let result = run_script(script, command, options.timeout, None);
         print_result(&result, host, options);
     }
 }
@@ -184,6 +227,7 @@ fn run_script(
     script: &ScriptFile,
     command: anyhow::Result<ScriptCommand>,
     default_timeout: Option<Duration>,
+    stop: Option<&AtomicBool>,
 ) -> ScriptResult {
     let mut result = ScriptResult {
         script: script.name(),
@@ -204,14 +248,16 @@ fn run_script(
     debug!("Running {command:?} with limit {limit:?}");
 
     let start = Instant::now();
-    match process::run(&command.line, limit) {
+    let was_stopped = || stop.is_some_and(|stop| stop.load(Ordering::Relaxed));
+    match process::run(&command.line, process::Limits { time: limit, stop }) {
         Ok(outcome) => {
             result.stdout = String::from_utf8_lossy(&outcome.stdout).into_owned();
             result.stderr = String::from_utf8_lossy(&outcome.stderr).into_owned();
-            result.timed_out = outcome.status.is_none();
+            result.timed_out = outcome.status.is_none() && !was_stopped();
             result.exit_code = outcome.status.and_then(|status| status.code());
             result.error = match outcome.status {
                 Some(status) => describe_failure(status),
+                None if was_stopped() => Some("Stopped".to_owned()),
                 None => Some(format!(
                     "Stopped after {} seconds",
                     limit.unwrap_or_default().as_secs()

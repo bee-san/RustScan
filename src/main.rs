@@ -22,6 +22,9 @@ use rustscan::address::{parse_targets, Targets};
 
 extern crate dirs;
 
+#[cfg(feature = "tui")]
+mod interactive;
+
 // Average value for Ubuntu
 #[cfg(unix)]
 const DEFAULT_FILE_DESCRIPTORS_LIMIT: usize = 8000;
@@ -53,7 +56,7 @@ fn main() {
     opts.merge(&config);
 
     let valid = opts.validate_platform().and(opts.validate_proxy());
-    if let Err(message) = valid.and(opts.validate_nse()) {
+    if let Err(message) = valid.and(opts.validate_nse()).and(opts.validate_tui()) {
         eprintln!("error: {message}");
         std::process::exit(2);
     }
@@ -71,6 +74,21 @@ fn main() {
             Err(e) => exit_with_error(&e.to_string()),
         }
         return;
+    }
+
+    #[cfg(feature = "tui")]
+    if opts.tui && !opts.accessible {
+        if let Err(message) = interactive::run(opts) {
+            exit_with_error(&message);
+        }
+        return;
+    }
+    if opts.tui {
+        warning!(
+            "--tui does not work with screen readers, so --accessible turns it off.",
+            opts.greppable,
+            opts.accessible
+        );
     }
 
     let json = opts.scripts_output == ScriptsOutput::Json && !opts.greppable;
@@ -108,7 +126,7 @@ fn main() {
         }
     }
 
-    let Targets { ips, hostnames } = parse_targets(&opts);
+    let Targets { ips, hostnames, .. } = parse_targets(&opts);
 
     if ips.is_empty() {
         if json {
@@ -130,52 +148,12 @@ fn main() {
     } else {
         0
     };
-    let syn_scan = can_syn_scan(&opts, &ips);
-    // The open file limit does not matter to a SYN scan, which sends every
-    // probe over the same socket.
-    let batch_size = if syn_scan {
-        opts.batch_size
-    } else {
-        effective_batch_size(&opts, scripts_during_scan)
+    // To stderr, so that it also shows in greppable mode.
+    let warn = |message| eprintln!("warning: {message}");
+    let (scanner, batch_size) = match set_up_scanner(&opts, &ips, scripts_during_scan, warn) {
+        Ok(scanner) => scanner,
+        Err(e) => exit_with_error(&e),
     };
-    debug!("Effective batch size: {batch_size}");
-
-    let mut scanner = Scanner::new(
-        &ips,
-        batch_size,
-        Duration::from_millis(opts.timeout.into()),
-        opts.tries,
-        opts.greppable,
-        PortStrategy::pick(&opts.range, opts.ports.clone(), opts.scan_order),
-        opts.accessible,
-        opts.exclude_ports.clone().unwrap_or_default(),
-        opts.udp,
-    )
-    .with_host_group(host_group(&opts, batch_size, scripts_during_scan))
-    .with_open_port_output();
-    if opts.closed {
-        scanner = scanner.with_closed_ports();
-    }
-    if opts.interval > 0 {
-        scanner = scanner.with_interval(Duration::from_millis(opts.interval));
-    }
-    if let Some(count) = opts.stop_after {
-        scanner = scanner.with_stop_after(count);
-    }
-    if let Some(url) = &opts.proxy {
-        let wait = Duration::from_millis(opts.timeout.into());
-        match scan_runtime().and_then(|runtime| runtime.block_on(url.find(wait))) {
-            Ok(proxy) => scanner = scanner.with_proxy(proxy),
-            Err(e) => {
-                eprintln!("error: could not use the proxy at {url}: {e}");
-                std::process::exit(1);
-            }
-        }
-    }
-    if syn_scan {
-        scanner = scanner.with_syn_scan();
-    }
-    debug!("Scanner finished building: {scanner:?}");
 
     let runner = (json || run_scripts).then(|| {
         ScriptRunner::start(
@@ -294,18 +272,78 @@ fn no_open_ports_warning(
         "'rustscan -b <batch_size> -a <ip address>'"))
 }
 
-/// Whether to run a SYN scan: the user asked for one and the system allows it.
+/// Sets up the scan of `ips` that the options ask for. Returns the scanner and
+/// its batch size.
 ///
-/// Says so when it has to fall back to a connect scan. That goes to stderr,
-/// so that it also shows in greppable mode.
-fn can_syn_scan(opts: &Opts, ips: &[IpAddr]) -> bool {
+/// `warn` is called if this has to be a connect scan instead of a SYN scan.
+///
+/// # Errors
+///
+/// Returns an error if the proxy can't be used.
+fn set_up_scanner(
+    opts: &Opts,
+    ips: &[IpAddr],
+    scripts_during_scan: usize,
+    warn: impl FnOnce(String),
+) -> Result<(Scanner, usize), String> {
+    let syn_scan = can_syn_scan(opts, ips, warn);
+    // The open file limit does not matter to a SYN scan, which sends every
+    // probe over the same socket.
+    let batch_size = if syn_scan {
+        opts.batch_size
+    } else {
+        effective_batch_size(opts, scripts_during_scan)
+    };
+    debug!("Effective batch size: {batch_size}");
+
+    let mut scanner = Scanner::new(
+        ips,
+        batch_size,
+        Duration::from_millis(opts.timeout.into()),
+        opts.tries,
+        opts.greppable,
+        PortStrategy::pick(&opts.range, opts.ports.clone(), opts.scan_order),
+        opts.accessible,
+        opts.exclude_ports.clone().unwrap_or_default(),
+        opts.udp,
+    )
+    .with_host_group(host_group(opts, batch_size, scripts_during_scan))
+    .with_open_port_output();
+    if opts.closed {
+        scanner = scanner.with_closed_ports();
+    }
+    if opts.interval > 0 {
+        scanner = scanner.with_interval(Duration::from_millis(opts.interval));
+    }
+    if let Some(count) = opts.stop_after {
+        scanner = scanner.with_stop_after(count);
+    }
+    if let Some(url) = &opts.proxy {
+        let wait = Duration::from_millis(opts.timeout.into());
+        let proxy = scan_runtime()
+            .and_then(|runtime| runtime.block_on(url.find(wait)))
+            .map_err(|e| format!("could not use the proxy at {url}: {e}"))?;
+        scanner = scanner.with_proxy(proxy);
+    }
+    if syn_scan {
+        scanner = scanner.with_syn_scan();
+    }
+    debug!("Scanner finished building: {scanner:?}");
+    Ok((scanner, batch_size))
+}
+
+/// Whether to run a SYN scan: the user asked for one and the system allows it.
+/// Calls `warn` when it has to fall back to a connect scan.
+fn can_syn_scan(opts: &Opts, ips: &[IpAddr], warn: impl FnOnce(String)) -> bool {
     if opts.scan_type != ScanType::Syn || opts.udp {
         return false;
     }
     match check_syn_scan(ips) {
         Ok(()) => true,
         Err(e) => {
-            eprintln!("warning: no SYN scan possible: {e}. Running a connect scan instead.");
+            warn(format!(
+                "no SYN scan possible: {e}. Running a connect scan instead."
+            ));
             false
         }
     }

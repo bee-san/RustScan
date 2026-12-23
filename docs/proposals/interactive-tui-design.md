@@ -1,7 +1,8 @@
 # Design: Interactive TUI Mode for RustScan
 
-Status: draft for discussion (issue #710). No implementation until the
-discussion outcome exists.
+Status: a first version is there, see [Interactive mode](../interactive-mode.md)
+for how to use it. This is the proposal it is based on (issue #710). The answers
+to its open questions are in [section 9](#9-what-was-built).
 
 ## 1. Problem, evidence, affected users
 
@@ -197,3 +198,22 @@ Risks and mitigations:
   should bare-`rustscan` keep exiting 1 forever?
 - Q6: ratatui + crossterm acceptable as new dependencies, or is there a
   preferred TUI stack (e.g. iocraft, cursive)?
+
+## 9. What was built
+
+The first version has the form with the command preview, the live view, and one
+thing that the proposal left out: running scripts and Nmap on a selected host.
+
+- Q1: The Cargo feature `tui` is off by default, so the normal binary stays
+  small.
+- Q2: The flag is `--tui`, without a short form.
+- Q3: `Scanner::run_with_events` calls a function for every port that has been
+  scanned. The interactive mode puts these events into a channel. Dropping the
+  future ends the scan.
+- Q4: `--accessible` turns the interactive mode off and says so.
+- Q5: Still open. `rustscan` without addresses ends with an error, as before.
+- Q6: ratatui and crossterm.
+
+The code is in `src/interactive/`. Everything but the drawing and the threads can
+be tested without a terminal, and `tests/interactive.rs` runs the program in a
+pseudo-terminal on Linux, macOS and Windows.

@@ -25,6 +25,8 @@ pub struct Targets {
     /// The host names the user gave, by the address they resolved to. If
     /// several names have the same address, this is the first of them.
     pub hostnames: HashMap<IpAddr, String>,
+    /// Why some of the targets were left out.
+    pub warnings: Vec<String>,
 }
 
 impl Targets {
@@ -69,7 +71,11 @@ pub fn parse_addresses(input: &Opts) -> Vec<IpAddr> {
 
 /// Like [`parse_addresses`], but keeps the host names. It blocks as well.
 pub fn parse_targets(input: &Opts) -> Targets {
-    parse_targets_with_resolver(input, || get_resolver(&input.resolver))
+    let targets = parse_targets_with_resolver(input, || get_resolver(&input.resolver));
+    for message in &targets.warnings {
+        warning!(message, input.greppable, input.accessible);
+    }
+    targets
 }
 
 fn parse_targets_with_resolver(
@@ -98,37 +104,22 @@ fn parse_targets_with_resolver(
         // A block too wide to expand is valid notation, not a missing host, so
         // name the real reason it was skipped.
         if let Ok(net_addr) = IpInet::from_str(address) {
-            warning!(
-                format!(
-                    "Host {address:?} spans {} addresses, more than the \
-                     {MAX_CIDR_ADDRESSES} RustScan expands; split the block up.",
-                    cidr_size(&net_addr)
-                ),
-                input.greppable,
-                input.accessible
-            );
+            targets.warnings.push(format!(
+                "Host {address:?} spans {} addresses, more than the \
+                 {MAX_CIDR_ADDRESSES} RustScan expands; split the block up.",
+                cidr_size(&net_addr)
+            ));
 
             continue;
         }
 
         let file_path = Path::new(address);
 
-        if !file_path.is_file() {
-            warning!(
-                format!("Host {file_path:?} could not be resolved."),
-                input.greppable,
-                input.accessible
-            );
-
-            continue;
-        }
-
-        if read_targets_from_file(file_path, &resolver, &mut targets).is_err() {
-            warning!(
-                format!("Host {file_path:?} could not be resolved."),
-                input.greppable,
-                input.accessible
-            );
+        if !file_path.is_file()
+            || read_targets_from_file(file_path, &resolver, &mut targets).is_err()
+        {
+            let message = format!("Host {file_path:?} could not be resolved.");
+            targets.warnings.push(message);
         }
     }
 

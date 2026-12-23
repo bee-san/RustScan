@@ -45,6 +45,13 @@ url = "2.5"
 percent-encoding = "2.3"
 # Reads Nmap's XML output for `--nse`.
 roxmltree = "0.21"
+# For `--tui`, see the `tui` feature.
+ratatui = { version = "0.30", optional = true, default-features = false, features = ["crossterm"] }
+unicode-width = { version = "0.2", optional = true }
+
+[features]
+# The interactive mode, `--tui`. Off by default to keep the binary small.
+tui = ["dep:ratatui", "dep:unicode-width"]
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
@@ -61,6 +68,9 @@ windows-sys = { version = "0.61", features = ["Win32_Networking_WinSock"] }
 [dev-dependencies]
 parameterized = "2.0.0"
 criterion = { version = "0.8", features = ["html_reports"] }
+# A terminal to run `--tui` in.
+portable-pty = "0.9"
+vt100 = "0.18"
 
 [package.metadata.deb]
 depends = "$auto, nmap"
