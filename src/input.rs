@@ -290,6 +290,13 @@ pub struct Opts {
     #[arg(long)]
     pub accessible: bool,
 
+    /// Interactive mode. Shows the scan while it runs and lets you run scripts
+    /// on the hosts you choose. Without --addresses, it asks what to scan.
+    /// See docs/interactive-mode.md.
+    #[cfg_attr(not(feature = "tui"), arg(hide = true))]
+    #[arg(long, conflicts_with_all = ["greppable", "scripts_output"])]
+    pub tui: bool,
+
     /// A comma-delimited list or file of DNS resolvers.
     #[arg(long)]
     pub resolver: Option<String>,
@@ -526,6 +533,20 @@ impl Opts {
         Ok(())
     }
 
+    /// Checks that this build has the interactive mode if `--tui` asks for it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if it was built without the feature `tui`.
+    pub fn validate_tui(&self) -> Result<(), String> {
+        if self.tui && !cfg!(feature = "tui") {
+            return Err("this build of RustScan has no --tui. To get it, run \
+                 `cargo install rustscan --features tui`."
+                .to_owned());
+        }
+        Ok(())
+    }
+
     /// Checks that the other options work with `--proxy`.
     ///
     /// # Errors
@@ -745,6 +766,7 @@ impl Default for Opts {
             ulimit: None,
             command: vec![],
             accessible: false,
+            tui: false,
             resolver: None,
             scan_order: ScanOrder::Serial,
             no_config: true,

@@ -56,7 +56,7 @@ pub fn check_syn_scan(ips: &[IpAddr]) -> io::Result<()> {
 /// A port that has not answered yet.
 struct Port {
     probe: Probe,
-    started: Instant,
+    /// When the current try began, or the last one between two tries.
     try_started: Instant,
     /// The SYNs sent in this try.
     sent: u32,
@@ -68,7 +68,6 @@ impl Port {
     fn new(probe: Probe, now: Instant) -> Self {
         Self {
             probe,
-            started: now,
             try_started: now,
             sent: 0,
             in_flight: true,
@@ -100,6 +99,7 @@ impl Scanner {
         if let Some(hosts) = &mut results.hosts {
             hosts.set_ports_per_host(ports.len());
         }
+        results.start(ports.len());
 
         let groups = self.host_groups(&ips);
         if self.interval.is_zero() {
@@ -154,10 +154,7 @@ impl Scanner {
                     continue;
                 };
                 in_flight -= usize::from(port.in_flight);
-                // It may be the answer to any of the tries. Rather take it for
-                // a slow one than for a quick one.
-                let probe = port.probe.since_first_try();
-                timing.answered(target.ip(), probe, port.started.elapsed());
+                timing.answered(target.ip(), port.probe, port.try_started.elapsed());
                 if open {
                     self.fmt_ports(target);
                     if results.record(target.ip(), Ok(PortStatus::Open(target))) {

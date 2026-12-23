@@ -2,6 +2,7 @@
 
 use std::io::{self, Read};
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -10,10 +11,49 @@ use std::time::{Duration, Instant};
 /// How long to wait for the last output of a command that was stopped.
 const GRACE: Duration = Duration::from_secs(1);
 
+/// How often to check whether to stop a command.
+const CHECK_INTERVAL: Duration = Duration::from_millis(50);
+
+/// When to stop a command that is still running.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Limits<'s> {
+    pub time: Option<Duration>,
+    /// Another thread sets this to stop the command. Such a command can't use
+    /// the terminal, and Ctrl+C there does not reach it.
+    pub stop: Option<&'s AtomicBool>,
+}
+
+/// The [`Limits`] of a command that has started.
+#[derive(Clone, Copy)]
+struct Until<'s> {
+    deadline: Option<Instant>,
+    stop: Option<&'s AtomicBool>,
+}
+
+impl Until<'_> {
+    fn is_over(self) -> bool {
+        self.deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+            || self.stop.is_some_and(|stop| stop.load(Ordering::Relaxed))
+    }
+
+    /// How long to wait before the next look at [`Self::is_over`], or `None`
+    /// if there is no limit.
+    fn next_check(self) -> Option<Duration> {
+        let left = self
+            .deadline
+            .map(|deadline| deadline.saturating_duration_since(Instant::now()));
+        match self.stop {
+            Some(_) => Some(left.map_or(CHECK_INTERVAL, |left| left.min(CHECK_INTERVAL))),
+            None => left,
+        }
+    }
+}
+
 /// What a command did.
 #[derive(Debug)]
 pub struct Outcome {
-    /// How the command ended, or `None` if it hit the time limit.
+    /// How the command ended, or `None` if it was stopped.
     pub status: Option<ExitStatus>,
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
@@ -41,19 +81,52 @@ fn shell(line: &str) -> Command {
     command
 }
 
-/// Runs `line` and collects its output. A command that is still running after
-/// `limit` is stopped, along with everything it started.
+/// Keeps `command` away from the terminal. Nmap reads keys from there even if it
+/// has no input, and puts the terminal back to how it was when Nmap started.
+#[cfg(unix)]
+pub fn detach(command: &mut Command) {
+    use std::os::unix::process::CommandExt;
+
+    let start_session = || {
+        // SAFETY: `setsid` takes nothing and may be called after a fork.
+        unsafe { libc::setsid() };
+        Ok(())
+    };
+    // SAFETY: the function only makes that call.
+    unsafe { command.pre_exec(start_session) };
+}
+
+#[cfg(windows)]
+pub fn detach(command: &mut Command) {
+    use std::os::windows::process::CommandExt;
+
+    /// Gives the command a console of its own that is not shown.
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    command.creation_flags(CREATE_NO_WINDOW);
+}
+
+/// Runs `line` and collects its output. A command that is still running when it
+/// reaches one of the `limits` is stopped, along with everything it started.
 ///
 /// # Errors
 ///
 /// Returns an error if the shell can't be started.
-pub fn run(line: &str, limit: Option<Duration>) -> io::Result<Outcome> {
-    let mut child = shell(line)
+pub fn run(line: &str, limits: Limits) -> io::Result<Outcome> {
+    let mut command = shell(line);
+    command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    let deadline = limit.and_then(|limit| Instant::now().checked_add(limit));
+        .stderr(Stdio::piped());
+    if limits.stop.is_some() {
+        detach(&mut command);
+    }
+    let mut child = command.spawn()?;
+    let until = Until {
+        deadline: limits
+            .time
+            .and_then(|limit| Instant::now().checked_add(limit)),
+        stop: limits.stop,
+    };
 
     // Both streams have to be read at the same time, or a command that fills
     // up the other one would block.
@@ -61,8 +134,8 @@ pub fn run(line: &str, limit: Option<Duration>) -> io::Result<Outcome> {
     let stdout = collect(child.stdout.take(), closed_sender.clone());
     let stderr = collect(child.stderr.take(), closed_sender);
 
-    let status = if wait_until_closed(&closed, deadline) {
-        wait_for_exit(&mut child, deadline)?
+    let status = if wait_until_closed(&closed, until) {
+        wait_for_exit(&mut child, until)?
     } else {
         None
     };
@@ -70,7 +143,11 @@ pub fn run(line: &str, limit: Option<Duration>) -> io::Result<Outcome> {
         kill_tree(&mut child);
         child.wait()?;
         // Something that got away may keep the streams open for ever.
-        wait_until_closed(&closed, Some(Instant::now() + GRACE));
+        let grace = Until {
+            deadline: Some(Instant::now() + GRACE),
+            stop: None,
+        };
+        wait_until_closed(&closed, grace);
     }
 
     Ok(Outcome {
@@ -107,33 +184,35 @@ fn take(output: &Mutex<Vec<u8>>) -> Vec<u8> {
     std::mem::take(&mut *output.lock().unwrap())
 }
 
-/// Waits until both output streams are closed. Returns `false` if `deadline`
-/// passes first.
-fn wait_until_closed(closed: &Receiver<()>, deadline: Option<Instant>) -> bool {
+/// Waits until both output streams are closed. Returns `false` if the time is
+/// over first.
+fn wait_until_closed(closed: &Receiver<()>, until: Until) -> bool {
     // Nothing is ever sent: the channel disconnects when both threads are done.
-    match deadline {
-        Some(deadline) => {
-            let left = deadline.saturating_duration_since(Instant::now());
-            closed.recv_timeout(left) != Err(RecvTimeoutError::Timeout)
-        }
-        None => {
+    loop {
+        let Some(wait) = until.next_check() else {
             let _ = closed.recv();
-            true
+            return true;
+        };
+        if closed.recv_timeout(wait) != Err(RecvTimeoutError::Timeout) {
+            return true;
+        }
+        if until.is_over() {
+            return false;
         }
     }
 }
 
-/// Waits for `child` to exit. Returns `None` if `deadline` passes first.
-fn wait_for_exit(child: &mut Child, deadline: Option<Instant>) -> io::Result<Option<ExitStatus>> {
-    let Some(deadline) = deadline else {
+/// Waits for `child` to exit. Returns `None` if the time is over first.
+fn wait_for_exit(child: &mut Child, until: Until) -> io::Result<Option<ExitStatus>> {
+    if until.next_check().is_none() {
         return child.wait().map(Some);
-    };
+    }
     // It closed its output, so it is about to exit, if it has not already.
     loop {
         if let Some(status) = child.try_wait()? {
             return Ok(Some(status));
         }
-        if Instant::now() >= deadline {
+        if until.is_over() {
             return Ok(None);
         }
         thread::sleep(Duration::from_millis(10));

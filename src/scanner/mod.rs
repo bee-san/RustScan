@@ -148,6 +148,7 @@ struct ScanResults<'c> {
     errors: ScanErrors,
     /// Only there if somebody wants to know when a host is done.
     hosts: Option<HostTracker<'c>>,
+    on_event: Option<EventCallback<'c>>,
 }
 
 impl ScanResults<'_> {
@@ -158,6 +159,14 @@ impl ScanResults<'_> {
             stop_after,
             errors,
             hosts: None,
+            on_event: None,
+        }
+    }
+
+    /// Takes the number of ports that the scan is about to try on each host.
+    fn start(&mut self, ports_per_host: usize) {
+        if let Some(on_event) = &mut self.on_event {
+            on_event(ScanEvent::Started { ports_per_host });
         }
     }
 
@@ -166,6 +175,10 @@ impl ScanResults<'_> {
     fn record(&mut self, ip: IpAddr, result: io::Result<PortStatus>) -> bool {
         if let Some(hosts) = &mut self.hosts {
             hosts.record(ip, &result);
+        }
+        if let Some(on_event) = &mut self.on_event {
+            let status = result.as_ref().ok().copied();
+            on_event(ScanEvent::Scanned { ip, status });
         }
         match result {
             Ok(status) => {
@@ -210,6 +223,23 @@ pub enum PortStatus {
     /// RST). Only reported when [`Scanner::with_closed_ports`] is enabled.
     Closed(SocketAddr),
 }
+
+/// A step of a running scan, for [`Scanner::run_with_events`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ScanEvent {
+    /// The scan starts, with this many ports to scan on each host.
+    Started { ports_per_host: usize },
+    /// One port of the host `ip` is done. `status` is `None` if the port gave
+    /// no answer, or is closed and the scanner does not report closed ports.
+    Scanned {
+        ip: IpAddr,
+        status: Option<PortStatus>,
+    },
+}
+
+type HostCallback<'c> = &'c mut (dyn FnMut(HostScan) + Send);
+type EventCallback<'c> = &'c mut (dyn FnMut(ScanEvent) + Send);
 
 // Allowing too many arguments for clippy.
 #[allow(clippy::too_many_arguments)]
@@ -355,7 +385,7 @@ impl Scanner {
     /// definitive answer: open sockets, plus closed sockets when
     /// [`Self::with_closed_ports`] is enabled.
     pub async fn run_with_status(&self) -> Vec<PortStatus> {
-        self.run_unconstrained(None).await
+        self.run_unconstrained(None, None).await
     }
 
     /// Like [`Self::run_with_status`], and also calls `on_host_done` as soon as
@@ -367,12 +397,25 @@ impl Scanner {
         &self,
         on_host_done: &mut (dyn FnMut(HostScan) + Send),
     ) -> Vec<PortStatus> {
-        self.run_unconstrained(Some(on_host_done)).await
+        self.run_unconstrained(Some(on_host_done), None).await
     }
 
-    async fn run_unconstrained(
+    /// Like [`Self::run_with_status`], and also calls `on_event` for every port
+    /// as soon as it is scanned, to show the progress of the scan.
+    ///
+    /// The scan waits for `on_event`, so it should return quickly. To end the
+    /// scan early, drop the future.
+    pub async fn run_with_events(
         &self,
-        on_host_done: Option<&mut (dyn FnMut(HostScan) + Send)>,
+        on_event: &mut (dyn FnMut(ScanEvent) + Send),
+    ) -> Vec<PortStatus> {
+        self.run_unconstrained(None, Some(on_event)).await
+    }
+
+    async fn run_unconstrained<'c>(
+        &self,
+        on_host_done: Option<HostCallback<'c>>,
+        on_event: Option<EventCallback<'c>>,
     ) -> Vec<PortStatus> {
         // Every in-flight socket is polled from this single future through a
         // `FuturesUnordered`. Under Tokio's cooperative budget the future
@@ -380,17 +423,19 @@ impl Scanner {
         // `FuturesUnordered` would then re-poll every other ready socket just
         // to have it return `Pending` again. Opt out; `scan_sockets` yields to
         // the runtime by itself, in rounds of `WORK_PER_TURN` sockets.
-        tokio::task::unconstrained(self.scan(on_host_done)).await
+        tokio::task::unconstrained(self.scan(on_host_done, on_event)).await
     }
 
-    async fn scan(
+    async fn scan<'c>(
         &self,
-        on_host_done: Option<&mut (dyn FnMut(HostScan) + Send)>,
+        on_host_done: Option<HostCallback<'c>>,
+        on_event: Option<EventCallback<'c>>,
     ) -> Vec<PortStatus> {
         let ports = filter_excluded_ports(self.port_strategy.order(), &self.exclude_ports);
         let errors = ScanErrors::new(log::log_enabled!(log::Level::Debug), self.ips.len() * 1000);
         let mut results = ScanResults::new(self.stop_after, errors);
         results.hosts = on_host_done.map(|callback| HostTracker::new(ports.len(), callback));
+        results.on_event = on_event;
 
         // Build UDP payload lookup once (only if we are scanning UDP).
         // This avoids cloning a big map into every spawned future and turns
@@ -416,6 +461,8 @@ impl Scanner {
                 Err(e) => error!("No SYN scan possible, running a connect scan instead: {e}"),
             }
         }
+
+        results.start(ports.len());
 
         // Windows takes about a second to report a closed port, which is far
         // longer than an open port needs to answer.
@@ -953,6 +1000,32 @@ mod tests {
         }
     }
 
+    #[test]
+    fn every_scanned_port_is_an_event() {
+        let socket = SocketAddr::from(([127, 0, 0, 1], 80));
+        let ip = socket.ip();
+        let events = std::sync::Mutex::new(Vec::new());
+        let mut on_event = |event| events.lock().unwrap().push(event);
+        let mut results = ScanResults::new(None, ScanErrors::new(false, 0));
+        results.on_event = Some(&mut on_event);
+
+        results.start(2);
+        results.record(ip, Ok(PortStatus::Open(socket)));
+        results.record(ip, Err(timed_out()));
+
+        assert_eq!(
+            *events.lock().unwrap(),
+            [
+                ScanEvent::Started { ports_per_host: 2 },
+                ScanEvent::Scanned {
+                    ip,
+                    status: Some(PortStatus::Open(socket)),
+                },
+                ScanEvent::Scanned { ip, status: None },
+            ]
+        );
+    }
+
     /// Embedders may spawn the scan on a multi-threaded runtime, which needs
     /// `Send` futures. The futures are only created here, never polled, so
     /// no socket is opened.
@@ -965,6 +1038,7 @@ mod tests {
         assert_send(&scanner.run_with_status());
         assert_send(&scanner.run_with_hosts(&mut |_| {}));
         assert_send(&test_scanner().with_adaptive_timing().run());
+        assert_send(&scanner.run_with_events(&mut |_| {}));
     }
 
     /// Drives a scan on the same kind of runtime the CLI builds. Every port

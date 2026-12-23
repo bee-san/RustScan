@@ -52,17 +52,6 @@ pub(super) struct Probe {
     round: Option<u32>,
 }
 
-impl Probe {
-    /// The same port, as if its first try had not ended yet.
-    #[cfg(target_os = "linux")]
-    pub(super) fn since_first_try(self) -> Self {
-        Self {
-            waited: Duration::ZERO,
-            ..self
-        }
-    }
-}
-
 /// The timing of one scan.
 #[derive(Debug)]
 pub(super) struct Timing {
