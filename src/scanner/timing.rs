@@ -18,10 +18,10 @@ const MIN_TIMEOUT: Duration = Duration::from_millis(100);
 /// closer than the target, such as a firewall.
 const MIN_RETRY_TIMEOUT: Duration = Duration::from_millis(300);
 
-/// The system sends a SYN again after a second. An answer that comes later is
-/// probably to that one, so the first one was lost, and the time does not tell
-/// how long a round trip takes.
-const SYN_SENT_AGAIN: Duration = Duration::from_secs(1);
+/// How long the system waits for an answer before it sends a SYN again. An
+/// answer that comes later is probably to the second one, so the first one was
+/// lost, and the time does not tell how long a round trip takes.
+pub(super) const RESEND_AFTER: Duration = Duration::from_secs(1);
 
 /// An answer that takes this much longer than one and a half times the fastest
 /// one of its host is late: packets are queueing up somewhere, and will get lost
@@ -125,6 +125,20 @@ impl Timing {
         Some(check.min(timeout))
     }
 
+    /// How long to wait after a try that took `waited` before the next one,
+    /// `probe`. The port does not count towards the batch size meanwhile.
+    ///
+    /// A connection can fail for a moment. The system would send the second
+    /// SYN after a second, so don't do it any earlier, unless the port would
+    /// then take longer than the user's timeout.
+    pub(super) fn pause(&self, ip: IpAddr, probe: &Probe, waited: Duration) -> Duration {
+        if !self.adaptive {
+            return Duration::ZERO;
+        }
+        let latest = self.timeout.saturating_sub(self.timeout_for(ip, probe));
+        RESEND_AFTER.min(latest).saturating_sub(waited)
+    }
+
     fn timeout_for(&self, ip: IpAddr, probe: &Probe) -> Duration {
         let longest = self.timeout * u32::from(self.tries);
         let left = longest.saturating_sub(probe.waited);
@@ -158,7 +172,7 @@ impl Timing {
         if !self.adaptive {
             return;
         }
-        let lost = probe.attempt > 1 || rtt >= SYN_SENT_AGAIN;
+        let lost = probe.attempt > 1 || rtt >= RESEND_AFTER;
         let host = self.hosts.entry(ip).or_default();
         host.answered(rtt, lost);
         let late = lost || rtt > host.fastest * 3 / 2 + QUEUE_TIME;
@@ -223,7 +237,7 @@ impl Host {
     fn answered(&mut self, rtt: Duration, lost: bool) {
         self.answers += 1;
         self.lost += u32::from(lost);
-        if rtt >= SYN_SENT_AGAIN {
+        if rtt >= RESEND_AFTER {
             return;
         }
         if let Some((mean, deviation)) = &mut self.round_trip {
@@ -568,6 +582,30 @@ mod tests {
         let probe = timing.start();
         timing.answered(HOST, probe, ms(900));
         assert_eq!(timing.timeout_for(HOST, &waiting), ms(1400));
+    }
+
+    #[test]
+    fn the_second_try_starts_a_second_after_the_first() {
+        let pause = |timeout, adaptive, waited| {
+            let mut timing = Timing::new(4500, ms(timeout), 1, adaptive);
+            let probe = timing.start();
+            timing.answered(HOST, probe, ms(20));
+            let probe = timing.start();
+            let next = timing.unanswered(HOST, probe, ms(100)).unwrap();
+            timing.pause(HOST, &next, ms(waited))
+        };
+        assert_eq!(pause(1500, true, 100), ms(900));
+        assert_eq!(pause(1500, true, 1200), ms(0));
+        // The second try takes 300 ms.
+        assert_eq!(pause(800, true, 100), ms(400));
+
+        let timing = Timing::new(4500, TIMEOUT, 2, false);
+        let probe = Probe {
+            attempt: 2,
+            waited: ms(100),
+            round: None,
+        };
+        assert_eq!(timing.pause(HOST, &probe, ms(100)), ms(0));
     }
 
     #[test]

@@ -12,7 +12,7 @@
 
 use super::errors::diagnostic_error;
 use super::packet_ring::PacketRing;
-use super::timing::{Probe, Timing};
+use super::timing::{Probe, Timing, RESEND_AFTER};
 use super::{
     timed_out, GroupedSocketIterator, PortStatus, ScanResults, Scanner, SocketIterator,
     WORK_PER_TURN,
@@ -35,10 +35,6 @@ use std::time::Duration;
 use tokio::io::unix::AsyncFd;
 use tokio::net::UdpSocket;
 use tokio::time::{sleep, timeout_at, Instant};
-
-/// How long a SYN may stay unanswered before it is sent again within the same
-/// try. The kernel does the same for the connections of a connect scan.
-const RESEND_AFTER: Duration = Duration::from_secs(1);
 
 const TCP: u32 = 6;
 const IPV6_HEADER: usize = 40;
@@ -64,7 +60,7 @@ struct Port {
     try_started: Instant,
     /// The SYNs sent in this try.
     sent: u32,
-    /// Not while it waits for its next try.
+    /// Not between two tries.
     in_flight: bool,
 }
 
@@ -143,11 +139,11 @@ impl Scanner {
         let mut targets = targets.peekable();
         let debugging = log::log_enabled!(log::Level::Debug);
         let mut waiting: HashMap<SocketAddr, Port> = HashMap::new();
-        // When to look at each target that is being tried again: it may need
-        // its next packet, or be out of time. Targets that answered are
+        // When to look at each target again: it may need its next packet, be
+        // out of time, or be ready for its next try. Targets that answered are
         // skipped once they come up.
         let mut due = BinaryHeap::new();
-        // Targets that wait for their next try. They go before new ones.
+        // Targets that are ready for their next try. They go before new ones.
         let mut retries = VecDeque::new();
         let mut in_flight = 0;
 
@@ -215,6 +211,10 @@ impl Scanner {
                     continue;
                 };
 
+                if !port.in_flight {
+                    retries.push_back(target);
+                    continue;
+                }
                 if port.sent == 0 {
                     port.try_started = now;
                 }
@@ -248,9 +248,10 @@ impl Scanner {
 
                 in_flight -= 1;
                 if let Some(probe) = next {
+                    let pause = timing.pause(target.ip(), &probe, elapsed);
                     port.probe = probe;
                     port.in_flight = false;
-                    retries.push_back(target);
+                    due.push(Reverse((now + pause, target)));
                 } else {
                     waiting.remove(&target);
                     let error = diagnostic_error(error, target.ip(), debugging);

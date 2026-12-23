@@ -15,7 +15,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::task::Poll;
 use std::time::Duration;
 use tokio::net::TcpStream;
-use tokio::time::{timeout_at, Instant};
+use tokio::time::{sleep_until, timeout_at, Instant};
 
 /// How one try to connect to a port ended.
 struct Attempt {
@@ -35,18 +35,23 @@ impl Scanner {
         results: &mut ScanResults<'_>,
     ) {
         let mut attempts = FuturesUnordered::new();
-        // These go first, so there are never more of them than the batch size.
+        // Ports to try again, and when. They go before new ones.
         let mut retries = VecDeque::new();
         let mut work = 0;
 
         loop {
-            let mut next = None;
-            if attempts.len() < lock(timing).batch_size() {
-                next = retries.pop_front().or_else(|| {
-                    let socket = sockets.next()?;
-                    Some((socket, lock(timing).start()))
-                });
-            }
+            let has_room = attempts.len() < lock(timing).batch_size();
+            let retry_at = retries.front().map(|&(at, _, _)| at);
+            let retry_at = retry_at.filter(|_| has_room);
+            let next = if retry_at.is_some_and(|at| at <= Instant::now()) {
+                retries
+                    .pop_front()
+                    .map(|(_, socket, probe)| (socket, probe))
+            } else if has_room {
+                sockets.next().map(|socket| (socket, lock(timing).start()))
+            } else {
+                None
+            };
             let started = next.is_some();
             if let Some((socket, probe)) = next {
                 attempts.push(attempt(socket, probe, timing));
@@ -54,25 +59,28 @@ impl Scanner {
 
             // Poll once without waiting; this starts the new connection.
             let mut finished = match poll_fn(|cx| Poll::Ready(attempts.poll_next_unpin(cx))).await {
-                Poll::Ready(None) => return,
                 Poll::Ready(attempt) => attempt,
                 Poll::Pending => None,
             };
             if started || finished.is_some() {
                 work += 1;
             } else {
-                finished = attempts.next().await;
+                finished = match retry_at {
+                    None if attempts.is_empty() => return,
+                    None => attempts.next().await,
+                    Some(at) if attempts.is_empty() => {
+                        sleep_until(at).await;
+                        None
+                    }
+                    Some(at) => timeout_at(at, attempts.next()).await.ok().flatten(),
+                };
                 work = 0;
             }
 
             if let Some(attempt) = finished {
-                let in_flight = attempts.len();
-                let retry = {
-                    let mut timing = lock(timing);
-                    next_try(&mut timing, &attempt, in_flight)
-                };
-                if let Some(probe) = retry {
-                    retries.push_back((attempt.socket, probe));
+                let retry = next_try(&mut lock(timing), &attempt, attempts.len());
+                if let Some((pause, probe)) = retry {
+                    retries.push_back((Instant::now() + pause, attempt.socket, probe));
                 } else if self.record_attempt(attempt, results) {
                     return;
                 }
@@ -106,16 +114,17 @@ impl Scanner {
     }
 }
 
-/// Tells `timing` how a try ended. Returns the next try if there is one.
-fn next_try(timing: &mut Timing, attempt: &Attempt, in_flight: usize) -> Option<Probe> {
+/// Tells `timing` how a try ended. Returns the next try if there is one, and
+/// how long to wait before it.
+fn next_try(timing: &mut Timing, attempt: &Attempt, in_flight: usize) -> Option<(Duration, Probe)> {
     let &Attempt { probe, elapsed, .. } = attempt;
     let ip = attempt.socket.ip();
-    match &attempt.result {
+    let next = match &attempt.result {
         Err(e) if is_descriptor_exhaustion(e) => {
             // Waiting only helps if this scan has the files open.
             assert!(in_flight > 0, "{}", TOO_MANY_FILES);
             timing.out_of_files(in_flight);
-            Some(probe)
+            return Some((Duration::ZERO, probe));
         }
         Err(e) if e.kind() == io::ErrorKind::TimedOut => timing.unanswered(ip, probe, elapsed),
         Err(e) if e.kind() != io::ErrorKind::ConnectionRefused => timing.failed(probe, elapsed),
@@ -123,7 +132,8 @@ fn next_try(timing: &mut Timing, attempt: &Attempt, in_flight: usize) -> Option<
             timing.answered(ip, probe, elapsed);
             None
         }
-    }
+    }?;
+    Some((timing.pause(ip, &next, elapsed), next))
 }
 
 /// Connects to `socket` and closes the connection again, unless `timing` says

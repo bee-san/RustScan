@@ -25,11 +25,11 @@ open or closed, the others only get as long as an answer from that host needs:
 yet gets the whole timeout.
 
 **A second try.** With the default timeout of 1.5 seconds, the operating system
-has the time to send a lost packet again. With a shorter one it doesn't, so
-RustScan tries a port again before it gives up on it. This try takes twice as
-long, and at least 300 ms. If more than 1% of the answers of a host need a
-second try, its ports get a third one. All tries together never take longer than
-a port takes without `--adaptive`.
+has the time to send a lost packet again after a second. With a shorter one it
+doesn't, so RustScan does it: it tries the port again a second after the first
+try, and scans other ports in between. The second try takes twice as long as the
+first, and at least 300 ms. If more than 1% of the answers of a host need a
+second try, its ports get a third one.
 
 **Smaller batches.** If 10% of the answers are late, the scan may be too fast for
 the target or for something on the way, such as a VPN or a home router. An answer
