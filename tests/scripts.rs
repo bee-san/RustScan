@@ -435,6 +435,25 @@ fn json_lists_hosts_without_running_scripts() {
     assert_eq!(hosts[0]["scripts"], serde_json::json!([]));
 }
 
+/// Greppable mode never runs scripts, so it has to work without Nmap, which the
+/// default script needs.
+#[test]
+fn greppable_mode_works_without_nmap() {
+    let (_listener, port) = listen();
+    let output = Command::new(env!("CARGO_BIN_EXE_rustscan"))
+        .args(["--no-config", "--greppable", "-b", "10"])
+        .args(["-a", "127.0.0.1", "-p", &port])
+        .env("PATH", "")
+        .output()
+        .unwrap();
+
+    assert!(output.status.success(), "{:?}", output);
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim_end(),
+        format!("127.0.0.1 -> [{port}]")
+    );
+}
+
 #[test]
 fn warnings_stay_out_of_json_output() {
     // Nothing answers here, so RustScan stops after it has read its options.
