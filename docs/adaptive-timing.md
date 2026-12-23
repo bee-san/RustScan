@@ -54,13 +54,16 @@ It makes little or no difference if
 - the target refuses connections to its closed ports quickly, as most hosts
   without a firewall do. There is not much to wait for then.
 - a host does not answer at all, on any port.
-- answers take longer than about half a second, or `--timeout` is below 400 ms.
-  Two short tries would not be faster than a long one.
+- answers take longer than about a fifth of `--timeout`, or `--timeout` is below
+  400 ms. Two short tries would not be faster than a long one.
 
 A scan can take longer with `--adaptive` if many answers are lost, because it
 slows down to find the ports it would miss otherwise. It can take up to about
 four times as long as a normal scan of a host that never answers, so 90 seconds
 for all ports. A lower `--batch-size` lets it get even slower.
+
+If ports are still missing from the result, lower `--batch-size` or raise
+`--tries`, as without `--adaptive`.
 
 Leave it off if a firewall or proxy close to you answers for some of the ports of
 a target that is more than 300 ms away. The timeout would be too short for the
@@ -69,3 +72,24 @@ target itself.
 UDP scans and scans through a [proxy](proxies.md) can't use it. The setting in
 the config file has no effect on them. On Windows it has no effect together with
 `--closed` either, because Windows takes about a second to report a closed port.
+
+## Speed and accuracy
+
+These are medians of 3 to 5 scans of all 65,535 ports of a container with 300
+open ports, with the default options. The percentages are the open ports that
+the scans missed.
+
+| Network                                       | Connect     | with `--adaptive` | SYN         | with `--adaptive` |
+| --------------------------------------------- | ----------- | ----------------- | ----------- | ----------------- |
+| same machine                                  | 1.3 s       | 1.2 s             | 0.5 s       | 0.5 s             |
+| 20 ms delay, firewall¹                        | 22.6 s      | 6.6 s             | 22.7 s      | 6.7 s             |
+| 100 ms delay, firewall¹                       | 22.7 s      | 7.8 s             | 22.6 s      | 7.9 s             |
+| 20 ms delay, firewall¹, 2% loss each way      | 22.6 s 0.3% | 10.6 s 0.1%       | 22.6 s 0.1% | 10.3 s            |
+| 20 ms delay, 2,000 filtered ports, 2% loss    | 3.4 s       | 3.8 s             | 2.5 s 0.1%  | 2.7 s             |
+| 50 ms delay, 10 Mbit/s                        | 4.7 s 12%   | 7.3 s             | 6.1 s 17%   | 10.9 s            |
+| 50 ms delay, 2 Mbit/s                         | 12.1 s 43%  | 20.1 s            | 10.6 s 39%  | 15.8 s            |
+| 20 ms delay, accepts 3,000 packets per second | 11.4 s 47%  | 21.3 s            | 11.6 s 47%  | 21.2 s            |
+| 20 ms delay, refuses 250 ports per second     | 21.1 s      | 15.6 s            | 21.1 s      | 15.6 s            |
+| no port answers                               | 22.6 s      | 22.6 s            | 22.6 s      | 22.6 s            |
+
+¹ It drops the packets to all other ports.
