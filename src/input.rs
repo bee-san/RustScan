@@ -314,6 +314,13 @@ pub struct Opts {
     #[arg(short, long)]
     pub ulimit: Option<usize>,
 
+    /// Adjust the timing to the answers of the targets. Hosts that answer
+    /// quickly get a shorter timeout, and the batch size goes down if many
+    /// answers are lost. --timeout and --batch-size are the upper limits.
+    /// See docs/adaptive-timing.md.
+    #[arg(long, conflicts_with_all = ["udp", "proxy"])]
+    pub adaptive: bool,
+
     /// The order of scanning to be performed. The "serial" option will
     /// scan ports in ascending order while the "random" option will scan
     /// ports randomly.
@@ -557,7 +564,8 @@ impl Opts {
             no_banner,
             closed,
             interval,
-            scan_type
+            scan_type,
+            adaptive
         );
     }
 
@@ -691,6 +699,7 @@ impl Default for Opts {
             stop_after: None,
             proxy: None,
             scan_type: ScanType::Connect,
+            adaptive: false,
             cli_args: HashSet::new(),
         }
     }
@@ -731,6 +740,7 @@ pub struct Config {
     stop_after: Option<NonZeroUsize>,
     proxy: Option<ProxyUrl>,
     scan_type: Option<ScanType>,
+    adaptive: Option<bool>,
 }
 
 #[cfg(not(tarpaulin_include))]
@@ -759,6 +769,7 @@ impl Config {
     /// stop_after = 1
     /// proxy = "socks5://127.0.0.1:1080"
     /// scan_type = "connect"
+    /// adaptive = true
     ///
     pub fn read(custom_config_path: Option<PathBuf>) -> Self {
         let mut content = String::new();
@@ -868,6 +879,7 @@ mod tests {
                 stop_after: None,
                 proxy: None,
                 scan_type: None,
+                adaptive: None,
             }
         }
     }
@@ -1511,6 +1523,22 @@ mod tests {
             Opts::try_read_from(["rustscan", "-a", "127.0.0.1", "--scan-type", "connect"]).unwrap();
         opts.merge(&config);
         assert_eq!(opts.scan_type, ScanType::Connect);
+    }
+
+    #[test]
+    fn adaptive_timing_is_off_by_default() {
+        assert!(!merged(&[], "").adaptive);
+        assert!(merged(&["--adaptive"], "").adaptive);
+        assert!(merged(&[], "adaptive = true").adaptive);
+    }
+
+    #[test]
+    fn adaptive_timing_is_for_direct_tcp_scans_only() {
+        for other in [&["--udp"][..], &["--proxy", "socks5://127.0.0.1"]] {
+            let args = [&["rustscan", "-a", "::1", "--adaptive"], other].concat();
+            let error = Opts::try_parse_from(args).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::ArgumentConflict);
+        }
     }
 
     #[test]

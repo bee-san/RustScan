@@ -12,6 +12,7 @@
 
 use super::errors::diagnostic_error;
 use super::packet_ring::PacketRing;
+use super::timing::{Probe, Timing};
 use super::{
     timed_out, GroupedSocketIterator, PortStatus, ScanResults, Scanner, SocketIterator,
     WORK_PER_TURN,
@@ -23,7 +24,7 @@ use libc::{BPF_K, BPF_LD, BPF_LDX, BPF_MSH, BPF_RET};
 use socket2::{Domain, Protocol, SockFilter, Socket, Type};
 use std::cmp::Reverse;
 use std::collections::hash_map::{Entry, RandomState};
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::{BinaryHeap, HashMap, VecDeque};
 use std::convert::TryInto;
 use std::future::poll_fn;
 use std::hash::BuildHasher;
@@ -57,9 +58,31 @@ pub fn check_syn_scan(ips: &[IpAddr]) -> io::Result<()> {
 }
 
 /// A port that has not answered yet.
-struct Probe {
-    tries_left: u8,
-    try_ends: Instant,
+struct Port {
+    probe: Probe,
+    started: Instant,
+    try_started: Instant,
+    /// The SYNs sent in this try.
+    sent: u32,
+    /// Not while it waits for its next try.
+    in_flight: bool,
+}
+
+impl Port {
+    fn new(probe: Probe, now: Instant) -> Self {
+        Self {
+            probe,
+            started: now,
+            try_started: now,
+            sent: 0,
+            in_flight: true,
+        }
+    }
+
+    fn start_try(&mut self) {
+        self.sent = 0;
+        self.in_flight = true;
+    }
 }
 
 impl Scanner {
@@ -77,6 +100,7 @@ impl Scanner {
         let ports: Vec<u16> = ports.iter().copied().unique().collect();
 
         let mut network = Network::open(&ips)?;
+        let mut timing = self.timing();
         if let Some(hosts) = &mut results.hosts {
             hosts.set_ports_per_host(ports.len());
         }
@@ -84,7 +108,8 @@ impl Scanner {
         let groups = self.host_groups(&ips);
         if self.interval.is_zero() {
             let targets = GroupedSocketIterator::new(groups, &ports);
-            self.probe(targets, &mut network, results).await;
+            self.probe(targets, &mut network, &mut timing, results)
+                .await;
         } else {
             // Scan one port (on every address of the group) at a time.
             for (i, (ips, port)) in iproduct!(groups, &ports).enumerate() {
@@ -92,7 +117,8 @@ impl Scanner {
                     sleep(self.interval).await;
                 }
                 let targets = SocketIterator::new(ips, std::slice::from_ref(port));
-                self.probe(targets, &mut network, results).await;
+                self.probe(targets, &mut network, &mut timing, results)
+                    .await;
                 if results.found_enough() {
                     break;
                 }
@@ -101,7 +127,8 @@ impl Scanner {
         Ok(())
     }
 
-    /// Probes every target, keeping at most `batch_size` of them unanswered.
+    /// Probes every target. `timing` says how many of them may be unanswered
+    /// at a time, and for how long.
     ///
     /// Like `scan_sockets`, it works in rounds of [`WORK_PER_TURN`] packets,
     /// so that answers are read while a large batch is still being sent. It
@@ -110,21 +137,29 @@ impl Scanner {
         &self,
         targets: impl Iterator<Item = SocketAddr>,
         network: &mut Network,
+        timing: &mut Timing,
         results: &mut ScanResults<'_>,
     ) {
         let mut targets = targets.peekable();
         let debugging = log::log_enabled!(log::Level::Debug);
-        let mut waiting: HashMap<SocketAddr, Probe> = HashMap::new();
-        // When each waiting target needs its next packet, or runs out of
-        // time. Targets that answered are skipped once they come up.
+        let mut waiting: HashMap<SocketAddr, Port> = HashMap::new();
+        // When to look at each target that is being tried again: it may need
+        // its next packet, or be out of time. Targets that answered are
+        // skipped once they come up.
         let mut due = BinaryHeap::new();
+        // Targets that wait for their next try. They go before new ones.
+        let mut retries = VecDeque::new();
+        let mut in_flight = 0;
 
         loop {
             // Read the answers first, so that none is mistaken for a timeout.
             while let Some((target, open)) = network.receive() {
-                if waiting.remove(&target).is_none() {
+                let Some(port) = waiting.remove(&target) else {
                     continue;
-                }
+                };
+                in_flight -= usize::from(port.in_flight);
+                // It may answer any of the tries. Assume it was the first.
+                timing.answered(target.ip(), port.probe, port.started.elapsed());
                 if open {
                     self.fmt_ports(target);
                     if results.record(target.ip(), Ok(PortStatus::Open(target))) {
@@ -141,14 +176,25 @@ impl Scanner {
             }
 
             let now = Instant::now();
-            let room = self.batch_size.saturating_sub(waiting.len());
-            for target in targets.by_ref().take(room.min(WORK_PER_TURN)) {
-                let probe = Probe {
-                    tries_left: self.tries.get(),
-                    try_ends: now,
+            let batch_size = timing.batch_size();
+            for _ in 0..WORK_PER_TURN {
+                if in_flight >= batch_size {
+                    break;
+                }
+                let target = if let Some(target) = retries.pop_front() {
+                    let Some(port) = waiting.get_mut(&target) else {
+                        continue;
+                    };
+                    port.start_try();
+                    target
+                } else if let Some(target) = targets.next() {
+                    waiting.insert(target, Port::new(timing.start(), now));
+                    target
+                } else {
+                    break;
                 };
-                waiting.insert(target, probe);
                 due.push(Reverse((now, target)));
+                in_flight += 1;
             }
             if waiting.is_empty() {
                 return;
@@ -163,40 +209,55 @@ impl Scanner {
                     break;
                 }
                 due.pop();
-                let Some(probe) = waiting.get_mut(&target) else {
+                let Some(port) = waiting.get_mut(&target) else {
                     continue;
                 };
 
-                if probe.try_ends <= now {
-                    if probe.tries_left == 0 {
-                        waiting.remove(&target);
-                        let error = diagnostic_error(timed_out(), target.ip(), debugging);
-                        results.record(target.ip(), Err(error));
-                        continue;
-                    }
-                    probe.tries_left -= 1;
-                    probe.try_ends = now + self.timeout;
+                if port.sent == 0 {
+                    port.try_started = now;
                 }
+                let elapsed = now - port.try_started;
+                let (error, next) =
+                    if let Some(check) = timing.next_check(target.ip(), &port.probe, elapsed) {
+                        let sent = if elapsed >= RESEND_AFTER * port.sent {
+                            port.sent += 1;
+                            network.send_syn(target)
+                        } else {
+                            Ok(())
+                        };
+                        match sent {
+                            Ok(()) => {
+                                let next = check.min(RESEND_AFTER * port.sent);
+                                due.push(Reverse((port.try_started + next, target)));
+                                continue;
+                            }
+                            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                                port.sent -= 1;
+                                due.push(Reverse((now, target)));
+                                blocked = Some(target);
+                                break;
+                            }
+                            Err(e) => (e, timing.failed(port.probe, elapsed)),
+                        }
+                    } else {
+                        let next = timing.unanswered(target.ip(), port.probe, elapsed);
+                        (timed_out(), next)
+                    };
 
-                match network.send_syn(target) {
-                    Ok(()) => {
-                        let next = probe.try_ends.min(now + RESEND_AFTER);
-                        due.push(Reverse((next, target)));
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                        due.push(Reverse((now, target)));
-                        blocked = Some(target);
-                        break;
-                    }
-                    Err(e) => {
-                        waiting.remove(&target);
-                        let error = diagnostic_error(e, target.ip(), debugging);
-                        results.record(target.ip(), Err(error));
-                    }
+                in_flight -= 1;
+                if let Some(probe) = next {
+                    port.probe = probe;
+                    port.in_flight = false;
+                    retries.push_back(target);
+                } else {
+                    waiting.remove(&target);
+                    let error = diagnostic_error(error, target.ip(), debugging);
+                    results.record(target.ip(), Err(error));
                 }
             }
 
-            let more_to_start = waiting.len() < self.batch_size && targets.peek().is_some();
+            let more_to_start = in_flight < timing.batch_size()
+                && (!retries.is_empty() || targets.peek().is_some());
             match due.peek() {
                 // Nothing to do until a packet arrives or can be sent, or
                 // the next target is due.

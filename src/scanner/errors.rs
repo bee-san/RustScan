@@ -50,6 +50,9 @@ impl ScanErrors {
     }
 }
 
+pub(super) const TOO_MANY_FILES: &str =
+    "Too many open files. Please reduce batch size. The default is 5000. Try -b 2500.";
+
 /// Detect descriptor exhaustion without allocating or interpreting OS messages.
 #[cfg(unix)]
 pub(super) fn is_descriptor_exhaustion(error: &io::Error) -> bool {
