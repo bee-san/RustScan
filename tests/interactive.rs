@@ -246,7 +246,8 @@ mod in_a_terminal {
         assert!(tui.finish().0.success());
     }
 
-    /// Nmap reads keys from the terminal, whatever its input is.
+    /// Nmap reads keys from the terminal as well, if it can. It rarely wins the
+    /// race for them, so `scripts_can_not_read_the_keys` is the stricter test.
     #[test]
     fn keys_work_while_nmap_runs() {
         if Command::new("nmap").arg("--version").output().is_err() {
