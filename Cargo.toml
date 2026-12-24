@@ -48,10 +48,22 @@ roxmltree = "0.21"
 # For `--tui`, see the `tui` feature.
 ratatui = { version = "0.30", optional = true, default-features = false, features = ["crossterm"] }
 unicode-width = { version = "0.2", optional = true }
+# Official MCP Rust SDK, only used by `rustscan-mcp` (feature `mcp`). Pinned
+# exactly so `cargo install` (which ignores Cargo.lock) builds against the
+# version we tested.
+rmcp = { version = "=3.8.0", optional = true, default-features = false, features = ["macros", "server", "transport-io"] }
+# rmcp's own dependency, pinned too: rmcp 3.8.0 takes any later 3.x of it, and
+# the code those generate doesn't compile with rmcp 3.8.0. Raise the two together.
+rmcp-macros = { version = "=3.8.0", optional = true }
+# The JSON schema of the MCP tools' arguments and answers (feature `mcp`).
+schemars = { version = "1.0", optional = true }
 
 [features]
 # The interactive mode, `--tui`. Off by default to keep the binary small.
 tui = ["dep:ratatui", "dep:unicode-width"]
+# Builds the `rustscan-mcp` binary. Off by default so the `rustscan` CLI and the
+# library don't pull in the MCP SDK.
+mcp = ["dep:rmcp", "dep:rmcp-macros", "dep:schemars"]
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
@@ -85,6 +97,12 @@ strip = true
 [[bin]]
 name = "rustscan"
 path = "src/main.rs"
+
+# MCP (Model Context Protocol) stdio server. Only built with `--features mcp`.
+[[bin]]
+name = "rustscan-mcp"
+path = "src/bin/rustscan-mcp/main.rs"
+required-features = ["mcp"]
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(tarpaulin_include)"] }

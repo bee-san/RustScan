@@ -306,6 +306,135 @@ fn describe_ranges(ports: &PortRanges) -> String {
     ranges.join(",")
 }
 
+/// One script the scripting engine knows, as the MCP server's `list_scripts` tool reports it.
+#[derive(Debug, Clone, Serialize)]
+#[cfg_attr(feature = "mcp", derive(schemars::JsonSchema))]
+pub struct ScriptEntry {
+    /// The file name of the script, or `nmap` for the built-in call.
+    pub name: String,
+    /// Full path of the script. Absent for the built-in call.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<PathBuf>,
+    /// The tags from its header.
+    pub tags: Vec<String>,
+    /// The ports that trigger it, as `80,443,8000-8100`. Absent if any open port does.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ports: Option<String>,
+    /// The services whose usual ports trigger it.
+    pub services: Vec<String>,
+    /// The command line, with its placeholders.
+    pub command: Option<String>,
+    /// Seconds the script may run for; 0 means no limit.
+    pub timeout_secs: Option<u64>,
+    /// Whether `--scripts custom` selects it.
+    pub selected: bool,
+    /// Why it is not selected.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// Why it can't run, such as a program that is not installed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
+}
+
+impl ScriptEntry {
+    fn new(script: &ScriptFile, selected: bool, reason: Option<String>) -> Self {
+        let command = script.call_format.clone();
+        let problem = command.as_deref().and_then(|command| {
+            command::check_program(command, &script.name())
+                .err()
+                .map(|error| error.to_string())
+        });
+        Self {
+            name: script.name(),
+            path: script.path.clone(),
+            tags: script.tags.clone().unwrap_or_default(),
+            ports: script.port.as_ref().map(describe_ranges),
+            services: script.services.clone(),
+            command,
+            timeout_secs: script.timeout,
+            selected,
+            reason,
+            problem,
+        }
+    }
+}
+
+/// The custom scripts of a script config and its folder.
+#[derive(Debug, Clone, Serialize)]
+#[cfg_attr(feature = "mcp", derive(schemars::JsonSchema))]
+pub struct CustomScripts {
+    /// The config file that was read.
+    pub config_path: PathBuf,
+    /// The folder the scripts are read from, if the config could be read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub folder: Option<PathBuf>,
+    /// Every script in the folder, in the order they would run.
+    pub scripts: Vec<ScriptEntry>,
+    /// Problems reading the config or the scripts.
+    pub warnings: Vec<String>,
+}
+
+/// The scripts the scripting engine knows: the built-in default call and the custom ones.
+#[derive(Debug, Clone, Serialize)]
+#[cfg_attr(feature = "mcp", derive(schemars::JsonSchema))]
+pub struct ScriptListing {
+    /// The built-in Nmap call that `--scripts default` runs.
+    pub default: ScriptEntry,
+    /// The scripts in the folder named by the script config.
+    pub custom: CustomScripts,
+}
+
+/// Lists the scripts the scripting engine knows, without running any.
+///
+/// `config_path` is the script config to read instead of `~/.rustscan_scripts.toml`.
+/// A config that can't be read is reported in `custom.warnings`, not as an error.
+pub fn list_known_scripts(config_path: Option<&Path>) -> ScriptListing {
+    let default = ScriptEntry::new(&default_script(), true, None);
+    let custom = match ScriptFolder::read(config_path) {
+        Ok(folder) => folder.listing(),
+        Err(error) => CustomScripts {
+            config_path: config_path.map_or_else(
+                || {
+                    home_folder().map_or_else(
+                        |_| PathBuf::from("~/.rustscan_scripts.toml"),
+                        |home| home.join(".rustscan_scripts.toml"),
+                    )
+                },
+                Path::to_owned,
+            ),
+            folder: None,
+            scripts: Vec::new(),
+            warnings: vec![error.to_string()],
+        },
+    };
+    ScriptListing { default, custom }
+}
+
+impl ScriptFolder {
+    fn listing(&self) -> CustomScripts {
+        let mut scripts = Vec::new();
+        let mut warnings = Vec::new();
+        for (path, script) in &self.files {
+            match script {
+                Ok(Some(script)) => {
+                    let reason = self.config.reason_to_skip(script);
+                    scripts.push(ScriptEntry::new(script, reason.is_none(), reason));
+                }
+                Ok(None) => warnings.push(format!("{} has no script header", path.display())),
+                Err(error) => {
+                    warnings.push(format!("Skipping the script {}: {error}", path.display()))
+                }
+            }
+        }
+        CustomScripts {
+            config_path: self.config_path.clone(),
+            folder: Some(self.directory.clone()),
+            scripts,
+            warnings,
+        }
+    }
+}
+
 /// The files in the script folder, sorted by name.
 ///
 /// # Errors
@@ -611,5 +740,51 @@ mod tests {
             describe_trigger(&script),
             "open: port 80,8000-8100 or https (port 443,8443)"
         );
+    }
+
+    #[test]
+    fn known_scripts_list_the_default_and_the_custom_folder() {
+        let listing = list_known_scripts(Some(Path::new("fixtures/.rustscan_scripts.toml")));
+
+        assert_eq!(listing.default.name, "nmap");
+        assert!(listing.default.selected);
+        assert_eq!(
+            listing.default.command.as_deref(),
+            Some("nmap -vvv -p {{port}} -{{ipversion}} {{ip}}")
+        );
+        assert_eq!(listing.default.ports, None);
+        assert_eq!(
+            listing.default.tags,
+            ["core_approved", "RustScan", "default"]
+        );
+
+        assert_eq!(
+            listing.custom.folder.as_deref(),
+            Some(Path::new("fixtures/.rustscan_scripts"))
+        );
+        assert_eq!(listing.custom.scripts.len(), 1);
+        let script = &listing.custom.scripts[0];
+        assert_eq!(script.name, "test_script.txt");
+        assert!(script.selected);
+        assert_eq!(script.reason, None);
+        assert_eq!(script.command.as_deref(), Some("fixture {{ip}} {{port}}"));
+        assert_eq!(script.tags, ["core_approved", "example"]);
+        assert!(script.path.as_ref().unwrap().is_absolute());
+        assert_eq!(listing.custom.warnings.len(), 1);
+        assert!(listing.custom.warnings[0].contains("test_script_invalid_headers.txt: line 2: "));
+    }
+
+    #[test]
+    fn a_missing_script_config_is_a_warning() {
+        let listing = list_known_scripts(Some(Path::new("fixtures/no-such-scripts.toml")));
+
+        assert_eq!(listing.default.name, "nmap");
+        assert!(listing.custom.scripts.is_empty());
+        assert_eq!(listing.custom.folder, None);
+        assert_eq!(
+            listing.custom.config_path,
+            Path::new("fixtures/no-such-scripts.toml")
+        );
+        assert!(listing.custom.warnings[0].contains("Can't read the script config"));
     }
 }

@@ -1,0 +1,298 @@
+//! Drives the `rustscan-mcp` binary over stdio with raw JSON-RPC, the way an MCP client does:
+//! initialize → tools/list → tools/call. Only built with `--features mcp`.
+
+#![cfg(feature = "mcp")]
+
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpListener;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
+use std::sync::mpsc::{self, Receiver};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Value};
+
+/// Generous, because debug builds and shared CI machines are slow.
+const RESPONSE_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// A minimal MCP client speaking newline-delimited JSON-RPC to a `rustscan-mcp` child process.
+struct McpClient {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    lines: Receiver<String>,
+    next_id: u64,
+}
+
+impl McpClient {
+    fn start() -> Self {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_rustscan-mcp"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("failed to start rustscan-mcp");
+        let stdout = child.stdout.take().expect("stdout is piped");
+        let (sender, lines) = mpsc::channel();
+        // Read on a thread so a hung server fails the test instead of blocking it forever.
+        thread::spawn(move || {
+            for line in BufReader::new(stdout).lines() {
+                let Ok(line) = line else { break };
+                if sender.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        let stdin = child.stdin.take();
+        Self {
+            child,
+            stdin,
+            lines,
+            next_id: 1,
+        }
+    }
+
+    fn send(&mut self, message: &Value) {
+        let stdin = self.stdin.as_mut().expect("stdin is open");
+        writeln!(stdin, "{message}").expect("failed to write to rustscan-mcp");
+        stdin.flush().expect("failed to flush rustscan-mcp's stdin");
+    }
+
+    fn notify(&mut self, method: &str) {
+        self.send(&json!({ "jsonrpc": "2.0", "method": method }));
+    }
+
+    /// Sends a request and waits for the response with the same id.
+    fn request(&mut self, method: &str, params: Value) -> Value {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.send(&json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }));
+        loop {
+            let line = self
+                .lines
+                .recv_timeout(RESPONSE_TIMEOUT)
+                .unwrap_or_else(|error| panic!("no response to {}: {}", method, error));
+            // stdout is the protocol channel: every line on it must be a JSON-RPC message.
+            let message: Value = serde_json::from_str(&line)
+                .unwrap_or_else(|error| panic!("stdout line is not JSON ({}): {}", error, line));
+            assert_eq!(message["jsonrpc"], "2.0", "{}", message);
+            if message["id"] == json!(id) {
+                return message;
+            }
+        }
+    }
+
+    /// Calls a tool and returns the `CallToolResult`.
+    fn call_tool(&mut self, name: &str, arguments: Value) -> Value {
+        let response = self.request(
+            "tools/call",
+            json!({ "name": name, "arguments": arguments }),
+        );
+        assert!(
+            response.get("error").is_none(),
+            "tools/call {} failed: {}",
+            name,
+            response
+        );
+        response["result"].clone()
+    }
+
+    /// Closes stdin, which ends the session, and waits for the server to exit.
+    fn shut_down(mut self) -> ExitStatus {
+        drop(self.stdin.take());
+        let deadline = Instant::now() + RESPONSE_TIMEOUT;
+        loop {
+            if let Some(status) = self.child.try_wait().expect("failed to poll rustscan-mcp") {
+                return status;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "rustscan-mcp did not exit after stdin closed"
+            );
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+impl Drop for McpClient {
+    fn drop(&mut self) {
+        // Don't leave a server behind if an assertion failed.
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Starts a server and completes the `initialize` handshake.
+fn initialized_client() -> McpClient {
+    let mut client = McpClient::start();
+    let response = client.request(
+        "initialize",
+        json!({
+            "protocolVersion": "2025-11-25",
+            "capabilities": {},
+            "clientInfo": { "name": "rustscan-mcp-tests", "version": "0.0.0" },
+        }),
+    );
+    let result = &response["result"];
+    assert_eq!(result["protocolVersion"], "2025-11-25", "{}", response);
+    assert_eq!(result["serverInfo"]["name"], "rustscan", "{}", response);
+    assert_eq!(
+        result["serverInfo"]["version"],
+        env!("CARGO_PKG_VERSION"),
+        "{}",
+        response
+    );
+    assert!(result["capabilities"]["tools"].is_object(), "{}", response);
+    assert!(result["instructions"].is_string(), "{}", response);
+    client.notify("notifications/initialized");
+    client
+}
+
+/// Checks that clients without structured output support can read the same JSON from the text
+/// block.
+fn assert_text_matches(result: &Value) {
+    let output = result["structuredContent"].clone();
+    let text: Value = serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(text, output);
+}
+
+/// A listener on a free loopback port that accepts connections until the test ends.
+fn open_listener() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("failed to bind a listener");
+    let port = listener.local_addr().unwrap().port();
+    thread::spawn(move || loop {
+        // On macOS, a connection that is closed before it is accepted, like
+        // those of the scan, has no address, and `accept` panics.
+        let accepted = catch_unwind(AssertUnwindSafe(|| listener.accept()));
+        if let Ok(Ok((connection, _))) = accepted {
+            // The scan connects and closes; nothing needs to be sent.
+            drop(connection);
+        }
+    });
+    port
+}
+
+#[test]
+fn initialize_lists_the_tools_and_answers_version() {
+    let mut client = initialized_client();
+
+    let response = client.request("tools/list", json!({}));
+    let tools = response["result"]["tools"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no tools in {}", response));
+    let mut names: Vec<&str> = tools
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect();
+    names.sort_unstable();
+    assert_eq!(names, ["list_scripts", "scan", "version"]);
+    for tool in tools {
+        assert!(tool["title"].is_string(), "{}", tool);
+        assert_eq!(tool["annotations"]["readOnlyHint"], true, "{}", tool);
+        assert!(tool["outputSchema"].is_object(), "{}", tool);
+        assert!(tool["description"].is_string(), "{}", tool);
+    }
+    let scan = tools.iter().find(|tool| tool["name"] == "scan").unwrap();
+    assert_eq!(scan["inputSchema"]["required"], json!(["hosts"]));
+    assert_eq!(scan["annotations"]["openWorldHint"], true, "{}", scan);
+    let list = tools
+        .iter()
+        .find(|tool| tool["name"] == "list_scripts")
+        .unwrap();
+    assert_eq!(list["annotations"]["openWorldHint"], false, "{}", list);
+
+    let result = client.call_tool("version", json!({}));
+    assert_eq!(result["isError"], false, "{}", result);
+    assert_eq!(
+        result["structuredContent"]["name"], "rustscan",
+        "{}",
+        result
+    );
+    assert_eq!(
+        result["structuredContent"]["version"],
+        env!("CARGO_PKG_VERSION"),
+        "{}",
+        result
+    );
+    assert_text_matches(&result);
+
+    assert_eq!(client.shut_down().code(), Some(0));
+}
+
+#[test]
+fn list_scripts_lists_the_default_and_the_custom_folder() {
+    let mut client = initialized_client();
+
+    let result = client.call_tool("list_scripts", json!({}));
+    assert_eq!(result["isError"], false, "{}", result);
+    let listing = &result["structuredContent"];
+    assert_eq!(listing["default"]["name"], "nmap", "{}", result);
+    assert_eq!(listing["default"]["selected"], true, "{}", result);
+    assert!(listing["default"]["command"].is_string(), "{}", result);
+    assert!(listing["custom"]["scripts"].is_array(), "{}", result);
+    assert!(listing["custom"]["warnings"].is_array(), "{}", result);
+    assert_text_matches(&result);
+
+    assert_eq!(client.shut_down().code(), Some(0));
+}
+
+#[test]
+fn scan_finds_an_open_port_on_localhost() {
+    let port = open_listener();
+    let mut client = initialized_client();
+
+    let result = client.call_tool(
+        "scan",
+        json!({
+            "hosts": "127.0.0.1",
+            "ports": port.to_string(),
+            "timeout_ms": 1000,
+            "scan_timeout_secs": 30,
+        }),
+    );
+    assert_eq!(result["isError"], false, "{}", result);
+    let report = &result["structuredContent"];
+    assert_eq!(report["addresses"], json!(["127.0.0.1"]), "{}", result);
+    assert_eq!(report["ports_per_host"], 1, "{}", result);
+    assert_eq!(report["timed_out"], false, "{}", result);
+    assert_eq!(report["options"]["ports"], port.to_string(), "{}", result);
+    assert_eq!(report["options"]["timeout_ms"], 1000, "{}", result);
+    assert_eq!(report["options"]["tries"], 1, "{}", result);
+    assert_eq!(report["options"]["scan_order"], "serial", "{}", result);
+    assert_eq!(report["options"]["scripts"], "none", "{}", result);
+    assert_eq!(report["options"]["udp"], false, "{}", result);
+    let batch_size = report["options"]["batch_size"].as_u64().unwrap();
+    assert!((1..=4500).contains(&batch_size), "{}", batch_size);
+    let hosts = report["hosts"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no hosts in {}", result));
+    assert_eq!(hosts.len(), 1, "{}", result);
+    assert_eq!(hosts[0]["ip"], "127.0.0.1", "{}", result);
+    assert_eq!(hosts[0]["open_ports"], json!([port]), "{}", result);
+    assert_text_matches(&result);
+
+    assert_eq!(client.shut_down().code(), Some(0));
+}
+
+#[test]
+fn scan_reports_bad_arguments_as_tool_errors() {
+    let mut client = initialized_client();
+
+    let result = client.call_tool("scan", json!({ "hosts": "127.0.0.1", "ports": "80,http" }));
+    assert_eq!(result["isError"], true, "{}", result);
+    let message = result["content"][0]["text"].as_str().unwrap();
+    assert!(message.contains("`ports`"), "{}", message);
+    assert!(message.contains("http"), "{}", message);
+
+    let result = client.call_tool("scan", json!({ "hosts": "127.0.0.1", "batch_size": 0 }));
+    assert_eq!(result["isError"], true, "{}", result);
+    let message = result["content"][0]["text"].as_str().unwrap();
+    assert!(message.contains("`batch_size`"), "{}", message);
+
+    let result = client.call_tool("scan", json!({ "hosts": "" }));
+    assert_eq!(result["isError"], true, "{}", result);
+    let message = result["content"][0]["text"].as_str().unwrap();
+    assert!(message.contains("`hosts` is empty"), "{}", message);
+
+    assert_eq!(client.shut_down().code(), Some(0));
+}
