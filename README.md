@@ -54,6 +54,7 @@ Some antivirus programs flag RustScan as a "hacktool", "riskware" or "potentiall
 - Adaptive learning. RustScan improves the more you use it. No bloated machine learning here, just basic maths.
 - The usuals you would expect. IPv6, CIDR, file input and more.
 - Automatically pipes ports into Nmap.
+- An MCP server, so an AI assistant can run scans. See [MCP server](docs/mcp.md).
 
 ## ‼️ Important Links
 
@@ -68,6 +69,7 @@ Some antivirus programs flag RustScan as a "hacktool", "riskware" or "potentiall
 |                                          | :handshake: [SYN Scan](docs/syn-scan.md) |                           |
 |                                          | :stopwatch: [Adaptive Timing](docs/adaptive-timing.md) |                           |
 |                                          | :desktop_computer: [Interactive Mode](docs/interactive-mode.md) |                           |
+|                                          | :robot: [MCP Server](docs/mcp.md) |                           |
 
 ## 🙋 Table of Contents
 
@@ -78,6 +80,7 @@ Some antivirus programs flag RustScan as a "hacktool", "riskware" or "potentiall
 - 🤝 [SYN Scan](docs/syn-scan.md)
 - ⏱️ [Adaptive Timing](docs/adaptive-timing.md)
 - 🖥️ [Interactive Mode](docs/interactive-mode.md)
+- 🤖 [MCP Server](docs/mcp.md)
 - 🌐 [Scanning Through a Proxy](docs/proxies.md)
 - 🦜 [Discord][discord]
 - 🤸 [Usage][usage-1]
@@ -176,6 +179,28 @@ rustscan -a 127.0.0.1 -p 1-22,661-669,8888
 `-e` takes the same format and leaves those ports out. Ports go from 1 to 65535, and a port named twice is scanned once. `-r` accepts this format too, but can't be combined with `-p`.
 
 In the config file, write `range = "1-22,661-669,8888"`. `ports` (the list used by `--top`) and `exclude_ports` take the same text, or a list such as `[80, 443, "8000-8090"]`.
+
+## MCP server
+
+`rustscan-mcp` is a [Model Context Protocol](https://modelcontextprotocol.io) server, so an AI assistant can run RustScan for you. It is not part of the normal build. Build it with the feature `mcp`:
+
+```sh
+cargo build --release --features mcp
+```
+
+Then add it to your MCP client's configuration:
+
+```json
+{
+  "mcpServers": {
+    "rustscan": {
+      "command": "rustscan-mcp"
+    }
+  }
+}
+```
+
+Its tools are `scan` (hosts, ports and the usual RustScan options), `list_scripts` (the scripts the scripting engine knows) and `version`. See [MCP server](docs/mcp.md) for the tools, their limits and examples.
 
 # 🎪 Community
 
