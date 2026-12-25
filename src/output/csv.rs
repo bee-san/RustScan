@@ -9,7 +9,7 @@ type Column = (&'static str, fn(&PortResult) -> String);
 /// because some programs count columns.
 const COLUMNS: [Column; 6] = [
     ("ip", |result| result.ip.to_string()),
-    // No host name has a space in it.
+    // `PortResult::now` makes sure that no name has a space in it.
     ("hostnames", |result| result.hostnames.join(" ")),
     ("port", |result| result.port.to_string()),
     ("protocol", |result| result.protocol.name().to_owned()),

@@ -4,6 +4,7 @@
 
 use rustscan::benchmark::{Benchmark, NamedTimer};
 use rustscan::input::{self, Config, Opts, ScanType, ScriptsOutput, ScriptsRequired};
+use rustscan::output::printable;
 use rustscan::port_strategy::PortStrategy;
 use rustscan::scanner::{check_syn_scan, HostScan, PortStatus, ScanEvent, Scanner};
 use rustscan::scripts::{
@@ -563,7 +564,8 @@ fn host_port_lines(targets: &Targets, socket: SocketAddr) -> Vec<String> {
         .map(|label| match label.parse::<IpAddr>() {
             // This has the brackets that IPv6 needs.
             Ok(ip) => SocketAddr::new(ip, port).to_string(),
-            Err(_) => format!("{label}:{port}"),
+            // It can be printed on a terminal.
+            Err(_) => format!("{}:{port}", printable(label)),
         })
         .collect()
 }

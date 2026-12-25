@@ -67,7 +67,8 @@ in Nmap's files. What is different:
 ### Text that is not safe
 
 Lists of host names often come from somewhere else. In names, RustScan replaces
-control characters and characters that change the direction of the text with `�`.
+spaces, control characters and characters that change the direction of the text with
+`�`.
 In CSV, a name that starts with `=`, `+`, `-` or `@` gets a `'` in front, or
 spreadsheets would run it as a formula.
 

@@ -94,7 +94,11 @@ impl PortResult {
         };
         Self {
             ip: socket.ip(),
-            hostnames: names.into_iter().map(printable).collect(),
+            // Formats without lists have a space between two names.
+            hostnames: names
+                .into_iter()
+                .map(|name| printable(name).replace(' ', "\u{fffd}"))
+                .collect(),
             port: socket.port(),
             protocol,
             state,
@@ -231,6 +235,7 @@ mod tests {
             "a\nb\rc\0",
             "\u{202e}gpj.exe",
             "\u{ffff}",
+            "a b",
         ];
         let result = example("192.0.2.1", 80, &names);
         assert_eq!(
@@ -240,7 +245,8 @@ mod tests {
                 "\u{fffd}2J",
                 "a\u{fffd}b\u{fffd}c\u{fffd}",
                 "\u{fffd}gpj.exe",
-                "\u{fffd}"
+                "\u{fffd}",
+                "a\u{fffd}b"
             ]
         );
         for good in ["www.example.com", "bücher.example", "例え.テスト", "_a-b.1"] {
