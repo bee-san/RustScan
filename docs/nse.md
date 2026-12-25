@@ -87,7 +87,9 @@ Add `and safe` to leave them out, for example `--nse 'vuln and safe'`.
 
 With `--scripts-output json`, each host has the output described in the
 [scripting guide](scripting.md#json-output). The entry for Nmap also has a list
-`nse`, with what each script reported:
+`nse`, with what each script reported. That is the same with `--nse default` as
+with the default Nmap call and `-- -sC`, and the list is empty if no script had
+anything to say.
 
 ```sh
 rustscan -a 192.0.2.7 --nse http-title,fcrdns --scripts-output json | jq '.scripts[].nse'
@@ -125,8 +127,12 @@ rustscan -a 192.0.2.7 --nse http-title,fcrdns --scripts-output json | jq '.scrip
 - `elements` is the same as data, or `null` if the script only returns text. All
   values are strings. In a list, `{"key": "value"}` stands for a value with a
   name.
-- `stdout` is Nmap's XML output, with everything else it found out. An `-oX` or
-  `-oA` after `--` therefore does not write an XML file.
+- `stdout` is Nmap's XML output, with everything else it found out.
+- With `-oX` or `-oA` after `--`, Nmap writes the XML to your file instead, and
+  `stdout` is the text that Nmap shows. RustScan reads `nse` from your file, so
+  put `{{ip}}` in its name if you scan several hosts. There is no `nse`, and a
+  warning before the scan, if RustScan can't tell the name of the file, for
+  example because of a `%D` for the date, or with `--append-output`.
 
 ## What is different from `nmap --script`
 

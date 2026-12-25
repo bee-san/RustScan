@@ -1,6 +1,6 @@
 //! Turns a script's `call_format` into a command line for the system's shell.
 
-use super::{nse, services, Host, ScriptFile};
+use super::{nse, services, Host, ScriptFile, XmlOutput};
 use anyhow::{anyhow, Result};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
@@ -54,6 +54,8 @@ const SHELL_WORDS: &[&str] = &[
 pub struct ScriptCommand {
     pub line: String,
     pub ports: Vec<u16>,
+    /// Where to read what Nmap's scripts reported.
+    pub xml: Option<XmlOutput>,
 }
 
 /// Builds the commands that run `script` on `host`: none if none of the
@@ -82,10 +84,21 @@ pub fn commands_for(script: &ScriptFile, host: &Host) -> Result<Vec<ScriptComman
     port_lists
         .into_iter()
         .map(|list| {
-            let line = render(format, SHELL, |name| {
-                placeholder_value(name, script, host, &ports, &list)
-            })?;
-            Ok(ScriptCommand { line, ports: list })
+            let fill_in = |text: &str| {
+                render(text, SHELL, |name| {
+                    placeholder_value(name, script, host, &ports, &list)
+                })
+            };
+            let line = fill_in(format)?;
+            let xml = match &script.xml {
+                Some(XmlOutput::File(name)) => Some(XmlOutput::File(fill_in(name)?)),
+                xml => xml.clone(),
+            };
+            Ok(ScriptCommand {
+                line,
+                ports: list,
+                xml,
+            })
         })
         .collect()
 }
@@ -236,6 +249,67 @@ fn quote_after(text: &str, mut quote: Option<char>, shell: Shell) -> Option<char
         }
     }
     quote
+}
+
+/// A word of a command line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Word {
+    /// Without the quotes around it.
+    pub text: String,
+    /// Whether the shell passes `text` on as it is. Otherwise there is
+    /// something in it that only the shell understands, such as a variable.
+    pub is_plain: bool,
+}
+
+/// Splits `line` into words like the shell of this system does.
+pub fn split_words(line: &str) -> Vec<Word> {
+    split_words_of(line, SHELL)
+}
+
+fn split_words_of(line: &str, shell: Shell) -> Vec<Word> {
+    let mut words = Vec::new();
+    let mut word: Option<Word> = None;
+    let mut quote = None;
+    let mut rest = line;
+    while let Some(c) = rest.chars().next() {
+        // There can be spaces in a placeholder.
+        let placeholder = rest.strip_prefix("{{").and_then(|rest| rest.find("}}"));
+        let length = placeholder.map_or(c.len_utf8(), |end| end + "{{}}".len());
+        let (part, after) = rest.split_at(length);
+        rest = after;
+
+        if quote.is_none() && c.is_whitespace() {
+            words.extend(word.take());
+            continue;
+        }
+        let word = word.get_or_insert_with(|| Word {
+            text: String::new(),
+            is_plain: true,
+        });
+        if quote == Some(c) {
+            quote = None;
+        } else if quote.is_none() && (c == '"' || (c == '\'' && shell == Shell::Posix)) {
+            quote = Some(c);
+        } else {
+            word.is_plain &= !is_special(c, quote, shell);
+            word.text.push_str(part);
+        }
+    }
+    words.extend(word);
+    words
+}
+
+/// Whether the shell does something else with `c` than to pass it on, inside
+/// of this kind of quotes.
+fn is_special(c: char, quote: Option<char>, shell: Shell) -> bool {
+    let special = match (shell, quote) {
+        (Shell::Posix, None) => "\\$`*?[~;&|<>()#",
+        (Shell::Posix, Some('\'')) => "",
+        (Shell::Posix, Some(_)) => "\\$`",
+        (Shell::Cmd, None) => "%^&|<>()",
+        (Shell::Cmd, Some(_)) => "%",
+    };
+    special.contains(c)
 }
 
 /// Quotes `text` as an argument for the shell of this system, if needed.
@@ -423,6 +497,49 @@ mod tests {
     }
 
     #[test]
+    fn words_are_split_like_the_shell_does() {
+        let words = |line, shell| -> Vec<(String, bool)> {
+            let words = split_words_of(line, shell).into_iter();
+            words.map(|word| (word.text, word.is_plain)).collect()
+        };
+        let plain = |text: &str| (text.to_owned(), true);
+        let special = |text: &str| (text.to_owned(), false);
+
+        for shell in [Shell::Posix, Shell::Cmd] {
+            assert_eq!(words("  ", shell), []);
+            assert_eq!(
+                words("-oX  a/{{ ip }}.xml \"b c\"d \"\"", shell),
+                [
+                    plain("-oX"),
+                    plain("a/{{ ip }}.xml"),
+                    plain("b cd"),
+                    plain("")
+                ]
+            );
+            assert_eq!(words("a|b {{x", shell), [special("a|b"), plain("{{x")]);
+        }
+        assert_eq!(
+            words("'a $b' \"$b\" ~/c d\\ e", Shell::Posix),
+            [
+                plain("a $b"),
+                special("$b"),
+                special("~/c"),
+                special("d\\"),
+                plain("e")
+            ]
+        );
+        assert_eq!(
+            words("C:\\a 'b \"%c% & d\" \"e & f\"", Shell::Cmd),
+            [
+                plain("C:\\a"),
+                plain("'b"),
+                special("%c% & d"),
+                plain("e & f")
+            ]
+        );
+    }
+
+    #[test]
     fn every_placeholder_is_filled_in() {
         let script = script(
             "x {{script}} {{ip}} {{ipversion}} {{hostname}} {{port}} {{ ports }} {{service}} {{open_port_count}}",
@@ -483,10 +600,12 @@ mod tests {
                 ScriptCommand {
                     line: "x 80 http 80,443".to_owned(),
                     ports: vec![80],
+                    xml: None,
                 },
                 ScriptCommand {
                     line: "x 443 https 80,443".to_owned(),
                     ports: vec![443],
+                    xml: None,
                 },
             ]
         );

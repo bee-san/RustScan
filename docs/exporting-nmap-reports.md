@@ -25,6 +25,16 @@ rustscan -a 10.1.1.0/24 -- -oA './report-{{ip}}'
 
 See the [scripting guide](scripting.md#placeholders) for the other placeholders.
 
+### Together with JSON output
+
+`--scripts-output json` works with your own reports. Nmap writes them as usual,
+and RustScan reads the results of Nmap's scripts from your XML file for the list
+[`nse`](nse.md#json-output):
+
+```sh
+rustscan -a 10.1.1.0/24 --scripts-output json -- -sC -oA './report-{{ip}}'
+```
+
 ## Docker runs
 
 The container cannot see your filesystem unless you mount a directory into it.

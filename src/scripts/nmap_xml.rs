@@ -1,10 +1,77 @@
-//! Reads the XML that Nmap prints with `-oX -`.
+//! Finds and reads Nmap's XML output.
 
-use anyhow::Result;
+use super::command;
+use anyhow::{anyhow, Result};
 use roxmltree::{Document, Node, ParsingOptions};
 use serde_derive::Serialize;
 use serde_json::{json, Map, Value};
 use std::net::IpAddr;
+
+/// Where Nmap writes its XML output.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum XmlOutput {
+    Stdout,
+    /// The name of a file the user wants. In a [`ScriptFile`](super::ScriptFile)
+    /// it can have placeholders.
+    File(String),
+}
+
+impl XmlOutput {
+    /// Reads the `-oX` or `-oA` in the user's `arguments` for Nmap. Returns
+    /// `None` if there is neither.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if RustScan can't tell which file that is, or if there
+    /// can be more than one scan in it.
+    pub fn from_arguments(arguments: &str) -> Result<Option<Self>> {
+        let mut output = None;
+        let mut appends = false;
+        let mut words = command::split_words(arguments).into_iter();
+        while let Some(word) = words.next() {
+            // Nmap takes one or two dashes, and also `-oX=name`.
+            let option = word.text.strip_prefix('-').unwrap_or_default();
+            let option = option.strip_prefix('-').unwrap_or(option);
+            let (option, value) = match option.split_once('=') {
+                Some((option, value)) => (option, Some(value)),
+                None => (option, None),
+            };
+            let extension = match option {
+                "oX" => "",
+                "oA" => ".xml",
+                "append-output" | "append_output" => {
+                    appends = true;
+                    continue;
+                }
+                _ => continue,
+            };
+            let (name, is_plain) = match value {
+                Some(value) => (value.to_owned(), word.is_plain),
+                None => match words.next() {
+                    Some(name) => (name.text, name.is_plain),
+                    None => break,
+                },
+            };
+            // Nmap uses the last one.
+            output = Some((format!("{name}{extension}"), is_plain));
+        }
+
+        let Some((name, is_plain)) = output else {
+            return Ok(None);
+        };
+        if name == "-" {
+            return Ok(Some(Self::Stdout));
+        }
+        if appends {
+            return Err(anyhow!("there can be other scans in {name}"));
+        }
+        // Nmap replaces `%D` and others with the date and time.
+        if !is_plain || name.contains('%') {
+            return Err(anyhow!("RustScan can't tell which file {name} is"));
+        }
+        Ok(Some(Self::File(name)))
+    }
+}
 
 /// What one NSE script reported.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -158,6 +225,42 @@ mod tests {
     /// From Nmap 7.95, with scripts written for this test.
     const SCAN: &str = include_str!("../../fixtures/nse/scan.xml");
     const SCRIPT_HELP: &str = include_str!("../../fixtures/nse/script-help.xml");
+
+    #[test]
+    fn xml_output_of_the_user_is_found() {
+        let file = |name: &str| Some(XmlOutput::File(name.to_owned()));
+        for (arguments, expected) in [
+            ("", None),
+            ("-sC -oN a.txt -oG b --script oX", None),
+            // Nmap says what is wrong with this.
+            ("-sC -oX", None),
+            ("-oX -", Some(XmlOutput::Stdout)),
+            ("-sC -oX a.xml -v", file("a.xml")),
+            ("-oA report-{{ip}} -sV", file("report-{{ip}}.xml")),
+            ("--oX=a.xml", file("a.xml")),
+            ("-oA=a", file("a.xml")),
+            ("-oX \"my reports/a.xml\"", file("my reports/a.xml")),
+            ("-oX a.xml -oA b", file("b.xml")),
+        ] {
+            assert_eq!(
+                XmlOutput::from_arguments(arguments).unwrap(),
+                expected,
+                "{}",
+                arguments
+            );
+        }
+
+        for arguments in [
+            "-oA scan-%D",
+            "-oX a.xml|cat",
+            "-oX=a>b",
+            "--append-output -oX a.xml",
+            "-oX a.xml --append-output",
+        ] {
+            let output = XmlOutput::from_arguments(arguments);
+            assert!(output.is_err(), "{} {:?}", arguments, output);
+        }
+    }
 
     #[test]
     fn results_have_their_port_and_elements() {
