@@ -72,7 +72,8 @@ the name, for example to get the right website from a server that has several.
 - If you give a name and also its address, alone or in a CIDR block, you get a
   line for each of them.
 
-To see which address a name has, use `--scripts-output json`, which prints both.
+To see which address a name has, use [`--output-json -`](saving-results.md), which
+prints both.
 
 The order of the lines is the order in which the ports were found. Add `| sort`
 if you need another one.
@@ -83,6 +84,7 @@ if you need another one.
 | :--- | :--- |
 | `--scan-type syn`, `--proxy`, `--adaptive`, `--stop-after`, `--interval` | Work as usual. |
 | `--udp` | Works. The lines look the same as for TCP. |
+| `--output-json`, `--output-csv`, `--output-xml` | Works with a file. Error with `-`, because both print. |
 | `--greppable`, `--scripts-output`, `--closed`, `--tui` | Error, because they print something else. |
 | `--nse`, `--scripts default`, `--scripts custom`, arguments after `--` | Error, because no scripts run, and neither does Nmap. |
 

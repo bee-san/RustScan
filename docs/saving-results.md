@@ -1,0 +1,141 @@
+# Saving the results
+
+RustScan can write what it found as JSON, as CSV for spreadsheets, and as XML for
+programs that read Nmap's files. One scan can write all of them:
+
+```sh
+rustscan -a 192.0.2.0/28 --output-json scan.jsonl --output-csv scan.csv --output-xml scan.xml
+```
+
+This is about the ports that RustScan finds. For what Nmap finds out about them,
+see [Exporting Nmap reports](exporting-nmap-reports.md) and the
+[JSON output of scripts](scripting.md#json-output).
+
+- [The formats](#the-formats)
+- [Files](#files)
+- [Printing instead of saving](#printing-instead-of-saving)
+- [With other options](#with-other-options)
+- [Limits](#limits)
+
+## The formats
+
+JSON has one object on each line for each port ("JSON lines"):
+
+```json
+{"ip":"192.0.2.7","hostnames":["www.example.com"],"port":443,"protocol":"tcp","state":"open","time":"2026-12-25T21:30:00.123Z"}
+```
+
+CSV has the same fields as columns:
+
+```csv
+ip,hostnames,port,protocol,state,time
+192.0.2.7,www.example.com,443,tcp,open,2026-12-25T21:30:00.123Z
+```
+
+| Field | What it is |
+| :--- | :--- |
+| `ip` | The address that was scanned. |
+| `hostnames` | The names that you gave for this address. Empty if you gave only the address. In CSV, there is a space between two names. RustScan does not look up names for addresses. |
+| `port` | The number of the port. |
+| `protocol` | `tcp`, or `udp` with `--udp`. |
+| `state` | `open`, or `closed` with `--closed`. |
+| `time` | When the port answered, in UTC. |
+
+New versions of RustScan may add fields to the JSON objects, and columns to the
+end of the CSV lines. Ports without an answer are not in the results.
+
+In a file, the ports are sorted by address and number.
+
+### XML
+
+The XML has the format of `nmap -oX`. It was tested with python-libnmap,
+python-nmap and Ndiff. The names, addresses, ports and states are where they are
+in Nmap's files. What is different:
+
+- `scanner` is `rustscan`, and `version` is RustScan's version. A program that
+  insists on `nmap` there will not read the file.
+- There are no services, versions or operating systems, because RustScan doesn't
+  look for them.
+- Hosts without any result are left out. The text in `summary` says how many
+  addresses were scanned.
+- The format has no place for the time of a port. `endtime` of a host is the time
+  of its last answer.
+- `startstr` and `timestr` are in UTC.
+- Like Nmap's, the file contains your command line. The login for a `--proxy` is
+  left out, but nothing else.
+
+### Text that is not safe
+
+Lists of host names often come from somewhere else. In names, RustScan replaces
+control characters and characters that change the direction of the text with `�`.
+In CSV, a name that starts with `=`, `+`, `-` or `@` gets a `'` in front, or
+spreadsheets would run it as a formula.
+
+## Files
+
+**A file is complete or not there.** RustScan writes the files when the port scan
+is over, before it waits for Nmap and other scripts. If you stop the scan before
+that, there is no file. To keep what was found until then, print the results
+instead:
+
+```sh
+rustscan -a 192.0.2.0/28 --output-json - > scan.jsonl
+```
+
+**Files are not replaced.** If a file already exists, RustScan ends with an error
+before the scan. With `--overwrite` it replaces the file, but only when the new
+results are complete.
+
+If a file can't be written, the others still are, and RustScan ends with exit code
+1. While it writes a file, there is a `rustscan-….tmp` next to it. If somebody else
+creates the file during the scan, the results stay there, and RustScan says so.
+
+A scan that finds nothing also writes the files: JSON is empty then, and CSV only
+has its header.
+
+In the config file, the options are called `output_json`, `output_csv`,
+`output_xml` and `overwrite`:
+
+```toml
+output_json = "/home/you/last-scan.jsonl"
+overwrite = true
+```
+
+## Printing instead of saving
+
+With `-` as the file, RustScan prints the results and nothing else. JSON and CSV
+come as soon as a port is found, in that order. XML comes at the end.
+
+```sh
+rustscan -a 192.0.2.0/28 --output-json - | jq -r 'select(.port == 443) | .ip'
+```
+
+Nmap and other scripts don't run then, and warnings go to stderr. You can print one
+format and save the others in the same scan. For lines such as `192.0.2.7:443`, see
+[`--host-port`](pipes.md#ports-out).
+
+## With other options
+
+| Option | With files | With `-` |
+| :--- | :--- | :--- |
+| `--scan-type syn`, `--adaptive`, `--proxy`, `--stop-after`, `--interval` | Works. | Works. |
+| `--udp` | Works. `protocol` is `udp`. | Works. |
+| `--closed` | Works. Closed ports are in the results too. | Works. |
+| `--greppable`, `--host-port` | Works. | Error, because both print. |
+| `--scripts`, `--nse`, arguments after `--` | Works. What the scripts say is not in the files. | Error, because no scripts run. |
+| `--scripts-output json` | Works. That JSON is about hosts and scripts, and did not change. | Error, because both print. |
+| `--tui` | Error, because the interactive mode doesn't write results. | Error. |
+
+If `-` is on the command line and the other option in the config file, or the other
+way round, the command line wins.
+
+The [MCP server](mcp.md) doesn't have these options. It returns its results as JSON
+and never writes files.
+
+## Limits
+
+- If the program that reads the output ends early, as in
+  `rustscan ... --output-csv scan.csv --output-json - | head -1`, RustScan ends too,
+  and doesn't write the file.
+- The files don't say that a scan ended early because of `--stop-after`.
+- Two RustScans that run at the same time need different files.

@@ -87,6 +87,14 @@ impl Targets {
             None => Cow::Owned(vec![ip.to_string()]),
         }
     }
+
+    /// Every host name that was given for `ip`.
+    pub fn names(&self, ip: IpAddr) -> impl Iterator<Item = &str> {
+        let labels = self.labels.get(&ip).into_iter().flatten();
+        labels
+            .map(String::as_str)
+            .filter(|label| label.parse::<IpAddr>().is_err())
+    }
 }
 
 /// The host name in a target, or `None` if it is an address or a CIDR block.

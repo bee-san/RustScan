@@ -1,0 +1,94 @@
+//! Results as comma-separated values, as described in RFC 4180.
+
+use super::{format_time, PortResult};
+use std::borrow::Cow;
+
+type Column = (&'static str, fn(&PortResult) -> String);
+
+/// The columns have the names of the fields in JSON. New ones go to the end,
+/// because some programs count columns.
+const COLUMNS: [Column; 6] = [
+    ("ip", |result| result.ip.to_string()),
+    // No host name has a space in it.
+    ("hostnames", |result| result.hostnames.join(" ")),
+    ("port", |result| result.port.to_string()),
+    ("protocol", |result| result.protocol.name().to_owned()),
+    ("state", |result| result.state.name().to_owned()),
+    ("time", |result| format_time(result.time)),
+];
+
+/// The first line, without the line break.
+pub fn header() -> String {
+    COLUMNS.map(|(name, _)| name).join(",")
+}
+
+/// The line for one result, without the line break.
+pub fn line(result: &PortResult) -> String {
+    COLUMNS.map(|(_, value)| cell(&value(result))).join(",")
+}
+
+/// `text` as a cell, in quotes if it needs them.
+///
+/// Spreadsheets take a cell that starts with one of these characters for a
+/// formula, also inside quotes. With a `'` in front, it stays text.
+fn cell(text: &str) -> String {
+    let is_formula = text.starts_with(['=', '+', '-', '@', '\t', '\r', '＝', '＋', '－', '＠']);
+    let text = if is_formula {
+        Cow::Owned(format!("'{text}"))
+    } else {
+        Cow::Borrowed(text)
+    };
+    if text.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", text.replace('"', "\"\""))
+    } else {
+        text.into_owned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::example;
+    use super::*;
+
+    #[test]
+    fn lines_match_the_header() {
+        assert_eq!(header(), "ip,hostnames,port,protocol,state,time");
+        assert_eq!(
+            line(&example("192.0.2.1", 80, &["a.example", "b.example"])),
+            "192.0.2.1,a.example b.example,80,tcp,open,2026-12-25T21:30:00.123Z"
+        );
+        assert_eq!(
+            line(&example("2001:db8::1", 443, &[])),
+            "2001:db8::1,,443,tcp,open,2026-12-25T21:30:00.123Z"
+        );
+    }
+
+    #[test]
+    fn there_is_a_column_for_every_field() {
+        let json = serde_json::to_value(example("192.0.2.1", 80, &[])).unwrap();
+        let mut fields: Vec<&String> = json.as_object().unwrap().keys().collect();
+        let mut columns = COLUMNS.map(|(name, _)| name);
+        fields.sort();
+        columns.sort_unstable();
+        assert_eq!(fields, columns);
+    }
+
+    #[test]
+    fn cells_are_quoted_and_are_never_formulas() {
+        for (text, expected) in [
+            ("a.example", "a.example"),
+            ("a-b=c", "a-b=c"),
+            ("a,b", "\"a,b\""),
+            ("say \"hi\"", "\"say \"\"hi\"\"\""),
+            ("two\nlines", "\"two\nlines\""),
+            ("=1+2", "'=1+2"),
+            ("+1", "'+1"),
+            ("-1", "'-1"),
+            ("@SUM(A1)", "'@SUM(A1)"),
+            ("\t=1", "'\t=1"),
+            ("=a,\"b\"", "\"'=a,\"\"b\"\"\""),
+        ] {
+            assert_eq!(cell(text), expected);
+        }
+    }
+}

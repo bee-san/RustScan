@@ -181,6 +181,9 @@ printed until then.
 
 ## JSON output
 
+This is for the results of scripts. To save only the ports that RustScan finds, see
+[Saving the results](saving-results.md).
+
 With `--scripts-output json`, RustScan prints one JSON object per line for each
 host with open ports, as soon as its scripts are done. It prints nothing else to
 stdout. Scripts that are skipped because of a broken header are named on stderr.

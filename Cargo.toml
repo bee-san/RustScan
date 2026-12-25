@@ -38,6 +38,8 @@ toml = "1.1.2"
 serde = "1.0.124"
 serde_derive = "1.0.116"
 serde_json = "1.0.139"
+# Formats the times in the results. env_logger already depends on it.
+jiff = { version = "1.0.3", default-features = false, features = ["std"] }
 cidr-utils = "0.7.1"
 itertools = "0.15.0"
 hickory-resolver = { version = "0.24.3", features = ["dns-over-rustls"] }

@@ -63,6 +63,8 @@ pub mod benchmark;
 
 pub mod scripts;
 
+pub mod output;
+
 pub mod address;
 
 pub mod generated {
