@@ -1,0 +1,1 @@
+{"cmd": ["rustscan", "-a", "teapot.lab", "--scripts", "none", "--no-banner"], "cols": 100, "rows": 60, "exit": 0, "seconds": 1.293, "events": [[0.0131, "\u001b[1;34m[~]\u001b[0m File limit higher than batch size. Can increase speed by increasing batch size '-b 8092'.\r\n"], [0.0176, "Open \u001b[35m10.30.0.11:80\u001b[0m\r\n"], [1.2927, "10.30.0.11 -> [80]\r\n"]]}

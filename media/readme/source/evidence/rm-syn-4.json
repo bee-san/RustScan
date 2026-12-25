@@ -1,0 +1,1 @@
+{"cmd": ["rustscan", "-a", "teapot.lab", "--scan-type", "syn", "--scripts", "none", "--no-banner"], "cols": 100, "rows": 60, "exit": 0, "seconds": 0.457, "events": [[0.0379, "Open \u001b[35m10.30.0.11:80\u001b[0m\r\n"], [0.457, "10.30.0.11 -> [80]\r\n"]]}
