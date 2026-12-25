@@ -4,7 +4,7 @@ use clap::parser::ValueSource;
 use clap::{ArgAction, ArgMatches, CommandFactory, FromArgMatches, Parser, ValueEnum};
 use itertools::Itertools;
 use serde_derive::Deserialize;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsString;
 use std::fs;
 use std::num::NonZeroUsize;
@@ -152,6 +152,10 @@ enum PortListConfig {
     Text(String),
     /// `ports = [80, 443]` or `ports = [80, "8000-8090"]`.
     List(Vec<PortListItem>),
+    /// `ports = { 80 = 1, 443 = 1 }` or a `[ports]` table: the format up to
+    /// 2.4.1, kept so existing configuration files still work. Only the keys
+    /// count.
+    Table(BTreeMap<String, serde::de::IgnoredAny>),
 }
 
 #[derive(Deserialize)]
@@ -175,6 +179,14 @@ where
                 PortListItem::Text(text) => text,
             })
             .join(","),
+        PortListConfig::Table(table) if table.is_empty() => return Ok(Some(Vec::new())),
+        PortListConfig::Table(table) => {
+            let mut ports =
+                parse_ports(&table.keys().join(",")).map_err(serde::de::Error::custom)?;
+            // The keys are text, so they are not in the order of the ports.
+            ports.sort_unstable();
+            return Ok(Some(ports));
+        }
     };
 
     parse_ports(&text)
@@ -1445,6 +1457,24 @@ mod tests {
         let config: Config = toml::from_str("exclude_ports = []").unwrap();
         assert_eq!(config.exclude_ports, Some(vec![]));
         assert_eq!(config.ports, None);
+    }
+
+    #[test]
+    fn config_ports_accept_the_table_of_older_versions() {
+        for config in [
+            "ports = { 443 = 1, 80 = 1, 8080 = 1 }",
+            "[ports]\n8080 = 8080\n80 = 80\n443 = 443",
+        ] {
+            let config: Config = toml::from_str(config).unwrap();
+            assert_eq!(config.ports, Some(vec![80, 443, 8_080]));
+        }
+        assert!(toml::from_str::<Config>("ports = { http = 80 }").is_err());
+    }
+
+    #[test]
+    fn example_config_has_the_top_ports() {
+        let config: Config = toml::from_str(include_str!("../config.toml")).unwrap();
+        assert_eq!(config.ports.map(|ports| ports.len()), Some(1_000));
     }
 
     #[test]

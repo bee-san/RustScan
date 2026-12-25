@@ -4,10 +4,12 @@ use std::fs::{self, File};
 use std::env;
 use std::io::{BufReader, Read};
 use std::path::PathBuf;
-use std::process::Command;
 
 // Reads in a file with payloads based on port
 pub fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=nmap-payloads");
+
     let mut file_path = env::current_dir().expect("cant find curr dir");
     file_path.push("./nmap-payloads");
 
@@ -57,13 +59,14 @@ pub fn main() {
     generate_code(map);
 }
 
-/// Generates a file called Generated.rs and calls cargo fmt from the command line
+/// Generates `generated.rs` in Cargo's `OUT_DIR`, which `src/lib.rs` includes
 ///
 /// # Arguments
 ///
 /// * `port_payload_map` - A BTreeMap mapping port numbers to payload data
 fn generate_code(port_payload_map: BTreeMap<Vec<u16>, Vec<u8>>) {
-    let dest_path = PathBuf::from("src/generated.rs");
+    let out_dir = env::var_os("OUT_DIR").expect("Cargo sets OUT_DIR");
+    let dest_path = PathBuf::from(out_dir).join("generated.rs");
 
     let mut generated_code = String::new();
     generated_code.push_str("use std::collections::BTreeMap;\n");
@@ -103,13 +106,6 @@ fn generate_code(port_payload_map: BTreeMap<Vec<u16>, Vec<u8>>) {
     generated_code.push_str("}\n");
 
     fs::write(dest_path, generated_code).unwrap();
-
-    // format the generated code
-    Command::new("cargo")
-        .arg("fmt")
-        .arg("--all")
-        .output()
-        .expect("Failed to execute cargo fmt");
 }
 
 /// Creates a BTreeMap of line numbers mapped to a Vec<u16> of ports

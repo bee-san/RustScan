@@ -1,6 +1,6 @@
 [package]
 name = "rustscan"
-version = "2.4.1"
+version = "3.0.0"
 authors = ["Autumn <autumn@skerritt.blog>"]
 edition = "2018"
 description = "Faster Nmap Scanning with Rust"
@@ -12,7 +12,10 @@ readme = "README.md"
 exclude = [
     ".github/*",
     "pictures/*",
-    "rustscan-debbuilder/*",
+    "docs/proposals/*",
+    "docs/*-benchmark*",
+    "/.*",
+    "release.sh",
 ]
 
 [dependencies]
@@ -87,6 +90,12 @@ vt100 = "0.18"
 [package.metadata.deb]
 depends = "$auto, nmap"
 section = "rust"
+# Without this list, cargo-deb also looks for `rustscan-mcp`, which a normal
+# build does not make.
+assets = [
+    ["target/release/rustscan", "usr/bin/", "755"],
+    ["README.md", "usr/share/doc/rustscan/README", "644"],
+]
 
 [profile.release]
 lto = true

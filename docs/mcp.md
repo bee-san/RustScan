@@ -10,11 +10,12 @@ It is not part of the normal build, because it makes RustScan bigger. Build it w
 `mcp`:
 
 ```sh
-cargo build --release --features mcp
+cargo install rustscan --features mcp
 ```
 
-This builds `target/release/rustscan-mcp` next to `rustscan`. Put it on your `PATH`, or give its
-full path in the client configuration.
+This installs `rustscan-mcp` next to `rustscan`, in `~/.cargo/bin`. In a clone of the repository,
+`cargo build --release --features mcp` builds both in `target/release`. If the folder is not on
+your `PATH`, give the full path in the client configuration.
 
 ## Adding it to a client
 
@@ -154,7 +155,7 @@ Lists the scripts the scripting engine knows, without running any:
 ```json
 {
   "name": "rustscan",
-  "version": "2.4.1"
+  "version": "3.0.0"
 }
 ```
 
