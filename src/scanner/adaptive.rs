@@ -2,7 +2,10 @@
 
 use super::errors::{diagnostic_error, is_descriptor_exhaustion, TOO_MANY_FILES};
 use super::timing::{Probe, Timing};
-use super::{shutdown_both, timed_out, PortStatus, ScanResults, Scanner, WORK_PER_TURN};
+use super::{
+    refuse_own_connection, shutdown_both, timed_out, PortStatus, ScanResults, Scanner,
+    WORK_PER_TURN,
+};
 
 use futures::stream::{FuturesUnordered, StreamExt};
 use log::debug;
@@ -169,7 +172,7 @@ async fn attempt(port: Port, timing: &Mutex<Timing>) -> Attempt {
             break Err(timed_out());
         };
         if let Ok(result) = timeout_at(started + check, connect.as_mut()).await {
-            break result;
+            break result.and_then(refuse_own_connection);
         }
     };
     let elapsed = started.elapsed();

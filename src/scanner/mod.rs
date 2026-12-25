@@ -705,6 +705,7 @@ impl Scanner {
         timeout(self.timeout, connect)
             .await
             .unwrap_or_else(|_elapsed| Err(timed_out()))
+            .and_then(refuse_own_connection)
     }
 
     /// Binds a non-blocking UDP socket on the unspecified address of the
@@ -751,6 +752,12 @@ impl Scanner {
         let mut buf = [0u8; 1024];
 
         udp_socket.connect(socket)?;
+        // The system can give the probe the scanned port of this computer as
+        // its own port, if nothing else uses it. The probe then answers itself.
+        let is_own_port = matches!(
+            (udp_socket.local_addr(), udp_socket.peer_addr()),
+            (Ok(own), Ok(peer)) if own == peer
+        );
 
         // Send the probe and try the first receive straight away, as
         // async-std did. Tokio's readiness-based I/O would first wait for the
@@ -787,6 +794,7 @@ impl Scanner {
         };
 
         match received {
+            Ok(_) if is_own_port => Err(io::ErrorKind::ConnectionRefused.into()),
             Ok(size) => {
                 debug!("Received {size} bytes");
                 self.fmt_ports(socket);
@@ -817,6 +825,19 @@ impl Scanner {
                 println_safe(format_args!("Closed {}", socket.to_string().red()));
             }
         }
+    }
+}
+
+/// Reports a connection that reached itself as refused.
+///
+/// In a scan of this computer, the system can give a connection the scanned
+/// port as its own port, which it only does if nothing listens there. The
+/// connection then reaches itself and looks like an open port.
+fn refuse_own_connection(stream: TcpStream) -> io::Result<TcpStream> {
+    match (stream.local_addr(), stream.peer_addr()) {
+        (Ok(own), Ok(peer)) if own == peer => Err(io::ErrorKind::ConnectionRefused.into()),
+        // An error here means that the other side has closed the connection.
+        _ => Ok(stream),
     }
 }
 
@@ -1068,6 +1089,25 @@ mod tests {
 
             assert!(runtime.block_on(scanner.run_with_status()).is_empty());
         }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn connections_to_themselves_are_refused() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .build()
+            .unwrap();
+        let result = runtime.block_on(async {
+            let socket = tokio::net::TcpSocket::new_v4()?;
+            socket.bind((Ipv4Addr::LOCALHOST, 0).into())?;
+            let own_address = socket.local_addr()?;
+            // Nothing listens there, but this connects.
+            let stream = socket.connect(own_address).await?;
+            assert_eq!(stream.peer_addr()?, own_address);
+            refuse_own_connection(stream)
+        });
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::ConnectionRefused);
     }
 
     #[test]

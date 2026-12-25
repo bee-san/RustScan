@@ -185,7 +185,7 @@ In the config file, write `range = "1-22,661-669,8888"`. `ports` (the list used 
 `rustscan-mcp` is a [Model Context Protocol](https://modelcontextprotocol.io) server, so an AI assistant can run RustScan for you. It is not part of the normal build. Build it with the feature `mcp`:
 
 ```sh
-cargo build --release --features mcp
+cargo install rustscan --features mcp
 ```
 
 Then add it to your MCP client's configuration:
