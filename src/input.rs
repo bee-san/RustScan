@@ -364,7 +364,8 @@ pub struct Opts {
     pub scripts_parallel: u16,
 
     /// Stop a script after this many seconds, unless it sets its own
-    /// `timeout`. 0 means no limit.
+    /// `timeout`. For Nmap, this is the limit for each NSE script, and Nmap
+    /// itself is stopped 30 seconds later. 0 means no limit.
     #[arg(long, value_name = "SECONDS", default_value = "0")]
     pub scripts_timeout: u64,
 

@@ -170,8 +170,11 @@ goes on with the next hosts.
 ## Time limits
 
 There is no time limit unless you set one. `--scripts-timeout SECONDS` sets it
-for all scripts, including Nmap. A `timeout` in the header of a script goes
-before that.
+for all scripts. A `timeout` in the header of a script goes before that.
+
+For the default Nmap call and `--nse`, it is the limit for each of Nmap's own
+scripts, and not for Nmap as a whole. See
+[Nmap's NSE scripts](nse.md#scripts-that-take-too-long).
 
 RustScan stops the script and the programs it started, and keeps what was
 printed until then.

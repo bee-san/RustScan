@@ -34,8 +34,8 @@ runs your [custom scripts](scripting.md) first and then the NSE scripts.
 To run them as well as others, name both: `--nse 'default or vuln'`.
 
 As with other scripts, Nmap starts on a host as soon as its ports are scanned.
-`--scripts-parallel` sets on how many hosts at a time, `--scripts-timeout` stops
-it after some seconds, and everything after `--` is added to the Nmap command.
+`--scripts-parallel` sets on how many hosts at a time, and everything after `--`
+is added to the Nmap command.
 
 ## Choosing scripts
 
@@ -75,8 +75,20 @@ Many scripts in `vuln`, and all of those in `intrusive`, `dos`, `exploit` and
 NSE scripts unless you ask for them, and warns you if you select any of these.
 Add `and safe` to leave them out, for example `--nse 'vuln and safe'`.
 
+### Scripts that take too long
+
+With `--scripts-timeout 60`, Nmap stops each NSE script that runs for more than
+about 60 seconds on a host or port, and still shows what the others found. It
+does not say which ones it stopped, unless you add `-- -d`. This is Nmap's
+`--script-timeout`, so it needs Nmap 7.30 or newer.
+
+If Nmap itself is not done 30 seconds after that limit, 90 in this example,
+RustScan stops it. The results for that host can then be missing. Use a higher
+limit if you add `-- -sV` and a host has many open ports.
+
 ## If a script shows nothing
 
+- It may have been [stopped](#scripts-that-take-too-long) by `--scripts-timeout`.
 - Most scripts only run on the ports their service usually has. Add `-- -sV` to
   let Nmap find out what is listening on the others.
 - A `+` in front of a name runs the script on every open port:

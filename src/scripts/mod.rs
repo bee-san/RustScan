@@ -71,6 +71,10 @@ call_format = "nmap -vvv -p {{port}} -{{ipversion}} {{ip}}"
 const WINDOWS_PATH_HINT: &str =
     ". Write Windows paths in single quotes: directory = 'C:\\Users\\you\\scripts'";
 
+/// How many seconds longer than its scripts Nmap may run: it also has to start,
+/// check the ports and, with `-sV`, the services.
+const NMAP_EXTRA_TIME: u64 = 30;
+
 const GUIDE: &str = "https://github.com/bee-san/RustScan/blob/master/docs/scripting.md";
 
 /// A scanned host for the scripts to run on.
@@ -131,6 +135,9 @@ pub fn init_scripts(opts: &Opts) -> Result<SelectedScripts> {
     let extra = opts.command.join(" ");
     command::check_placeholders(&extra)?;
     for script in &mut selected.scripts {
+        if script.is_nmap_call() {
+            limit_nmap_scripts(script, opts.scripts_timeout);
+        }
         let name = script.name();
         let wants_xml = script.is_nmap_call() && opts.scripts_output == ScriptsOutput::Json;
         let Some(call_format) = &mut script.call_format else {
@@ -159,6 +166,16 @@ pub fn init_scripts(opts: &Opts) -> Result<SelectedScripts> {
 
     debug!("Selected {selected:?}");
     Ok(selected)
+}
+
+/// Lets Nmap stop those of its scripts that run for more than `seconds`, so
+/// that the results of the others are not lost. Nmap itself is only stopped if
+/// it takes much longer than that. 0 means no limit.
+fn limit_nmap_scripts(call: &mut ScriptFile, seconds: u64) {
+    if let (Some(call_format), 1..) = (&mut call.call_format, seconds) {
+        let _ = write!(call_format, " --script-timeout {seconds}s");
+        call.timeout = Some(seconds.saturating_add(NMAP_EXTRA_TIME));
+    }
 }
 
 fn default_script() -> ScriptFile {
@@ -623,6 +640,23 @@ mod tests {
         let script = default_script();
         assert_eq!(script.name(), "nmap");
         assert!(command::check_placeholders(&script.call_format.unwrap()).is_ok());
+    }
+
+    #[test]
+    fn nmap_gets_more_time_than_its_scripts() {
+        let limited = |seconds| {
+            let mut call = default_script();
+            limit_nmap_scripts(&mut call, seconds);
+            (call.call_format.unwrap(), call.timeout)
+        };
+        let call = default_script().call_format.unwrap();
+
+        assert_eq!(limited(0), (call.clone(), None));
+        assert_eq!(
+            limited(5),
+            (format!("{call} --script-timeout 5s"), Some(35))
+        );
+        assert_eq!(limited(u64::MAX).1, Some(u64::MAX));
     }
 
     #[test]
