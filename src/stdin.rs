@@ -1,6 +1,6 @@
 //! Reads the targets that are piped into RustScan.
 
-use std::io::{self, stdin, BufRead, BufReader, IsTerminal, Read};
+use std::io::{self, stdin, IsTerminal, Read};
 use std::sync::mpsc::{channel, RecvTimeoutError};
 use std::thread;
 use std::time::Duration;
@@ -70,23 +70,23 @@ pub fn read() -> Result<String, String> {
 ///
 /// Returns an error if stdin can't be read, or if nothing arrives.
 pub fn read_if_used() -> Result<String, String> {
-    // The thread needs a reader of its own, because the lock can't be sent.
-    read_with_limits(BufReader::new(stdin()), NOTICE_AFTER, GIVE_UP_AFTER)
+    read_with_limits(stdin(), NOTICE_AFTER, GIVE_UP_AFTER)
 }
 
 fn read_with_limits(
-    mut input: impl BufRead + Send + 'static,
+    mut input: impl Read + Send + 'static,
     notice_after: Duration,
     give_up_after: Duration,
 ) -> Result<String, String> {
     let (sender, receiver) = channel();
     // If nothing arrives, this thread waits until the program ends.
     thread::spawn(move || {
+        let mut first = [0; 4096];
         // Returns as soon as there is something, or at the end. An error comes
-        // back when reading.
-        let _ = input.fill_buf();
+        // back when reading the rest.
+        let size = input.read(&mut first).unwrap_or(0);
         let _ = sender.send(None);
-        let _ = sender.send(Some(read_all(input)));
+        let _ = sender.send(Some(read_all(first[..size].chain(input))));
     });
 
     let mut first = receiver.recv_timeout(notice_after);
@@ -136,7 +136,7 @@ mod tests {
 
     #[test]
     fn everything_is_read() {
-        let input = BufReader::with_capacity(4, &b"192.0.2.1\n\xff\nexample.com"[..]);
+        let input = &b"192.0.2.1\n\xff\nexample.com"[..];
         assert_eq!(
             read_with_limits(input, LONG, LONG).unwrap(),
             "192.0.2.1\n\u{fffd}\nexample.com"
@@ -146,11 +146,11 @@ mod tests {
 
     #[test]
     fn a_pipe_that_nobody_uses_is_given_up() {
-        let quiet = BufReader::new(Quiet(LONG));
+        let quiet = Quiet(LONG);
         let error = read_with_limits(quiet, SHORT, SHORT * 2).unwrap_err();
         assert!(error.contains("no targets arrived"), "{}", error);
 
-        let slow = BufReader::new(Quiet(SHORT * 5));
+        let slow = Quiet(SHORT * 5);
         assert_eq!(read_with_limits(slow, SHORT, LONG).unwrap(), "");
     }
 }
