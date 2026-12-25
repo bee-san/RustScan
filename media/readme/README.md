@@ -6,7 +6,7 @@ The README on `master` shows these through jsDelivr, pinned to a commit of this 
 | --- | --- |
 | `rustscan-hero.gif`, `.mp4` | What RustScan does, 34 seconds. The MP4 has music. |
 | `rustscan-nse.gif`, `.mp4` | Nmap's scripts with `--nse`, 15 seconds |
-| `rustscan-tui.gif`, `.mp4` | The interactive mode, 11 seconds |
+| `rustscan-tui.gif`, `.mp4` | The interactive mode, 11 seconds, with a `-phone` GIF |
 | `scripts.png`, `adaptive.png` | Stills, each with a `-phone` version |
 
 Every command, port, answer and time on screen comes from the recordings in `source/evidence`, made with RustScan 3.0.0 on throwaway containers. [How it was measured](https://github.com/bee-san/RustScan/blob/master/docs/speed.md#the-numbers-in-the-readme).

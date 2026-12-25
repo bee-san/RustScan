@@ -100,14 +100,17 @@ p.scene('r', d2, ground('r', RUST, '#ff8a3d', 'left:-260px;top:-300px;width:1100
 p.write()
 
 # ================= --tui =================
-p = Project('tui'); CW, CH = 20.4, 37.5; fs, cols, rows, txt = tui('rm-tui', CW, CH, 34, 'f'); d = 11.0; R0 = .3; at = lambda x: max(.001, x - R0)
-KEYS = [(1.2, '↓'), (2.2, 's'), (3.2, '↓'), (4.2, '↵')]; assert '418 "I\'m a teapot"' in txt[-1]; r418 = next(i for i, l in enumerate(txt[-1].split('\n')) if '418' in l); c418 = txt[-1].split('\n')[r418].index('418'); T418 = next(x for (x, _), z in zip(fs, txt) if '418' in z)
-print(txt[-1]); X0, Y0 = (1920 - cols * CW) / 2, 48
-arrow = {'↓': '<path d="M30 6V50M12 33L30 52L48 33"', '↵': '<path d="M50 10V34H12M27 18L11 34L27 50"'}
-keys = ''.join(f'<div id="k{i}" class="a" style="left:1700px;top:850px;width:130px;height:130px;border-radius:28px;background:{PEACH};border:9px solid {INK};box-shadow:0 14px 0 {INK};text-align:center;opacity:0">' + (f'<span class="m" style="font-size:74px;line-height:102px">s</span>' if c == 's' else f'<svg viewBox="0 0 60 60" width="70" height="70" style="margin-top:20px">{arrow[c]} fill="none" stroke="{INK}" stroke-width="9"/></svg>') + '</div>' for i, (_, c) in enumerate(KEYS))
-p.scene('t', d, ground('t', CYAN, '#39cdff', 'left:500px;top:-300px;width:1100px;height:1670px') + f'<div class="plate" style="left:{X0 - 34:.0f}px;top:{Y0 - 24:.0f}px;width:{cols * CW + 68:.0f}px;height:{rows * CH + 48:.0f}px;border-radius:26px"><svg viewBox="0 0 {cols * CW:.1f} {rows * CH}" style="position:absolute;left:34px;top:24px;width:{cols * CW:.1f}px;height:{rows * CH}px;font-family:JBM;font-size:34px;white-space:pre"><rect id="hl" x="{(c418 - .4) * CW:.1f}" y="{r418 * CH - 2:.1f}" width="{18.8 * CW:.1f}" height="{CH + 4}" rx="8" fill="#a83c06" style="opacity:0"/>' + ''.join(f'<g id="f{i}" style="opacity:{0 if i else 1}">{s}</g>' for i, (_, s) in enumerate(fs)) + f'</svg></div>\n{keys}\n',
-        ''.join(f"show('#f{i}',{at(fs[i][0]):.3f});hide('#f{i - 1}',{at(fs[i][0]):.3f});" for i in range(1, len(fs))) + ''.join(f"tl.fromTo('#k{i}',{{opacity:0,y:-26}},{{opacity:1,y:0,duration:.1}},{at(k) - .1:.3f});tl.to('#k{i}',{{opacity:0,duration:.12}},{at(k) + .5:.3f});" for i, (k, _) in enumerate(KEYS)) + f"tl.to('#hl',{{opacity:1,duration:.15}},{at(T418) + .5:.3f});")
-p.write()
+def interactive(name, W, H, src, CW, CH, FS, KEYS, R0, kx, ky):
+  p = Project(name, W, H); fs, cols, rows, txt = tui(src, CW, CH, FS, 'f'); d = 11.0; at = lambda x: max(.001, x - R0)
+  assert '418 "I\'m a teapot"' in txt[-1]; r418 = next(i for i, l in enumerate(txt[-1].split('\n')) if '418' in l); c418 = txt[-1].split('\n')[r418].index('418'); T418 = next(x for (x, _), z in zip(fs, txt) if '418' in z)
+  X0, Y0 = (W - cols * CW) / 2, 48
+  arrow = {'↓': '<path d="M30 6V50M12 33L30 52L48 33"', '↵': '<path d="M50 10V34H12M27 18L11 34L27 50"'}
+  keys = ''.join(f'<div id="k{i}" class="a" style="left:{kx}px;top:{ky}px;width:130px;height:130px;border-radius:28px;background:{PEACH};border:9px solid {INK};box-shadow:0 14px 0 {INK};text-align:center;opacity:0">' + (f'<span class="m" style="font-size:74px;line-height:102px">s</span>' if c == 's' else f'<svg viewBox="0 0 60 60" width="70" height="70" style="margin-top:20px">{arrow[c]} fill="none" stroke="{INK}" stroke-width="9"/></svg>') + '</div>' for i, (_, c) in enumerate(KEYS))
+  p.scene('t', d, ground('t', CYAN, '#39cdff', 'left:500px;top:-300px;width:1100px;height:1670px') + f'<div class="plate" style="left:{X0 - 34:.0f}px;top:{Y0 - 24:.0f}px;width:{cols * CW + 68:.0f}px;height:{rows * CH + 48:.0f}px;border-radius:26px"><svg viewBox="0 0 {cols * CW:.1f} {rows * CH}" style="position:absolute;left:34px;top:24px;width:{cols * CW:.1f}px;height:{rows * CH}px;font-family:JBM;font-size:{FS}px;white-space:pre"><rect id="hl" x="{(c418 - .4) * CW:.1f}" y="{r418 * CH - 2:.1f}" width="{18.8 * CW:.1f}" height="{CH + 4}" rx="8" fill="#a83c06" style="opacity:0"/>' + ''.join(f'<g id="f{i}" style="opacity:{0 if i else 1}">{s}</g>' for i, (_, s) in enumerate(fs)) + f'</svg></div>\n{keys}\n',
+          ''.join(f"show('#f{i}',{at(fs[i][0]):.3f});hide('#f{i - 1}',{at(fs[i][0]):.3f});" for i in range(1, len(fs))) + ''.join(f"tl.fromTo('#k{i}',{{opacity:0,y:-26}},{{opacity:1,y:0,duration:.1}},{at(k) - .1:.3f});tl.to('#k{i}',{{opacity:0,duration:.12}},{at(k) + .5:.3f});" for i, (k, _) in enumerate(KEYS)) + f"tl.to('#hl',{{opacity:1,duration:.15}},{at(T418) + .5:.3f});")
+  p.write()
+interactive('tui', 1920, 1080, 'rm-tui', 20.4, 37.5, 34, [(1.2, '↓'), (2.2, 's'), (3.2, '↓'), (4.2, '↵')], .3, 1700, 850)
+interactive('tui-phone', 1080, 1060, 'film-tui', 20.4, 43, 34, [(1.0, '↓'), (1.8, 's'), (2.5, '↓'), (3.2, '↵')], .1, 900, 880)
 
 # ================= stills =================
 def scripts(name, W, H, phone):
