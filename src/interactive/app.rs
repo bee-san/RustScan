@@ -730,11 +730,9 @@ pub mod tests {
 
         let now = Instant::now();
         let ips: Vec<IpAddr> = (1..=hosts).map(ip).collect();
-        let targets = Targets {
-            hostnames: HashMap::from([(ip(1), "example.com".to_owned())]),
-            ips,
-            warnings: Vec::new(),
-        };
+        let mut targets = Targets::default();
+        targets.hostnames = HashMap::from([(ip(1), "example.com".to_owned())]);
+        targets.ips = ips;
         app.on_event(Event::Targets(targets), now);
         let started = ScanEvent::Started { ports_per_host: 4 };
         app.on_event(Event::Scan(started), now);

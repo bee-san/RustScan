@@ -47,7 +47,7 @@ Arguments:
 
 | Argument | Default | What it does |
 | :--- | :--- | :--- |
-| `hosts` | (required) | IP addresses, CIDR blocks or host names, as a list or one comma-separated string. |
+| `hosts` | (required) | IP addresses, CIDR blocks or host names, as a list or one comma-separated string. Not `-`, because stdin is for MCP. |
 | `ports` | `1-1000` | Ports to scan, as comma-separated ports or start-end ranges, such as `80,443,8000-8090`. |
 | `batch_size` | `4500` | How many ports to scan at a time. Lowered to fit the open-file limit of the system. |
 | `timeout_ms` | `1500` | Milliseconds to wait for each port before calling it closed. |

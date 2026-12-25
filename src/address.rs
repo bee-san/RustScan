@@ -1,6 +1,7 @@
 //! Provides functions to parse input IP addresses, CIDRs or files.
+use std::borrow::Cow;
 use std::cell::LazyCell;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{prelude::*, BufReader};
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
@@ -17,6 +18,10 @@ use log::debug;
 use crate::input::Opts;
 use crate::warning;
 
+/// The target that stands for the lines of stdin, see
+/// [`parse_targets_with_stdin`].
+pub const STDIN_TARGET: &str = "-";
+
 /// The addresses to scan.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Targets {
@@ -27,6 +32,10 @@ pub struct Targets {
     pub hostnames: HashMap<IpAddr, String>,
     /// Why some of the targets were left out.
     pub warnings: Vec<String>,
+    /// See [`Targets::labels`]. Only has the addresses of host names.
+    labels: HashMap<IpAddr, Vec<String>>,
+    /// Which of the `ips` came from host names. Only used while they are added.
+    from_names: HashSet<usize>,
 }
 
 impl Targets {
@@ -39,8 +48,71 @@ impl Targets {
                     .or_insert_with(|| source.to_owned());
             }
         }
+        if let Some(name) = host_name(source) {
+            for ip in &ips {
+                let labels = self.labels.entry(*ip).or_default();
+                if !labels.iter().any(|label| label == name) {
+                    labels.push(name.to_owned());
+                }
+            }
+            self.from_names
+                .extend(self.ips.len()..self.ips.len() + ips.len());
+        }
         self.ips.extend(ips);
     }
+
+    /// Adds the address itself to the labels of a host name's address, if the
+    /// user gave both. Call this before anything is removed from `ips`.
+    fn label_addresses(&mut self) {
+        if !self.labels.is_empty() {
+            for (i, ip) in self.ips.iter().enumerate() {
+                let Some(labels) = self.labels.get_mut(ip) else {
+                    continue;
+                };
+                let address = ip.to_string();
+                if !self.from_names.contains(&i) && labels[0] != address {
+                    labels.insert(0, address);
+                }
+            }
+        }
+        self.from_names = HashSet::new();
+    }
+
+    /// What the user called `ip`: every host name that was given for it. The
+    /// address itself comes first if it was given as well, alone or in a CIDR
+    /// block, and is the only label if there was no name.
+    pub fn labels(&self, ip: IpAddr) -> Cow<'_, [String]> {
+        match self.labels.get(&ip) {
+            Some(labels) => Cow::Borrowed(labels),
+            None => Cow::Owned(vec![ip.to_string()]),
+        }
+    }
+}
+
+/// The host name in a target, or `None` if it is an address or a CIDR block.
+///
+/// A target can also have a port, which is ignored, and an IPv6 address can be
+/// in brackets.
+fn host_name(source: &str) -> Option<&str> {
+    let is_address = |text: &str| IpAddr::from_str(text).is_ok() || IpInet::from_str(text).is_ok();
+    if is_address(source) {
+        return None;
+    }
+    let host = match source.rsplit_once(':') {
+        Some((host, port)) if port.parse::<u16>().is_ok() => host,
+        _ => source,
+    };
+    let bare = host.strip_prefix('[').and_then(|h| h.strip_suffix(']'));
+    (!is_address(bare.unwrap_or(host))).then_some(host)
+}
+
+/// The target in a line of stdin, without spaces and comments. `None` if there
+/// is nothing else in it.
+fn target_in_line(line: &str) -> Option<&str> {
+    // Programs on Windows like to start a text with a byte order mark.
+    let line = line.trim_start_matches('\u{feff}');
+    let target = line.split('#').next().unwrap_or_default().trim();
+    (!target.is_empty()).then_some(target)
 }
 
 /// Parses the string(s) into IP addresses.
@@ -71,15 +143,27 @@ pub fn parse_addresses(input: &Opts) -> Vec<IpAddr> {
 
 /// Like [`parse_addresses`], but keeps the host names. It blocks as well.
 pub fn parse_targets(input: &Opts) -> Targets {
-    let targets = parse_targets_with_resolver(input, || get_resolver(&input.resolver));
+    let targets = parse_targets_with_stdin(input, None);
     for message in &targets.warnings {
         warning!(message, input.greppable, input.accessible);
     }
     targets
 }
 
+/// Like [`parse_targets`], but `-` ([`STDIN_TARGET`]) stands for the lines of
+/// `stdin`. Each has an IP address, a CIDR block or a host name; empty lines
+/// and comments, which start with `#`, are skipped. The warnings are only
+/// returned, not printed.
+///
+/// This does not read stdin by itself, and neither does any other function
+/// here. If `stdin` is `None`, `-` is a target like any other.
+pub fn parse_targets_with_stdin(input: &Opts, stdin: Option<&str>) -> Targets {
+    parse_targets_with_resolver(input, stdin, || get_resolver(&input.resolver))
+}
+
 fn parse_targets_with_resolver(
     input: &Opts,
+    stdin: Option<&str>,
     create_resolver: impl FnOnce() -> Resolver,
 ) -> Targets {
     let mut targets = Targets::default();
@@ -91,6 +175,11 @@ fn parse_targets_with_resolver(
     let resolver = || &*backup_resolver;
 
     for address in &input.addresses {
+        if let (STDIN_TARGET, Some(lines)) = (address.as_str(), stdin) {
+            add_targets_from_stdin(lines, &resolver, &mut targets);
+            continue;
+        }
+
         let parsed_ips = parse_address_with_resolver(address, &resolver);
         if !parsed_ips.is_empty() {
             targets.add(address, parsed_ips);
@@ -104,11 +193,7 @@ fn parse_targets_with_resolver(
         // A block too wide to expand is valid notation, not a missing host, so
         // name the real reason it was skipped.
         if let Ok(net_addr) = IpInet::from_str(address) {
-            targets.warnings.push(format!(
-                "Host {address:?} spans {} addresses, more than the \
-                 {MAX_CIDR_ADDRESSES} RustScan expands; split the block up.",
-                cidr_size(&net_addr)
-            ));
+            targets.warnings.push(too_wide_warning(address, &net_addr));
 
             continue;
         }
@@ -125,6 +210,8 @@ fn parse_targets_with_resolver(
 
     let excluded_cidrs = parse_excluded_networks_with_resolver(&input.exclude_addresses, &resolver);
 
+    targets.label_addresses();
+
     // Remove duplicated/excluded IPs.
     let mut seen = BTreeSet::new();
     targets
@@ -132,6 +219,41 @@ fn parse_targets_with_resolver(
         .retain(|ip| seen.insert(*ip) && !excluded_cidrs.iter().any(|cidr| cidr.contains(ip)));
 
     targets
+}
+
+/// Why a CIDR block with too many addresses is left out.
+fn too_wide_warning(address: &str, net_addr: &IpInet) -> String {
+    format!(
+        "Host {address:?} spans {} addresses, more than the \
+         {MAX_CIDR_ADDRESSES} RustScan expands; split the block up.",
+        cidr_size(net_addr)
+    )
+}
+
+/// Adds the targets in the lines of stdin, and a warning for every line that
+/// can't be scanned.
+fn add_targets_from_stdin<'a>(
+    lines: &str,
+    resolver: &impl Fn() -> &'a Resolver,
+    targets: &mut Targets,
+) {
+    let mut is_empty = true;
+    for target in lines.lines().filter_map(target_in_line) {
+        is_empty = false;
+        let ips = parse_address_with_resolver(target, resolver);
+        if !ips.is_empty() {
+            targets.add(target, ips);
+        } else if let Ok(net_addr) = IpInet::from_str(target) {
+            targets.warnings.push(too_wide_warning(target, &net_addr));
+        } else {
+            let message = format!("Host {target:?} from stdin could not be resolved.");
+            targets.warnings.push(message);
+        }
+    }
+    if is_empty {
+        let message = "There are no targets on stdin.".to_owned();
+        targets.warnings.push(message);
+    }
 }
 
 /// Given a string, parse it as a host, IP address, or CIDR.
@@ -377,7 +499,10 @@ fn read_targets_from_file<'a>(
 
 #[cfg(test)]
 mod tests {
-    use super::{cidr_size, parse_addresses, parse_targets_with_resolver, Opts, Targets};
+    use super::{
+        cidr_size, host_name, parse_addresses, parse_targets_with_resolver,
+        parse_targets_with_stdin, Opts, Targets,
+    };
     use hickory_resolver::Resolver;
     use std::net::{IpAddr, Ipv4Addr};
 
@@ -385,7 +510,90 @@ mod tests {
         input: &Opts,
         create_resolver: impl FnOnce() -> Resolver,
     ) -> Vec<IpAddr> {
-        parse_targets_with_resolver(input, create_resolver).ips
+        parse_targets_with_resolver(input, None, create_resolver).ips
+    }
+
+    fn ip(text: &str) -> IpAddr {
+        text.parse().unwrap()
+    }
+
+    #[test]
+    fn stdin_has_a_target_in_each_line() {
+        let opts = Opts {
+            addresses: vec!["192.0.2.9".to_owned(), "-".to_owned()],
+            exclude_addresses: Some(vec!["192.0.2.2".to_owned()]),
+            ..Default::default()
+        };
+        let lines = "\u{feff}192.0.2.1\r\n\n  # a comment\n\t2001:db8::1 # a router \n\
+                     192.0.2.0/30\n192.0.2.1\n10.0.0.0/0\n192.0.2.8";
+        let targets = parse_targets_with_resolver(&opts, Some(lines), || {
+            panic!("addresses and comments must not be looked up")
+        });
+
+        let expected = [
+            "192.0.2.9",
+            "192.0.2.1",
+            "2001:db8::1",
+            "192.0.2.0",
+            "192.0.2.3",
+            "192.0.2.8",
+        ];
+        assert_eq!(targets.ips, expected.map(ip));
+        assert_eq!(targets.warnings.len(), 1, "{:?}", targets.warnings);
+        assert!(targets.warnings[0].contains("10.0.0.0/0"));
+    }
+
+    #[test]
+    fn stdin_without_targets_is_a_warning() {
+        let opts = Opts {
+            addresses: vec!["-".to_owned()],
+            ..Default::default()
+        };
+        for lines in ["", "\n", "# nothing\r\n  \n"] {
+            let targets = parse_targets_with_stdin(&opts, Some(lines));
+            assert!(targets.ips.is_empty());
+            assert_eq!(targets.warnings, ["There are no targets on stdin."]);
+        }
+    }
+
+    #[test]
+    fn labels_are_what_the_user_wrote() {
+        let mut targets = Targets::default();
+        targets.add("192.0.2.1", vec![ip("192.0.2.1")]);
+        targets.add("a.example", vec![ip("192.0.2.1")]);
+        targets.add("b.example", vec![ip("192.0.2.2")]);
+        targets.add("B.example:80", vec![ip("192.0.2.2")]);
+        targets.add("b.example", vec![ip("192.0.2.2")]);
+        targets.add("[2001:db8::1]:80", vec![ip("2001:db8::1")]);
+        targets.add("c.example", vec![ip("192.0.2.5")]);
+        targets.add("192.0.2.4/31", vec![ip("192.0.2.4"), ip("192.0.2.5")]);
+        targets.label_addresses();
+
+        for (address, labels) in [
+            ("192.0.2.1", &["192.0.2.1", "a.example"][..]),
+            ("192.0.2.2", &["b.example", "B.example"]),
+            ("2001:db8::1", &["2001:db8::1"]),
+            ("192.0.2.4", &["192.0.2.4"]),
+            ("192.0.2.5", &["192.0.2.5", "c.example"]),
+        ] {
+            assert_eq!(targets.labels(ip(address)), labels, "{address}");
+        }
+    }
+
+    #[test]
+    fn host_names_are_told_from_addresses() {
+        for address in [
+            "192.0.2.1",
+            "192.0.2.1:80",
+            "192.0.2.0/24",
+            "2001:db8::1",
+            "[2001:db8::1]",
+            "[2001:db8::1]:443",
+        ] {
+            assert_eq!(host_name(address), None, "{address}");
+        }
+        assert_eq!(host_name("example.com"), Some("example.com"));
+        assert_eq!(host_name("example.com:443"), Some("example.com"));
     }
 
     #[test]

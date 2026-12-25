@@ -2,6 +2,11 @@
 
 Releases before 3.0.0 are described on the [releases page](https://github.com/bee-san/RustScan/releases).
 
+## Unreleased
+
+- Targets can be piped in, one per line: `cat hosts.txt | rustscan`, or `-a -`. See [docs/pipes.md](docs/pipes.md).
+- `--host-port` prints each open port as `host:port` as soon as it is found, and nothing else, for the next program in a pipe. A host given by name is printed with its name.
+
 ## 3.0.0 (2026-12-25)
 
 ### Check these before you update

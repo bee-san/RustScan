@@ -63,6 +63,7 @@ Some antivirus programs flag RustScan as a "hacktool", "riskware" or "potentiall
 | :book: [Installation Guide][toc-install] | :books: [Documentation][links-table-2] | :parrot: [Discord][discord] |
 |                                          | :penguin: [ARM Support](docs/arm-support.md) |                           |
 |                                          | :page_facing_up: [Exporting Nmap Reports](docs/exporting-nmap-reports.md) |                           |
+|                                          | :link: [Pipes: Targets In, Ports Out](docs/pipes.md) |                           |
 |                                          | :scroll: [Scripting Guide](docs/scripting.md) |                           |
 |                                          | :mag: [Nmap's NSE Scripts](docs/nse.md) |                           |
 |                                          | :globe_with_meridians: [Scanning Through a Proxy](docs/proxies.md) |                           |
@@ -179,6 +180,16 @@ rustscan -a 127.0.0.1 -p 1-22,661-669,8888
 `-e` takes the same format and leaves those ports out. Ports go from 1 to 65535, and a port named twice is scanned once. `-r` accepts this format too, but can't be combined with `-p`.
 
 In the config file, write `range = "1-22,661-669,8888"`. `ports` (the list used by `--top`) and `exclude_ports` take the same text, or a list such as `[80, 443, "8000-8090"]`.
+
+## Using RustScan with other programs
+
+RustScan reads targets from a pipe, one per line, and `--host-port` prints each open port as `host:port` for the next program:
+
+```console
+cat hosts.txt | rustscan --host-port -p 80,443 | httpx
+```
+
+See [RustScan between other programs](docs/pipes.md) for the format of the list and what is printed for host names.
 
 ## MCP server
 

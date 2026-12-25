@@ -10,6 +10,7 @@ use std::fs;
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
 
+use crate::address::STDIN_TARGET;
 use crate::scanner::ProxyUrl;
 
 const LOWEST_PORT_NUMBER: u16 = 1;
@@ -271,6 +272,8 @@ impl std::str::FromStr for PortRanges {
 /// - GitHub <https://github.com/RustScan/RustScan>
 pub struct Opts {
     /// A comma-delimited list or newline-delimited file of separated CIDRs, IPs, or hosts to be scanned.
+    /// "-" reads them from stdin, one per line. So does leaving out this
+    /// option if something is piped into RustScan. See docs/pipes.md.
     #[arg(short, long, value_delimiter = ',')]
     pub addresses: Vec<String>,
 
@@ -297,6 +300,13 @@ pub struct Opts {
     /// Greppable mode. Only output the ports. No Nmap. Useful for grep or outputting to a file.
     #[arg(short, long)]
     pub greppable: bool,
+
+    /// Print the open ports as host:port for other programs: one per line, as
+    /// soon as they are found, and nothing else. No Nmap, no scripts. A target
+    /// that you gave by name is printed with that name. Warnings go to stderr.
+    /// See docs/pipes.md.
+    #[arg(long, conflicts_with_all = ["greppable", "scripts_output", "nse", "closed", "tui", "command"])]
+    pub host_port: bool,
 
     /// Accessible mode. Turns off features which negatively affect screen readers.
     #[arg(long)]
@@ -595,14 +605,66 @@ impl Opts {
         Ok(())
     }
 
+    /// Checks that no other option asks for what `--host-port` leaves out.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error that names the other option.
+    pub fn validate_host_port(&self) -> Result<(), String> {
+        let wants_scripts = match self.scripts {
+            ScriptsRequired::Custom => true,
+            // This can also be there because nobody asked for anything else.
+            ScriptsRequired::Default => self.cli_args.contains("scripts"),
+            ScriptsRequired::None | ScriptsRequired::List => false,
+        };
+        let conflicts = [
+            (self.greppable, "--greppable"),
+            (
+                self.scripts_output == ScriptsOutput::Json,
+                "--scripts-output json",
+            ),
+            (wants_scripts, "--scripts"),
+            (self.nse.is_some(), "--nse"),
+            (self.closed, "--closed"),
+        ];
+        match conflicts.iter().find(|(is_set, _)| *is_set) {
+            Some((_, option)) if self.host_port => Err(format!(
+                "--host-port only prints open ports and can't be used with {option}. \
+                 Remove one of them from the command line or the config file."
+            )),
+            _ => Ok(()),
+        }
+    }
+
+    /// Whether some of the targets are to be read from stdin.
+    pub fn has_stdin_target(&self) -> bool {
+        self.addresses.iter().any(|address| address == STDIN_TARGET)
+    }
+
+    /// Checks that `--tui` does not have to share stdin with the targets.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if it does.
+    pub fn validate_stdin(&self) -> Result<(), String> {
+        if self.tui && !self.accessible && self.has_stdin_target() {
+            return Err(
+                "--tui reads the keyboard from stdin, so the targets can't come from there. \
+                 Remove --tui, or name the targets or a file with --addresses."
+                    .to_owned(),
+            );
+        }
+        Ok(())
+    }
+
     /// Whether scripts or Nmap run on hosts with open ports. Greppable mode
-    /// only lists the ports.
+    /// and `--host-port` only list the ports.
     pub fn runs_scripts(&self) -> bool {
         let is_selected = matches!(
             self.scripts,
             ScriptsRequired::Default | ScriptsRequired::Custom
         );
-        !self.greppable && (is_selected || self.nse.is_some())
+        !self.greppable && !self.host_port && (is_selected || self.nse.is_some())
     }
 
     /// Reads the command line arguments into an Opts struct and merge
@@ -624,9 +686,40 @@ impl Opts {
             if self.cli_args.contains("scripts") && !self.cli_args.contains("nse") {
                 self.nse = None;
             }
+            self.merge_host_port();
         }
         self.apply_top_ports(config);
         self.apply_proxy_defaults(config);
+    }
+
+    /// Lets the command line win if `--host-port` is given there and an option
+    /// that it excludes in the config file, or the other way round.
+    fn merge_host_port(&mut self) {
+        let is_given = |id: &str| self.cli_args.contains(id);
+
+        if is_given("host_port") {
+            // clap refuses these next to it, so they are from the config file.
+            self.greppable = false;
+            self.scripts_output = ScriptsOutput::Text;
+            self.nse = None;
+            self.closed = false;
+            if !self.cli_args.contains("scripts") {
+                self.scripts = ScriptsRequired::None;
+            }
+        } else if [
+            "greppable",
+            "scripts_output",
+            "nse",
+            "closed",
+            "tui",
+            "command",
+        ]
+        .iter()
+        .any(|id| is_given(id))
+            || (is_given("scripts") && self.scripts != ScriptsRequired::None)
+        {
+            self.host_port = false;
+        }
     }
 
     fn merge_required(&mut self, config: &Config) {
@@ -645,6 +738,7 @@ impl Opts {
         merge_required!(
             addresses,
             greppable,
+            host_port,
             accessible,
             batch_size,
             timeout,
@@ -722,9 +816,11 @@ impl Opts {
         self.warn(message);
     }
 
-    /// Prints a warning about the options, on stderr if stdout is for JSON.
+    /// Prints a warning about the options, on stderr if stdout is for JSON or
+    /// `--host-port`.
     fn warn(&self, message: &str) {
-        if self.scripts_output == ScriptsOutput::Json && !self.greppable {
+        let json = self.scripts_output == ScriptsOutput::Json && !self.greppable;
+        if json || self.host_port {
             eprintln!("warning: {message}");
         } else {
             crate::warning!(message, self.greppable, self.accessible);
@@ -776,6 +872,7 @@ impl Default for Opts {
             ports: None,
             range: None,
             greppable: true,
+            host_port: false,
             batch_size: 0,
             timeout: 0,
             tries: 0,
@@ -824,6 +921,7 @@ pub struct Config {
     ports: Option<Vec<u16>>,
     range: Option<PortRanges>,
     greppable: Option<bool>,
+    host_port: Option<bool>,
     accessible: Option<bool>,
     batch_size: Option<usize>,
     timeout: Option<u32>,
@@ -885,7 +983,22 @@ impl Config {
     /// scan_type = "connect"
     /// adaptive = true
     ///
+    /// With `host_port = true`, leave out `greppable`, `closed`, `nse`,
+    /// `scripts` and `scripts_output`.
     pub fn read(custom_config_path: Option<PathBuf>) -> Self {
+        Self::try_read(custom_config_path).unwrap_or_else(|message| {
+            crate::tui::println_safe(format_args!("{message}"));
+            std::process::exit(1);
+        })
+    }
+
+    /// Like [`Config::read`], but returns what is wrong with the file instead
+    /// of printing it and exiting.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the file is not a valid configuration.
+    pub fn try_read(custom_config_path: Option<PathBuf>) -> Result<Self, String> {
         let mut content = String::new();
         let config_path = custom_config_path.unwrap_or_else(|| {
             // Try the XDG-idiomatic location first, then fall back to legacy
@@ -909,17 +1022,8 @@ impl Config {
             }
         }
 
-        let config: Config = match toml::from_str(&content) {
-            Ok(config) => config,
-            Err(e) => {
-                crate::tui::println_safe(format_args!(
-                    "Found {e} in configuration file.\nAborting scan.\n"
-                ));
-                std::process::exit(1);
-            }
-        };
-
-        config
+        toml::from_str(&content)
+            .map_err(|e| format!("Found {e} in configuration file.\nAborting scan.\n"))
     }
 }
 
@@ -970,6 +1074,7 @@ mod tests {
                 ports: None,
                 range: None,
                 greppable: Some(true),
+                host_port: None,
                 batch_size: Some(25_000),
                 timeout: Some(1_000),
                 tries: Some(1),
@@ -1607,6 +1712,102 @@ mod tests {
 
         let opts = merged(&[&proxy[..], &["--scripts", "default"]].concat(), "");
         assert_eq!(opts.scripts, ScriptsRequired::Default);
+    }
+
+    #[test]
+    fn host_port_leaves_out_everything_else() {
+        let opts = merged(&["--host-port"], "");
+        assert!(opts.host_port && !opts.runs_scripts());
+        assert!(opts.validate_host_port().is_ok());
+        assert!(merged(&["--host-port", "--scripts", "none"], "")
+            .validate_host_port()
+            .is_ok());
+
+        for other in [
+            &["--greppable"][..],
+            &["--scripts-output", "json"],
+            &["--nse", "vuln"],
+            &["--closed"],
+            &["--tui"],
+            &["--", "-A"],
+        ] {
+            let args = [&["rustscan", "--host-port"], other].concat();
+            assert!(Opts::try_read_from(args).is_err(), "{:?}", other);
+        }
+        for scripts in ["default", "custom"] {
+            let opts = merged(&["--host-port", "--scripts", scripts], "");
+            let error = opts.validate_host_port().unwrap_err();
+            assert!(error.contains("--scripts."), "{}", error);
+        }
+    }
+
+    #[test]
+    fn host_port_on_the_command_line_wins_over_the_config() {
+        let config = "greppable = true\nclosed = true\nscripts_output = 'json'\n\
+                      nse = 'vuln'\nscripts = 'custom'\ncommand = ['-A']";
+        let opts = merged(&["--host-port"], config);
+
+        assert!(opts.host_port && !opts.greppable && !opts.closed);
+        assert!(!opts.runs_scripts());
+        assert_eq!(opts.validate_host_port(), Ok(()));
+    }
+
+    #[test]
+    fn other_output_on_the_command_line_wins_over_host_port_in_the_config() {
+        let config = "host_port = true";
+        for (args, host_port) in [
+            (&[][..], true),
+            (&["--scripts", "none"], true),
+            (&["--scripts", "default"], false),
+            (&["--greppable"], false),
+            (&["--closed"], false),
+            (&["--tui"], false),
+            (&["--nse", "vuln"], false),
+            (&["--scripts-output", "json"], false),
+            (&["--", "-A"], false),
+        ] {
+            let opts = merged(args, config);
+            assert_eq!(opts.host_port, host_port, "{:?}", args);
+            assert_eq!(opts.validate_host_port(), Ok(()), "{:?}", args);
+        }
+    }
+
+    #[test]
+    fn host_port_and_other_output_in_the_config_are_an_error() {
+        for other in [
+            "greppable = true",
+            "closed = true",
+            "scripts_output = 'json'",
+            "nse = 'vuln'",
+            "scripts = 'custom'",
+        ] {
+            let opts = merged(&[], &format!("host_port = true\n{other}"));
+            assert!(opts.validate_host_port().is_err(), "{}", other);
+        }
+    }
+
+    #[test]
+    fn targets_from_stdin_and_tui_exclude_each_other() {
+        let opts = |args: &[&str], config: &str| {
+            let mut opts = Opts::try_read_from([&["rustscan"], args].concat()).unwrap();
+            opts.merge(&toml::from_str(config).unwrap());
+            opts
+        };
+
+        assert!(opts(&["-a", "-"], "").has_stdin_target());
+        assert!(opts(&["-a", "192.0.2.1,-"], "").has_stdin_target());
+        assert!(!opts(&["-a", "192.0.2.1"], "addresses = ['-']").has_stdin_target());
+
+        assert!(opts(&["-a", "-"], "").validate_stdin().is_ok());
+        assert!(opts(&["--tui"], "").validate_stdin().is_ok());
+        assert!(opts(&["--tui", "-a", "-"], "").validate_stdin().is_err());
+        assert!(opts(&["--tui"], "addresses = ['-']")
+            .validate_stdin()
+            .is_err());
+        // This turns the interactive mode off.
+        assert!(opts(&["--tui", "--accessible", "-a", "-"], "")
+            .validate_stdin()
+            .is_ok());
     }
 
     #[test]
