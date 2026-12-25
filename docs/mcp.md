@@ -155,7 +155,7 @@ Lists the scripts the scripting engine knows, without running any:
 ```json
 {
   "name": "rustscan",
-  "version": "2.4.1"
+  "version": "3.0.0"
 }
 ```
 

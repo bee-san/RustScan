@@ -1,6 +1,6 @@
 [package]
 name = "rustscan"
-version = "2.4.1"
+version = "3.0.0"
 authors = ["Autumn <autumn@skerritt.blog>"]
 edition = "2018"
 description = "Faster Nmap Scanning with Rust"
