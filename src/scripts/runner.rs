@@ -1,7 +1,7 @@
 //! Runs the selected scripts on hosts as soon as their scan is done.
 
 use super::command::{commands_for, ScriptCommand};
-use super::nmap_xml::{self, NseResult};
+use super::nmap_xml::{self, NmapScan, NseResult, XmlOutput};
 use super::{process, Host, ScriptFile};
 use crate::input::ScriptsOutput;
 use crate::tui::println_safe;
@@ -9,6 +9,7 @@ use crate::{detail, output, warning};
 use log::debug;
 use serde_derive::Serialize;
 use std::convert::TryFrom;
+use std::fs;
 use std::net::IpAddr;
 use std::process::ExitStatus;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -46,24 +47,40 @@ pub struct ScriptResult {
     pub stderr: String,
     /// What went wrong, if anything did.
     pub error: Option<String>,
-    /// What each NSE script reported. Only set for `--nse`, with JSON output.
+    /// What each NSE script reported. Only set if RustScan's own Nmap call
+    /// ran, with JSON output.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub nse: Option<Vec<NseResult>>,
 }
 
 impl ScriptResult {
-    /// Adds the results from the XML that Nmap printed for the host `ip`.
-    fn read_nmap_xml(&mut self, ip: IpAddr) {
-        let (results, problem) = match nmap_xml::parse_scan(&self.stdout) {
+    /// Adds the results from the XML that Nmap wrote about the host `ip`.
+    fn read_nmap_xml(&mut self, xml: &XmlOutput, ip: IpAddr) {
+        let scan = match xml {
+            XmlOutput::Stdout => nmap_xml::parse_scan(&self.stdout),
+            // If Nmap failed, the file can be from an earlier scan.
+            XmlOutput::File(_) if self.error.is_some() => Ok(NmapScan::default()),
+            XmlOutput::File(name) => fs::read(name)
+                .map_err(Into::into)
+                .and_then(|xml| nmap_xml::parse_scan(&String::from_utf8_lossy(&xml)))
+                .map_err(|error| error.context(name.clone())),
+        };
+        let (results, problem) = match scan {
             Ok(scan) => {
                 // Nmap looks up host names again, and some have many addresses.
                 let other = scan.addresses.into_iter().find(|address| *address != ip);
-                let problem = other.map(|other| format!("Nmap scanned {other}, not {ip}"));
+                let problem = other.map(|other| match xml {
+                    XmlOutput::Stdout => format!("Nmap scanned {other}, not {ip}"),
+                    XmlOutput::File(name) => format!(
+                        "{name} is about {other}, not {ip}. Put {{{{ip}}}} in the name to give \
+                         each host its own file"
+                    ),
+                });
                 (scan.results, problem)
             }
             Err(error) => (
                 Vec::new(),
-                Some(format!("Can't read the XML from Nmap: {error}")),
+                Some(format!("Can't read the XML from Nmap: {error:#}")),
             ),
         };
         self.nse = Some(results);
@@ -190,9 +207,10 @@ fn run_on_host(scripts: &[ScriptFile], host: &Host, options: &RunnerOptions) {
         let scripts = runs
             .into_iter()
             .map(|(script, command)| {
+                let xml = command.as_ref().ok().and_then(|run| run.xml.clone());
                 let mut result = run_script(script, command, options.timeout, None);
-                if script.nse.is_some() {
-                    result.read_nmap_xml(host.ip);
+                if let Some(xml) = xml {
+                    result.read_nmap_xml(&xml, host.ip);
                 }
                 result
             })
@@ -414,8 +432,37 @@ mod tests {
             error: error.map(ToOwned::to_owned),
             ..ScriptResult::default()
         };
-        result.read_nmap_xml(ip.parse().unwrap());
+        result.read_nmap_xml(&XmlOutput::Stdout, ip.parse().unwrap());
         result
+    }
+
+    #[test]
+    fn nmap_results_are_read_from_the_file_of_the_user() {
+        let read = |name: &str, error: Option<&str>, ip: &str| {
+            let mut result = ScriptResult {
+                stdout: "Nmap done".to_owned(),
+                error: error.map(ToOwned::to_owned),
+                ..ScriptResult::default()
+            };
+            result.read_nmap_xml(&XmlOutput::File(name.to_owned()), ip.parse().unwrap());
+            (result.nse.unwrap().len(), result.error)
+        };
+        let file = "fixtures/nse/scan.xml";
+
+        assert_eq!(read(file, None, "127.0.0.1"), (6, None));
+        // What is in the file is not from this run.
+        let failed = Some("Exit code = 1".to_owned());
+        assert_eq!(
+            read(file, failed.as_deref(), "127.0.0.1"),
+            (0, failed.clone())
+        );
+
+        let (_, error) = read(file, None, "192.0.2.1");
+        let expected = "fixtures/nse/scan.xml is about 127.0.0.1, not 192.0.2.1. Put {{ip}} in";
+        assert!(error.as_ref().unwrap().starts_with(expected), "{:?}", error);
+        let (_, error) = read("fixtures/none.xml", None, "127.0.0.1");
+        let expected = "Can't read the XML from Nmap: fixtures/none.xml: ";
+        assert!(error.as_ref().unwrap().starts_with(expected), "{:?}", error);
     }
 
     #[test]

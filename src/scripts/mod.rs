@@ -47,7 +47,7 @@ mod services;
 
 pub use command::{commands_for, ScriptCommand};
 pub use header::ScriptFile;
-pub use nmap_xml::NseResult;
+pub use nmap_xml::{NseResult, XmlOutput};
 pub use nse::{list as list_nse_scripts, NseCall};
 pub use runner::{run_scripts, RunnerOptions, ScriptEvent, ScriptResult, ScriptRunner};
 pub use services::name_of as service_name;
@@ -132,17 +132,28 @@ pub fn init_scripts(opts: &Opts) -> Result<SelectedScripts> {
     command::check_placeholders(&extra)?;
     for script in &mut selected.scripts {
         let name = script.name();
+        let wants_xml = script.is_nmap_call() && opts.scripts_output == ScriptsOutput::Json;
         let Some(call_format) = &mut script.call_format else {
             continue;
         };
         command::check_program(call_format, &name)?;
+        if wants_xml {
+            // Nmap writes XML to one place only, and the user's goes first.
+            match XmlOutput::from_arguments(&extra) {
+                Ok(Some(output)) => script.xml = Some(output),
+                Ok(None) => {
+                    call_format.push_str(" -oX -");
+                    script.xml = Some(XmlOutput::Stdout);
+                }
+                Err(error) => selected.warnings.push(format!(
+                    "The JSON output has no `nse`, the results of Nmap's scripts, because {error}. \
+                     Use -oX or -oA with a plain file name, or neither."
+                )),
+            }
+        }
         if !extra.is_empty() {
             call_format.push(' ');
             call_format.push_str(&extra);
-        }
-        // Last, so that no other `-oX` can take its place.
-        if script.nse.is_some() && opts.scripts_output == ScriptsOutput::Json {
-            call_format.push_str(" -oX -");
         }
     }
 

@@ -815,8 +815,8 @@ fn nse_list_shows_the_selected_scripts() {
     assert!(list.contains("\n  ssl-cert "), "{}", list);
 }
 
-/// A program that takes the place of Nmap: it prints the files from
-/// `fixtures/nse`, and saves its arguments.
+/// A program that takes the place of Nmap: it saves its arguments, and writes
+/// the files from `fixtures/nse` to where `-oX` or `-oA` say.
 fn add_fake_nmap(scripts: Scripts) -> Scripts {
     let (name, program) = if cfg!(windows) {
         (
@@ -824,6 +824,19 @@ fn add_fake_nmap(scripts: Scripts) -> Scripts {
             "@echo off\r\n\
              if \"%~1\"==\"--script-help\" goto help\r\n\
              >\"%~dp0arguments\" echo %*\r\n\
+             set \"xml=\"\r\n\
+             :next\r\n\
+             if \"%~1\"==\"\" goto write\r\n\
+             if \"%~1\"==\"-oX\" set \"xml=%~2\"\r\n\
+             if \"%~1\"==\"-oA\" set \"xml=%~2.xml\"\r\n\
+             shift /1\r\n\
+             goto next\r\n\
+             :write\r\n\
+             if \"%xml%\"==\"-\" goto print\r\n\
+             if not \"%xml%\"==\"\" copy /y \"%~dp0scan.xml\" \"%xml%\" >nul\r\n\
+             echo Nmap done\r\n\
+             exit /b\r\n\
+             :print\r\n\
              type \"%~dp0scan.xml\"\r\n\
              exit /b\r\n\
              :help\r\n\
@@ -833,10 +846,17 @@ fn add_fake_nmap(scripts: Scripts) -> Scripts {
         (
             "nmap",
             "#!/bin/sh\n\
-             cd \"$(dirname \"$0\")\"\n\
-             if [ \"$1\" = --script-help ]; then exec cat script-help.xml; fi\n\
-             echo \"$*\" >arguments\n\
-             cat scan.xml\n",
+             folder=$(dirname \"$0\")\n\
+             if [ \"$1\" = --script-help ]; then exec cat \"$folder/script-help.xml\"; fi\n\
+             echo \"$*\" >\"$folder/arguments\"\n\
+             xml=\n\
+             while [ $# -gt 0 ]; do\n\
+             case $1 in -oX) xml=$2 ;; -oA) xml=$2.xml ;; esac\n\
+             shift\n\
+             done\n\
+             if [ \"$xml\" = - ]; then exec cat \"$folder/scan.xml\"; fi\n\
+             if [ -n \"$xml\" ]; then cp \"$folder/scan.xml\" \"$xml\"; fi\n\
+             echo Nmap done\n",
         )
     };
     let scripts = scripts
@@ -855,40 +875,149 @@ fn add_fake_nmap(scripts: Scripts) -> Scripts {
     scripts
 }
 
-/// Unlike the tests above, this one runs on every system.
+impl Scripts {
+    /// Runs RustScan on `port` with the program from [`add_fake_nmap`]. Returns
+    /// what that did and which arguments it got.
+    fn run_fake_nmap(&self, port: &str, arguments: &[&str]) -> (Output, String) {
+        let path = std::env::var_os("PATH").unwrap();
+        let folders = std::iter::once(self.folder()).chain(std::env::split_paths(&path));
+        let output = self
+            .command(&["-a", "127.0.0.1", "-p", port, "--scripts", "default"])
+            .args(arguments)
+            .env("PATH", std::env::join_paths(folders).unwrap())
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{}", stderr);
+
+        let arguments = fs::read_to_string(self.folder().join("arguments")).unwrap();
+        (output, arguments.replace('"', "").trim_end().to_owned())
+    }
+}
+
+/// The result of the only script in RustScan's JSON output.
+fn only_result(output: &Output) -> Value {
+    let mut host: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(host["scripts"].as_array().unwrap().len(), 1, "{}", host);
+    let result = host["scripts"][0].take();
+    assert_eq!(result["error"], Value::Null, "{}", result);
+    result
+}
+
+/// Unlike the tests above, those with the fake Nmap run on every system.
 #[test]
 fn nmap_is_found_in_path_and_gets_the_nse_options() {
     let (_listener, port) = listen();
     let scripts = add_fake_nmap(Scripts::new("fake"));
-    let path = std::env::var_os("PATH").unwrap();
-    let path =
-        std::env::join_paths(std::iter::once(scripts.folder()).chain(std::env::split_paths(&path)))
-            .unwrap();
 
-    let output = scripts
-        .command(&["-a", "127.0.0.1", "-p", &port, "--scripts", "default"])
-        .args(["--nse", "(safe or vuln) and http-*", "--nse-args", "a=b"])
-        .args(["--scripts-output", "json", "--", "-sV"])
-        .env("PATH", path)
-        .output()
-        .unwrap();
+    let nse = ["--nse", "(safe or vuln) and http-*", "--nse-args", "a=b"];
+    let json = ["--scripts-output", "json", "--", "-sV"];
+    let (output, arguments) = scripts.run_fake_nmap(&port, &[&nse[..], &json].concat());
 
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(output.status.success(), "{}", stderr);
-    let host: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(host["scripts"].as_array().unwrap().len(), 1, "{}", host);
-    let result = &host["scripts"][0];
-    assert_eq!(result["error"], Value::Null, "{}", result);
-    assert_eq!(result["nse"][3]["id"], "test-text", "{}", result);
-
-    let arguments = fs::read_to_string(scripts.folder().join("arguments")).unwrap();
+    assert_eq!(only_result(&output)["nse"][3]["id"], "test-text");
     assert_eq!(
-        arguments.replace('"', "").trim_end(),
+        arguments,
         format!(
             "-Pn -p {port} -4 --script (safe or vuln) and http-* --script-args a=b \
-             127.0.0.1 -sV -oX -"
+             127.0.0.1 -oX - -sV"
         )
     );
+}
+
+#[test]
+fn the_default_nmap_call_has_nse_results_in_the_json_output_too() {
+    let (_listener, port) = listen();
+    let scripts = add_fake_nmap(Scripts::new("fake default"));
+
+    let (output, arguments) =
+        scripts.run_fake_nmap(&port, &["--scripts-output", "json", "--", "-sC"]);
+    assert_eq!(only_result(&output)["nse"][3]["id"], "test-text");
+    let call = format!("-vvv -p {port} -4 127.0.0.1");
+    assert_eq!(arguments, format!("{call} -oX - -sC"));
+
+    // Text output is what Nmap prints.
+    let (output, arguments) = scripts.run_fake_nmap(&port, &["--", "-sC"]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("Nmap done"), "{}", stdout);
+    assert_eq!(arguments, format!("{call} -sC"));
+}
+
+#[test]
+fn json_output_leaves_the_xml_file_of_the_user_alone() {
+    let (_listener, port) = listen();
+    let scripts = add_fake_nmap(Scripts::new("fake file"));
+    let report = |name: &str| format!("\"{}\"", scripts.root.join(name).display());
+
+    for (nse, option, name) in [
+        (&[][..], "-oX", "default {{ip}}.xml"),
+        (&[], "-oA", "default all {{ip}}"),
+        (&["--nse", "safe"], "-oX", "nse {{ip}}.xml"),
+        (&["--nse", "safe"], "-oA", "nse all {{ip}}"),
+    ] {
+        let report = report(name);
+        let json = ["--scripts-output", "json", "--", option, &report];
+        let (output, arguments) = scripts.run_fake_nmap(&port, &[nse, &json].concat());
+
+        let result = only_result(&output);
+        assert_eq!(result["nse"][3]["id"], "test-text", "{}", result);
+        let stdout = result["stdout"].as_str().unwrap();
+        assert_eq!(stdout.trim_end(), "Nmap done");
+        assert!(!arguments.contains("-oX -"), "{}", arguments);
+        let name = name.replace("{{ip}}", "127.0.0.1");
+        let file = scripts
+            .root
+            .join(name.trim_end_matches(".xml").to_owned() + ".xml");
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            include_str!("../fixtures/nse/scan.xml")
+        );
+    }
+
+    let report = report("all.xml");
+    let json = ["--scripts-output", "json", "--", "--append-output", "-oX"];
+    let (output, _) = scripts.run_fake_nmap(&port, &[&json[..], &[&report]].concat());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let warning = "warning: The JSON output has no `nse`";
+    assert!(stderr.contains(warning), "{}", stderr);
+    assert_eq!(only_result(&output).get("nse"), None);
+}
+
+/// The same with the real Nmap.
+#[test]
+fn nmap_writes_the_reports_that_are_also_in_the_json_output() {
+    if !has_nmap() {
+        return;
+    }
+    let (_listener, port) = listen();
+    let scripts = Scripts::new("reports").add_nse(&["safe"]);
+    let script = format!("\"{}\"", scripts.folder().join("my-safe.nse").display());
+    let report = format!("\"{}\"", scripts.root.join("report {{ip}}").display());
+    let target = ["-a", "127.0.0.1", "-p", &port, "--scripts", "default"];
+
+    let to_stdout = ["--", "--script", &script];
+    let to_files = ["--", "--script", &script, "-oA", &report];
+    let results: Vec<Value> = [&to_stdout[..], &to_files]
+        .iter()
+        .map(|arguments| {
+            let mut hosts = scripts.run_json(&[&target[..], arguments].concat());
+            let result = hosts[0]["scripts"][0].take();
+            assert_eq!(result["error"], Value::Null, "{}", result);
+            assert_eq!(result["nse"][0]["id"], "my-safe", "{}", result);
+            assert_eq!(result["nse"][0]["elements"]["port"], port.as_str());
+            result
+        })
+        .collect();
+
+    // The order in `output` is random.
+    let elements = |result: &Value| result["nse"][0]["elements"].clone();
+    assert_eq!(elements(&results[0]), elements(&results[1]));
+    let text = results[1]["stdout"].as_str().unwrap();
+    assert!(text.contains(&format!("{port}/tcp open")), "{}", text);
+    for extension in ["nmap", "gnmap", "xml"] {
+        let file = scripts.root.join(format!("report 127.0.0.1.{extension}"));
+        let report = fs::read_to_string(file).unwrap();
+        assert!(report.contains(&port), "{}", report);
+    }
 }
 
 #[test]

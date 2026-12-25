@@ -213,8 +213,10 @@ rustscan -a 192.0.2.7 --scripts custom --scripts-output json | jq .
 - With `--closed` there is also a list `closed_ports`, and hosts that only have
   closed ports are listed too.
 - With `--scripts none`, `scripts` is empty.
-- With `--nse`, there is also a list [`nse`](nse.md#json-output) with the result
-  of each NSE script.
+- For the default Nmap call and `--nse`, there is also a list
+  [`nse`](nse.md#json-output) with the result of each NSE script, and `stdout` is
+  Nmap's XML output. Your own `-oX` or `-oA` after `--` still
+  [writes its files](exporting-nmap-reports.md#together-with-json-output).
 
 ## Examples
 

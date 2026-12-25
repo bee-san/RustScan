@@ -1,7 +1,7 @@
 //! Reads the header of a script file: `key = value` lines in TOML, written as
 //! comments near the top of the file.
 
-use super::{command, services, NseCall};
+use super::{command, services, NseCall, XmlOutput};
 use crate::input::{parse_ranges, PortRanges};
 use anyhow::{anyhow, Result};
 use serde::de::{Deserializer, Error};
@@ -60,9 +60,19 @@ pub struct ScriptFile {
     /// Only set for the Nmap call of `--nse`.
     #[serde(skip)]
     pub nse: Option<NseCall>,
+    /// Where to read what Nmap's scripts reported. Only set for an Nmap call
+    /// of RustScan, with JSON output.
+    #[serde(skip)]
+    pub xml: Option<XmlOutput>,
 }
 
 impl ScriptFile {
+    /// Whether this is one of RustScan's own Nmap calls, the default one or
+    /// the one for `--nse`, and not a script of the user.
+    pub fn is_nmap_call(&self) -> bool {
+        self.path.is_none()
+    }
+
     /// Reads the header of the script at `path`. Returns `None` for a file
     /// without one, such as a README.
     ///
