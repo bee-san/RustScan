@@ -110,7 +110,7 @@ def interactive(name, W, H, src, CW, CH, FS, KEYS, R0, kx, ky):
           ''.join(f"show('#f{i}',{at(fs[i][0]):.3f});hide('#f{i - 1}',{at(fs[i][0]):.3f});" for i in range(1, len(fs))) + ''.join(f"tl.fromTo('#k{i}',{{opacity:0,y:-26}},{{opacity:1,y:0,duration:.1}},{at(k) - .1:.3f});tl.to('#k{i}',{{opacity:0,duration:.12}},{at(k) + .5:.3f});" for i, (k, _) in enumerate(KEYS)) + f"tl.to('#hl',{{opacity:1,duration:.15}},{at(T418) + .5:.3f});")
   p.write()
 interactive('tui', 1920, 1080, 'rm-tui', 20.4, 37.5, 34, [(1.2, '↓'), (2.2, 's'), (3.2, '↓'), (4.2, '↵')], .3, 1700, 850)
-interactive('tui-phone', 1080, 1060, 'film-tui', 20.4, 43, 34, [(1.0, '↓'), (1.8, 's'), (2.5, '↓'), (3.2, '↵')], .1, 900, 880)
+interactive('tui-phone', 1080, 1060, 'film-tui', 20.4, 43, 34, [(1.0, '↓'), (1.8, 's'), (2.5, '↓'), (3.2, '↵')], .1, 900, 640)
 
 # ================= stills =================
 def scripts(name, W, H, phone):
