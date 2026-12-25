@@ -18,7 +18,7 @@ connection.
 sudo rustscan -a 192.168.1.1 --scan-type syn
 ```
 
-Or in the [config file](https://github.com/RustScan/RustScan/wiki/Config-File):
+Or in the [config file](config.md):
 
 ```toml
 scan_type = "syn"

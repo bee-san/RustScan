@@ -31,7 +31,7 @@ If you have any feature suggestions or bugs, leave a GitHub issue. We welcome an
 
 ## Rewarding you
 
-I cannot pay you :-( But, I can place your GitHub profile on the README under `#Contributors` as a thank you! :)
+I cannot pay you :-( But, your picture goes on the README, and I can add you to our [list of contributors](docs/contributors.md) as a thank you! :)
 
 ## Contributing development environment
 

@@ -1,37 +1,104 @@
 # MCP server
 
 `rustscan-mcp` is a [Model Context Protocol](https://modelcontextprotocol.io) server, so an AI
-assistant can run RustScan for you. It speaks MCP over stdin and stdout, and runs the scan in
-its own process through the RustScan library.
+assistant can run RustScan for you. It runs on your computer, speaks MCP over stdin and stdout, and
+runs the scan in its own process through the RustScan library.
 
-## Building it
+If your AI can run commands (Claude Code, Codex, Kiro and friends), paste this to it:
 
-It is not part of the normal build, because it makes RustScan bigger. Build it with the feature
-`mcp`:
-
-```sh
-cargo install rustscan --features mcp
+```text
+Install the RustScan MCP server for me:
+https://github.com/bee-san/RustScan/blob/master/docs/mcp.md
 ```
 
-This installs `rustscan-mcp` next to `rustscan`, in `~/.cargo/bin`. In a clone of the repository,
-`cargo build --release --features mcp` builds both in `target/release`. If the folder is not on
-your `PATH`, give the full path in the client configuration.
+To do it yourself: [install it](#install-rustscan-mcp), then [add it to your app](#add-it-to-your-app).
+What it can do is under [Tools](#tools).
 
-## Adding it to a client
+## Steps for an AI assistant
 
-Add it to your MCP client's configuration (Claude Desktop, Kiro, ...):
+1. Work out which app you are running in. If you can't tell, ask the user.
+2. If you can't run commands or edit files on the user's computer, say so, and give them the steps
+   to do themselves.
+3. [Install `rustscan-mcp`](#install-rustscan-mcp). It is built from source, so this takes a few
+   minutes: give the command at least 15 minutes, or run it in the background. If Rust is missing,
+   ask the user before you install it.
+4. [Add it to the app](#add-it-to-your-app) for this user, for all projects, unless they asked for
+   one project. Use the full path of the program. Keep every other MCP server that is already set up.
+5. Run the [check](#check-that-it-works). Don't scan anything else to test it.
+6. Tell the user what you installed and where, and that they have to start a new session (or restart
+   the app) before the tools show up.
+
+No step needs `sudo`, an account or an API key.
+
+When you use the tools later: only scan hosts that the user names and that they own or have
+permission to test. If that isn't clear, ask first.
+
+## Install `rustscan-mcp`
+
+You need [Rust](https://rustup.rs) and a C compiler. On Debian or Ubuntu, the compiler is in the package `build-essential`; on macOS,
+`xcode-select --install` installs it.
+
+```sh
+cargo install rustscan --features mcp --bin rustscan-mcp
+```
+
+This puts `rustscan-mcp` in `~/.cargo/bin` (`%USERPROFILE%\.cargo\bin` on Windows). A `rustscan`
+that is already there stays as it is. In a clone of the repository,
+`cargo build --release --features mcp` builds both in `target/release`.
+
+It is not part of the normal build, because it makes RustScan bigger.
+
+## Add it to your app
+
+**Claude Code**
+
+```sh
+claude mcp add --scope user rustscan -- "$HOME/.cargo/bin/rustscan-mcp"
+```
+
+**Codex**
+
+```sh
+codex mcp add rustscan -- "$HOME/.cargo/bin/rustscan-mcp"
+```
+
+**Kiro**
+
+```sh
+kiro-cli mcp add --name rustscan --command "$HOME/.cargo/bin/rustscan-mcp"
+```
+
+**Claude Desktop and other apps**
+
+Most take this entry in their MCP configuration. In Claude Desktop, open Settings → Developer → Edit
+Config, and restart the app afterwards. Use the full path, because an app may not see your shell's
+`PATH`.
 
 ```json
 {
   "mcpServers": {
     "rustscan": {
-      "command": "rustscan-mcp"
+      "command": "/home/you/.cargo/bin/rustscan-mcp"
     }
   }
 }
 ```
 
 The server takes no arguments.
+
+## Check that it works
+
+The list of your app's servers should have `rustscan`: `claude mcp list` in Claude Code,
+`codex mcp list` in Codex, `kiro-cli mcp list` in Kiro.
+
+Then start a new session and ask for a scan of your own computer:
+
+```text
+Use RustScan to find the open ports of this computer, 127.0.0.1
+```
+
+No open ports is a fine answer. Chats on a website, such as claude.ai, can't start a program on your
+computer, so this doesn't work there.
 
 ## Tools
 
