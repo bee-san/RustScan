@@ -7,7 +7,7 @@ use std::convert::TryFrom;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
-use rustscan::address::parse_targets;
+use rustscan::address::{parse_targets, STDIN_TARGET};
 use rustscan::input::{parse_ports, parse_ranges, Opts, PortRanges, ScanOrder, ScriptsRequired};
 use rustscan::port_strategy::PortStrategy;
 use rustscan::scanner::{HostScan, Scanner};
@@ -162,6 +162,12 @@ impl ScanParams {
         if hosts.is_empty() {
             return Err(
                 "`hosts` is empty: pass an IP address, a CIDR block or a host name".to_owned(),
+            );
+        }
+        if hosts.iter().any(|host| host == STDIN_TARGET) {
+            return Err(
+                "`hosts` can't be `-`: the server's stdin is for MCP. List the hosts instead"
+                    .to_owned(),
             );
         }
         if hosts.len() > MAX_HOSTS {
@@ -604,6 +610,16 @@ mod tests {
                 .into_request()
                 .unwrap_err();
             assert!(error.contains("`hosts` is empty"), "{}", error);
+        }
+    }
+
+    #[test]
+    fn hosts_from_stdin_are_an_error() {
+        for hosts in [json!("-"), json!(["127.0.0.1", "-"])] {
+            let error = params(json!({ "hosts": hosts }))
+                .into_request()
+                .unwrap_err();
+            assert!(error.contains("stdin"), "{}", error);
         }
     }
 

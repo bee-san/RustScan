@@ -5,7 +5,7 @@
 use rustscan::benchmark::{Benchmark, NamedTimer};
 use rustscan::input::{self, Config, Opts, ScanType, ScriptsOutput, ScriptsRequired};
 use rustscan::port_strategy::PortStrategy;
-use rustscan::scanner::{check_syn_scan, HostScan, PortStatus, Scanner};
+use rustscan::scanner::{check_syn_scan, HostScan, PortStatus, ScanEvent, Scanner};
 use rustscan::scripts::{
     init_scripts, list_nse_scripts, list_scripts, Host, RunnerOptions, ScriptRunner,
     SelectedScripts,
@@ -13,17 +13,18 @@ use rustscan::scripts::{
 use rustscan::tui::{banner_gradient, print_colored_or_plain, println_safe};
 use rustscan::{detail, funny_opening, warning};
 
-use std::collections::HashMap;
-use std::net::IpAddr;
+use std::collections::{HashMap, HashSet};
+use std::net::{IpAddr, SocketAddr};
 use std::string::ToString;
 use std::time::Duration;
 
-use rustscan::address::{parse_targets, Targets};
+use rustscan::address::{parse_targets_with_stdin, Targets, STDIN_TARGET};
 
 extern crate dirs;
 
 #[cfg(feature = "tui")]
 mod interactive;
+mod stdin;
 
 // Average value for Ubuntu
 #[cfg(unix)]
@@ -52,11 +53,21 @@ fn main() {
     let mut rustscan_bench = NamedTimer::start("RustScan");
 
     let mut opts: Opts = Opts::read();
-    let config = Config::read(opts.config_path.clone());
+    let config = if opts.host_port {
+        Config::try_read(opts.config_path.clone()).unwrap_or_else(|e| exit_with_error(e.trim_end()))
+    } else {
+        Config::read(opts.config_path.clone())
+    };
     opts.merge(&config);
 
-    let valid = opts.validate_platform().and(opts.validate_proxy());
-    if let Err(message) = valid.and(opts.validate_nse()).and(opts.validate_tui()) {
+    let valid = opts
+        .validate_platform()
+        .and(opts.validate_proxy())
+        .and(opts.validate_nse())
+        .and(opts.validate_tui())
+        .and(opts.validate_stdin())
+        .and(opts.validate_host_port());
+    if let Err(message) = valid {
         eprintln!("error: {message}");
         std::process::exit(2);
     }
@@ -94,8 +105,8 @@ fn main() {
     let json = opts.scripts_output == ScriptsOutput::Json && !opts.greppable;
     let wants_scripts = opts.runs_scripts();
     // From here on, this silences everything else on stdout, which is what
-    // JSON needs too.
-    opts.greppable |= json;
+    // JSON and `--host-port` need too.
+    opts.greppable |= json || opts.host_port;
 
     let selected = if wants_scripts {
         match init_scripts(&opts) {
@@ -128,10 +139,22 @@ fn main() {
         }
     }
 
-    let Targets { ips, hostnames, .. } = parse_targets(&opts);
+    let lines = read_stdin_targets(&mut opts).unwrap_or_else(|e| exit_with_error(&e));
+    let targets = parse_targets_with_stdin(&opts, lines.as_deref());
+    // `--greppable` hides these, but a list from another program is not
+    // something that the user has seen.
+    let to_stderr = opts.host_port || (opts.greppable && lines.is_some());
+    for message in &targets.warnings {
+        if to_stderr {
+            eprintln!("warning: {message}");
+        } else {
+            warning!(message, opts.greppable, opts.accessible);
+        }
+    }
+    let ips = &targets.ips;
 
     if ips.is_empty() {
-        if json {
+        if json || to_stderr {
             exit_with_error("No IPs could be resolved, aborting scan.");
         }
         warning!(
@@ -152,7 +175,7 @@ fn main() {
     };
     // To stderr, so that it also shows in greppable mode.
     let warn = |message| eprintln!("warning: {message}");
-    let (scanner, batch_size) = match set_up_scanner(&opts, &ips, scripts_during_scan, warn) {
+    let (scanner, batch_size) = match set_up_scanner(&opts, ips, scripts_during_scan, warn) {
         Ok(scanner) => scanner,
         Err(e) => exit_with_error(&e),
     };
@@ -175,7 +198,7 @@ fn main() {
         if let Some(runner) = runner.as_ref().filter(|_| is_wanted) {
             runner.submit(Host {
                 ip: host.ip,
-                hostname: hostnames.get(&host.ip).cloned(),
+                hostname: targets.hostnames.get(&host.ip).cloned(),
                 open_ports: host.open_ports,
                 closed_ports: opts.closed.then_some(host.closed_ports),
             });
@@ -183,7 +206,12 @@ fn main() {
     };
 
     let mut portscan_bench = NamedTimer::start("Portscan");
-    let scan_result = match run_scan(&scanner, runner.is_some().then_some(&mut on_host_done)) {
+    let scan_result = if opts.host_port {
+        run_host_port_scan(&scanner, &targets)
+    } else {
+        run_scan(&scanner, runner.is_some().then_some(&mut on_host_done))
+    };
+    let scan_result = match scan_result {
         Ok(scan_result) => scan_result,
         Err(e) => {
             eprintln!("error: could not start the scan: {e}");
@@ -204,15 +232,15 @@ fn main() {
         map.entry(socket.ip()).or_default().push(socket.port());
     }
 
-    if let Some(x) = no_open_ports_warning(&ips, &ports_per_ip, &closed_ports_per_ip, batch_size) {
-        warning!(x, opts.greppable, opts.accessible);
+    if let Some(x) = no_open_ports_warning(ips, &ports_per_ip, &closed_ports_per_ip, batch_size) {
+        warn_about_scan(&opts, &x);
     }
 
     // The scripts started during the scan; this is the time left for them.
     let mut script_bench = NamedTimer::start("Scripts");
     if let Some(runner) = runner {
         runner.finish();
-    } else {
+    } else if !opts.host_port {
         print_ports(&ports_per_ip);
     }
 
@@ -234,6 +262,34 @@ fn main() {
 fn exit_with_error(message: &str) -> ! {
     eprintln!("error: {message}");
     std::process::exit(1);
+}
+
+/// Prints a warning about the scan. `--greppable` and JSON output hide it, and
+/// with `--host-port` it goes to stderr.
+fn warn_about_scan(opts: &Opts, message: &str) {
+    if opts.host_port {
+        eprintln!("warning: {}", message.trim_end());
+    } else {
+        warning!(message, opts.greppable, opts.accessible);
+    }
+}
+
+/// Reads the list of targets from stdin if the user asked for it with `-a -`,
+/// or named no targets and piped something into RustScan. Adds the target `-`
+/// in the second case.
+///
+/// # Errors
+///
+/// Returns an error if there is nothing to read.
+fn read_stdin_targets(opts: &mut Opts) -> Result<Option<String>, String> {
+    if opts.has_stdin_target() {
+        stdin::read().map(Some)
+    } else if opts.addresses.is_empty() && stdin::is_piped() {
+        opts.addresses.push(STDIN_TARGET.to_owned());
+        stdin::read_if_used().map(Some)
+    } else {
+        Ok(None)
+    }
 }
 
 /// Lists the ports of each host, separated by commas without spaces as Nmap
@@ -432,6 +488,43 @@ fn run_scan(
     })
 }
 
+/// Like [`run_scan`], and prints every open port as `host:port` as soon as it
+/// is found.
+fn run_host_port_scan(scanner: &Scanner, targets: &Targets) -> std::io::Result<Vec<PortStatus>> {
+    // A host name can have several addresses.
+    let mut printed = HashSet::new();
+    let mut on_event = |event| {
+        if let ScanEvent::Scanned {
+            status: Some(PortStatus::Open(socket)),
+            ..
+        } = event
+        {
+            for line in host_port_lines(targets, socket) {
+                if !printed.contains(&line) {
+                    println_safe(format_args!("{line}"));
+                    printed.insert(line);
+                }
+            }
+        }
+    };
+    Ok(scan_runtime()?.block_on(scanner.run_with_events(&mut on_event)))
+}
+
+/// An open port as `host:port`, once for each thing that the user called the
+/// host.
+fn host_port_lines(targets: &Targets, socket: SocketAddr) -> Vec<String> {
+    let port = socket.port();
+    targets
+        .labels(socket.ip())
+        .iter()
+        .map(|label| match label.parse::<IpAddr>() {
+            // This has the brackets that IPv6 needs.
+            Ok(ip) => SocketAddr::new(ip, port).to_string(),
+            Err(_) => format!("{label}:{port}"),
+        })
+        .collect()
+}
+
 fn scan_runtime() -> std::io::Result<tokio::runtime::Runtime> {
     tokio::runtime::Builder::new_current_thread()
         .enable_io()
@@ -494,11 +587,7 @@ fn adjust_ulimit_size(opts: &Opts) -> usize {
                 opts.accessible
             );
         } else {
-            warning!(
-                "ERROR. Failed to set ulimit value.",
-                opts.greppable,
-                opts.accessible
-            );
+            warn_about_scan(opts, "ERROR. Failed to set ulimit value.");
         }
     }
 
@@ -515,9 +604,7 @@ fn infer_batch_size(opts: &Opts, ulimit: usize) -> usize {
 
     // Adjust the batch size when the ulimit value is lower than the desired batch size
     if ulimit < batch_size {
-        warning!("File limit is lower than default batch size. Consider upping with --ulimit. May cause harm to sensitive servers",
-            opts.greppable, opts.accessible
-        );
+        warn_about_scan(opts, "File limit is lower than default batch size. Consider upping with --ulimit. May cause harm to sensitive servers");
 
         // When the OS supports high file limits like 8000, but the user
         // selected a batch size higher than this we should reduce it to
@@ -526,7 +613,7 @@ fn infer_batch_size(opts: &Opts, ulimit: usize) -> usize {
             // ulimit is smaller than average batch size
             // user must have very small ulimit
             // decrease batch size to half of ulimit
-            warning!("Your file limit is very small, which negatively impacts RustScan's speed. Use the Docker image, or up the Ulimit with '--ulimit 5000'. ", opts.greppable, opts.accessible);
+            warn_about_scan(opts, "Your file limit is very small, which negatively impacts RustScan's speed. Use the Docker image, or up the Ulimit with '--ulimit 5000'. ");
             info!("Halving batch_size because ulimit is smaller than average batch size");
             batch_size = ulimit / 2;
         } else if ulimit > DEFAULT_FILE_DESCRIPTORS_LIMIT {
