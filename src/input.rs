@@ -347,10 +347,11 @@ pub struct Opts {
     )]
     pub scan_type: ScanType,
 
-    /// Which scripts to run on hosts with open ports: "default" is Nmap,
-    /// "custom" the scripts selected by ~/.rustscan_scripts.toml and "none"
-    /// nothing. "list" shows which custom scripts would run, and why, without
-    /// scanning. See docs/scripting.md.
+    /// What to run on hosts with open ports. "default" runs Nmap on those
+    /// ports, without any Nmap scripts; for Nmap's default scripts, use
+    /// "--nse default". "custom" runs the scripts selected by
+    /// ~/.rustscan_scripts.toml, and "none" nothing. "list" shows which custom
+    /// scripts would run, and why, without scanning. See docs/scripting.md.
     #[arg(long, value_enum, ignore_case = true, default_value = "default")]
     pub scripts: ScriptsRequired,
 
@@ -378,10 +379,11 @@ pub struct Opts {
     )]
     pub scripts_output: ScriptsOutput,
 
-    /// Run Nmap with these NSE scripts, instead of the default Nmap call.
+    /// Run Nmap with these NSE scripts, instead of the default Nmap call,
+    /// which runs none. "--nse default" runs Nmap's default scripts.
     /// Takes the same as "nmap --script": names, categories, files, folders
     /// with a "/" at the end, and expressions. Examples: 'vuln',
-    /// 'default and safe', './my-scripts/'. See docs/scripting.md.
+    /// 'default and safe', './my-scripts/'. See docs/nse.md.
     #[arg(
         long,
         value_name = "SCRIPTS",
@@ -421,7 +423,8 @@ pub struct Opts {
     /// The Script arguments to run.
     /// To use the argument -A, end RustScan's args with '-- -A'.
     /// Example: 'rustscan -t 1500 -a 127.0.0.1 -- -A -sC'.
-    /// This command adds -Pn -vvv -p $PORTS automatically to nmap.
+    /// They go to the end of the Nmap command, which already has -vvv and the
+    /// open ports with -p. -sC runs Nmap's default scripts, like '--nse default'.
     /// For things like --script '(safe and vuln)' enclose it in quotations marks \"'(safe and vuln)'\"
     #[arg(last = true)]
     pub command: Vec<String>,

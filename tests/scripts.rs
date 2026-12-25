@@ -456,6 +456,42 @@ fn greppable_mode_works_without_nmap() {
     );
 }
 
+/// The open ports are what a scan is for, so the default Nmap call must not
+/// cost the user those.
+#[test]
+fn the_default_scan_lists_the_open_ports_without_nmap() {
+    let (_listener, port) = listen();
+    let run = |arguments: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_rustscan"))
+            .args(["--no-config", "--accessible", "-b", "10"])
+            .args(["-a", "127.0.0.1", "-p", &port])
+            .args(arguments)
+            .env("PATH", "")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert_eq!(output.status.code(), Some(0), "{}{}", stdout, stderr);
+        (stdout, stderr)
+    };
+    let warning = "Nmap is not installed or not in PATH";
+
+    for arguments in [&[][..], &["--scripts", "default", "--", "-sC"]] {
+        let (stdout, _) = run(arguments);
+        assert!(stdout.contains(warning), "{}", stdout);
+        assert!(stdout.contains("Install"), "{}", stdout);
+        let ports = format!("127.0.0.1 -> [{port}]");
+        assert!(stdout.contains(&ports), "{}", stdout);
+    }
+
+    let (stdout, stderr) = run(&["--scripts-output", "json"]);
+    assert!(stderr.contains(warning), "{}", stderr);
+    let host: Value = serde_json::from_str(&stdout).unwrap();
+    let port: u16 = port.parse().unwrap();
+    assert_eq!(host["open_ports"], serde_json::json!([port]));
+    assert_eq!(host["scripts"], serde_json::json!([]));
+}
+
 #[test]
 fn warnings_stay_out_of_json_output() {
     // Nothing answers here, so RustScan stops after it has read its options.
@@ -861,18 +897,27 @@ fn nse_without_nmap_says_how_to_install_it() {
     if can_run("nmap") {
         return;
     }
-    let output = Scripts::new("no nmap")
-        .command(&["--nse-list"])
-        .env("PATH", "")
-        .output()
-        .unwrap();
+    let scripts = Scripts::new("no nmap");
+    for arguments in [
+        &["--nse-list"][..],
+        &[
+            "--nse",
+            "default",
+            "--scripts",
+            "default",
+            "-a",
+            "127.0.0.1",
+        ],
+    ] {
+        let output = scripts.command(arguments).env("PATH", "").output().unwrap();
 
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert_eq!(output.status.code(), Some(1), "{}", stderr);
-    assert!(
-        stderr.contains("Nmap, which is not installed"),
-        "{}",
-        stderr
-    );
-    assert!(stderr.contains("Install"), "{}", stderr);
+        let printed = String::from_utf8([output.stdout, output.stderr].concat()).unwrap();
+        assert_eq!(output.status.code(), Some(1), "{}", printed);
+        assert!(
+            printed.contains("Nmap, which is not installed"),
+            "{}",
+            printed
+        );
+        assert!(printed.contains("Install"), "{}", printed);
+    }
 }

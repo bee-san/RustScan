@@ -10,6 +10,10 @@ rustscan -a 192.0.2.7 --nse 'vuln and safe'
 rustscan -a 192.0.2.7 --nse ./my-scripts/
 ```
 
+RustScan does not run any NSE scripts unless you ask for them. Without `--nse`, it
+runs Nmap on the open ports with no scripts, and `--scripts default` means just
+that. Nmap's default scripts are `--nse default`.
+
 To write a script in another language, see the [scripting guide](scripting.md).
 
 ## Options
@@ -25,6 +29,9 @@ In RustScan's config file, the first three are `nse`, `nse_args` and `nse_path`.
 
 `--nse` takes the place of the default Nmap call. `--scripts custom --nse ...`
 runs your [custom scripts](scripting.md) first and then the NSE scripts.
+
+`-sC` or `-A` after `--` only adds Nmap's default scripts if there is no `--nse`.
+To run them as well as others, name both: `--nse 'default or vuln'`.
 
 As with other scripts, Nmap starts on a host as soon as its ports are scanned.
 `--scripts-parallel` sets on how many hosts at a time, `--scripts-timeout` stops

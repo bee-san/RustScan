@@ -21,11 +21,23 @@ For the `.nse` scripts of Nmap, see [Nmap's NSE scripts](nse.md).
 
 | Option | What it does |
 | :--- | :--- |
-| `--scripts default` | Runs `nmap -vvv -p {{port}} -{{ipversion}} {{ip}}`. This is the default. |
+| `--scripts default` | Runs `nmap -vvv -p {{port}} -{{ipversion}} {{ip}}`, which runs no Nmap scripts. This is the default. |
 | `--scripts none` | Runs nothing, and lists the open ports. |
 | `--scripts custom` | Runs your own scripts. |
 | `--scripts list` | Shows which scripts `custom` would run, and why. Does not scan. |
 | [`--nse vuln`](nse.md) | Runs Nmap with the NSE scripts you choose, instead of the default Nmap call. |
+
+The "default" in `--scripts default` is RustScan's default, and not the set of
+scripts that Nmap calls `default`:
+
+| You want | Use |
+| :--- | :--- |
+| Nmap on the open ports, without scripts | Nothing, or `--scripts default` |
+| Nmap with its default scripts | `--nse default`, or `-- -sC` |
+| Nmap with the scripts you choose | `--nse 'vuln and safe'`, for example |
+
+Without Nmap, `--scripts default` warns you and lists the open ports. `--nse` is
+an error then.
 
 Everything after `--` is added to the end of the command, for Nmap as well as
 for your own scripts. Placeholders work there too, for example to save a report

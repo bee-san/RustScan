@@ -5,7 +5,8 @@
 //!
 //! ## `--scripts`
 //!
-//! - `default` runs the Nmap call embedded in RustScan.
+//! - `default` runs the Nmap call embedded in RustScan, which has no NSE
+//!   scripts in it. Without Nmap, it runs nothing.
 //! - `none` runs nothing, this replaces the removed `--no-nmap` option.
 //! - `custom` runs the user's own scripts, see below.
 //! - `list` shows what `custom` would run, and why, without scanning.
@@ -93,16 +94,27 @@ pub struct SelectedScripts {
 
 /// Finds the scripts to run for `--scripts` and `--nse`.
 ///
+/// The default Nmap call is left out, with a warning, if there is no Nmap: the
+/// user did not ask for it, and still wants to know the open ports.
+///
 /// # Errors
 ///
-/// Returns an error if the script config or folder can't be read, if a script
-/// can't run because its program is not installed, or if Nmap does not accept
-/// the value of `--nse`.
+/// Returns an error if the script config or folder can't be read, if a custom
+/// script can't run because its program is not installed, or if `--nse` is
+/// given and Nmap is not installed or does not accept its value.
 pub fn init_scripts(opts: &Opts) -> Result<SelectedScripts> {
     let mut selected = match opts.scripts {
         ScriptsRequired::None | ScriptsRequired::List => SelectedScripts::default(),
         // Shows nothing that the call for `--nse` does not show.
         ScriptsRequired::Default if opts.nse.is_some() => SelectedScripts::default(),
+        ScriptsRequired::Default if command::find_programs("nmap").is_empty() => SelectedScripts {
+            scripts: Vec::new(),
+            warnings: vec![format!(
+                "Nmap is not installed or not in PATH, so RustScan only lists the open ports. {}. \
+                 To leave out Nmap and this warning, use `--scripts none`.",
+                nse::INSTALL_HINT
+            )],
+        },
         ScriptsRequired::Default => SelectedScripts {
             scripts: vec![default_script()],
             warnings: Vec::new(),

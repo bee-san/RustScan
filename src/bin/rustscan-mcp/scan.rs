@@ -136,8 +136,9 @@ pub struct ScanParams {
     /// Order of the ports: `serial` (the default), `random`, or `manual` (the ports in the
     /// order given).
     pub scan_order: Option<ScanOrderChoice>,
-    /// Scripts to run on hosts with open ports: `none` (the default), `default` (Nmap) or
-    /// `custom` (the scripts selected by `~/.rustscan_scripts.toml`).
+    /// Scripts to run on hosts with open ports: `none` (the default), `default` (Nmap on the
+    /// open ports, without NSE scripts) or `custom` (the scripts selected by
+    /// `~/.rustscan_scripts.toml`).
     pub scripts: Option<ScriptsChoice>,
     /// Only return the open ports and run no scripts, like `--greppable`. Default false.
     pub greppable: Option<bool>,

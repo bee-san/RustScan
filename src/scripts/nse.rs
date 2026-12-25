@@ -21,7 +21,7 @@ use std::str::SplitWhitespace;
 /// The categories of scripts that can do harm.
 const RISKY_CATEGORIES: [&str; 4] = ["brute", "dos", "exploit", "intrusive"];
 
-const INSTALL_HINT: &str = if cfg!(windows) {
+pub(super) const INSTALL_HINT: &str = if cfg!(windows) {
     "Install it with `winget install Insecure.Nmap`, or from https://nmap.org/download"
 } else if cfg!(target_os = "macos") {
     "Install it with `brew install nmap`, or from https://nmap.org/download"
