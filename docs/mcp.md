@@ -52,7 +52,7 @@ Arguments:
 | `timeout_ms` | `1500` | Milliseconds to wait for each port before calling it closed. |
 | `tries` | `1` | How many times to try a port that gave no answer. |
 | `scan_order` | `serial` | `serial`, `random`, or `manual` (the ports in the order given). |
-| `scripts` | `none` | `none`, `default` (Nmap) or `custom` (the scripts selected by `~/.rustscan_scripts.toml`). See [the scripting guide](scripting.md). |
+| `scripts` | `none` | `none`, `default` (Nmap on the open ports, without NSE scripts) or `custom` (the scripts selected by `~/.rustscan_scripts.toml`). See [the scripting guide](scripting.md). |
 | `greppable` | `false` | Only return the open ports and run no scripts, like `--greppable`. |
 | `exclude_ports` | none | Ports to leave out, in the same format as `ports`. |
 | `udp` | `false` | Scan UDP ports instead of TCP. |

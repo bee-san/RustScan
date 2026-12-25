@@ -92,12 +92,12 @@ fn main() {
     }
 
     let json = opts.scripts_output == ScriptsOutput::Json && !opts.greppable;
-    let run_scripts = opts.runs_scripts();
+    let wants_scripts = opts.runs_scripts();
     // From here on, this silences everything else on stdout, which is what
     // JSON needs too.
     opts.greppable |= json;
 
-    let selected = if run_scripts {
+    let selected = if wants_scripts {
         match init_scripts(&opts) {
             Ok(selected) => selected,
             Err(e) if json => exit_with_error(&format!("Initiating scripts failed!\n{e}")),
@@ -113,6 +113,8 @@ fn main() {
     } else {
         SelectedScripts::default()
     };
+    // Without any, this is the same as `--scripts none`.
+    let run_scripts = !selected.scripts.is_empty();
 
     if !opts.greppable && !opts.accessible && !opts.no_banner {
         print_opening(&opts);
