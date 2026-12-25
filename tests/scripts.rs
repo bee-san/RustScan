@@ -982,7 +982,55 @@ fn json_output_leaves_the_xml_file_of_the_user_alone() {
     assert_eq!(only_result(&output).get("nse"), None);
 }
 
-/// The same with the real Nmap.
+#[test]
+fn the_time_limit_is_for_each_script_of_nmap() {
+    let (_listener, port) = listen();
+    let scripts = add_fake_nmap(Scripts::new("fake limit"));
+
+    for nse in [&[][..], &["--nse", "safe"]] {
+        // The user's own limit has to be last to replace this one.
+        let limit = ["--scripts-timeout", "7", "--", "--script-timeout", "9s"];
+        let (_, arguments) = scripts.run_fake_nmap(&port, &[nse, &limit].concat());
+        let expected = " 127.0.0.1 --script-timeout 7s --script-timeout 9s";
+        assert!(arguments.ends_with(expected), "{}", arguments);
+    }
+}
+
+#[test]
+fn a_slow_nse_script_is_stopped_and_the_others_still_report() {
+    if !has_nmap() {
+        return;
+    }
+    let (_listener, port) = listen();
+    let slow = NSE_SCRIPT.replace("  return {", "  require(\"stdnse\").sleep(60)\n  return {");
+    let scripts = Scripts::new("nse limit")
+        .add_nse(&["safe"])
+        .add_file("my-slow.nse", &slow);
+    let start = Instant::now();
+
+    let output = scripts.run_nse(&[
+        "--nse",
+        "my-*",
+        "--scripts-timeout",
+        "1",
+        "--scripts-output",
+        "json",
+        "-a",
+        "127.0.0.1",
+        "-p",
+        &port,
+    ]);
+
+    assert!(start.elapsed() < Duration::from_secs(30));
+    let result = only_result(&output);
+    assert_eq!(result["timed_out"], false);
+    let results = result["nse"].as_array().unwrap();
+    let names: Vec<&Value> = results.iter().map(|script| &script["id"]).collect();
+    assert_eq!(names, ["my-safe"]);
+}
+
+/// Like [`json_output_leaves_the_xml_file_of_the_user_alone`], with the real
+/// Nmap.
 #[test]
 fn nmap_writes_the_reports_that_are_also_in_the_json_output() {
     if !has_nmap() {
