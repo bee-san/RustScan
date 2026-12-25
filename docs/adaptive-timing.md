@@ -7,7 +7,7 @@ With `--adaptive` it adjusts them to the answers it gets:
 rustscan -a 192.168.1.1 --adaptive
 ```
 
-Or in the [config file](https://github.com/RustScan/RustScan/wiki/Config-File):
+Or in the [config file](config.md):
 
 ```toml
 adaptive = true
