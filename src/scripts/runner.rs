@@ -2,7 +2,7 @@
 
 use super::command::{commands_for, ScriptCommand};
 use super::nmap_xml::{self, NmapScan, NseResult, XmlOutput};
-use super::{process, Host, ScriptFile};
+use super::{process, Host, NucleiFinding, NucleiTemplates, ScriptFile};
 use crate::input::ScriptsOutput;
 use crate::tui::println_safe;
 use crate::{detail, output, warning};
@@ -28,6 +28,8 @@ pub struct RunnerOptions {
     pub output: ScriptsOutput,
     /// Leave out the `[~]` tags, for screen readers.
     pub accessible: bool,
+    /// Run these after the scripts, for `--nuclei`.
+    pub nuclei: Option<Arc<NucleiTemplates>>,
 }
 
 /// What one run of a script did.
@@ -51,6 +53,9 @@ pub struct ScriptResult {
     /// ran, with JSON output.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub nse: Option<Vec<NseResult>>,
+    /// What the templates of `--nuclei` found.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nuclei: Option<Vec<NucleiFinding>>,
 }
 
 impl ScriptResult {
@@ -202,9 +207,10 @@ fn commands_on<'s>(
 
 fn run_on_host(scripts: &[ScriptFile], host: &Host, options: &RunnerOptions) {
     let runs = commands_on(scripts, host);
+    let nuclei = || options.nuclei.as_ref().map(|nuclei| nuclei.run(host));
 
     if options.output == ScriptsOutput::Json {
-        let scripts = runs
+        let mut scripts: Vec<_> = runs
             .into_iter()
             .map(|(script, command)| {
                 let xml = command.as_ref().ok().and_then(|run| run.xml.clone());
@@ -215,13 +221,14 @@ fn run_on_host(scripts: &[ScriptFile], host: &Host, options: &RunnerOptions) {
                 result
             })
             .collect();
+        scripts.extend(nuclei());
         let json = serde_json::to_string(&HostReport { host, scripts })
             .expect("reports have only text keys");
         println_safe(format_args!("{json}"));
         return;
     }
 
-    let message = if runs.is_empty() {
+    let message = if runs.is_empty() && options.nuclei.is_none() {
         format!("No script runs on the open ports of {}", host.ip)
     } else {
         format!("Starting Script(s) on {}", host.ip)
@@ -237,6 +244,9 @@ fn run_on_host(scripts: &[ScriptFile], host: &Host, options: &RunnerOptions) {
             );
         }
         let result = run_script(script, command, options.timeout, None);
+        print_result(&result, host, options);
+    }
+    if let Some(result) = nuclei() {
         print_result(&result, host, options);
     }
 }
@@ -379,6 +389,7 @@ mod tests {
             stderr: String::new(),
             error: None,
             nse: None,
+            nuclei: None,
         };
         let report = HostReport {
             host: &host,

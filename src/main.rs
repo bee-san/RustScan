@@ -8,8 +8,8 @@ use rustscan::output::printable;
 use rustscan::port_strategy::PortStrategy;
 use rustscan::scanner::{check_syn_scan, HostScan, PortStatus, ScanEvent, Scanner};
 use rustscan::scripts::{
-    init_scripts, list_nse_scripts, list_scripts, Host, RunnerOptions, ScriptRunner,
-    SelectedScripts,
+    init_scripts, list_nse_scripts, list_scripts, Host, NucleiTemplates, RunnerOptions,
+    ScriptRunner, SelectedScripts,
 };
 use rustscan::tui::{banner_gradient, print_colored_or_plain, println_safe};
 use rustscan::{detail, funny_opening, warning};
@@ -17,6 +17,7 @@ use rustscan::{detail, funny_opening, warning};
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::string::ToString;
+use std::sync::Arc;
 use std::time::Duration;
 
 use rustscan::address::{parse_targets_with_stdin, Targets, STDIN_TARGET};
@@ -68,6 +69,7 @@ fn main() {
         .validate_platform()
         .and(opts.validate_proxy())
         .and(opts.validate_nse())
+        .and(opts.validate_nuclei())
         .and(opts.validate_tui())
         .and(opts.validate_stdin())
         .and(opts.validate_host_port())
@@ -115,7 +117,11 @@ fn main() {
     let only_ports = opts.prints_only_ports();
     opts.greppable |= json || only_ports;
 
-    let selected = if wants_scripts {
+    let nuclei = opts.nuclei.as_deref().map(|path| {
+        NucleiTemplates::load(path).unwrap_or_else(|e| exit_with_error(&format!("{e:#}")))
+    });
+
+    let mut selected = if wants_scripts {
         match init_scripts(&opts) {
             Ok(selected) => selected,
             Err(e) if json => exit_with_error(&format!("Initiating scripts failed!\n{e}")),
@@ -131,8 +137,11 @@ fn main() {
     } else {
         SelectedScripts::default()
     };
+    selected
+        .warnings
+        .extend(nuclei.as_ref().map(NucleiTemplates::summary));
     // Without any, this is the same as `--scripts none`.
-    let run_scripts = !selected.scripts.is_empty();
+    let run_scripts = !selected.scripts.is_empty() || nuclei.is_some();
 
     if !opts.greppable && !opts.accessible && !opts.no_banner {
         print_opening(&opts);
@@ -196,6 +205,7 @@ fn main() {
                     .then(|| Duration::from_secs(opts.scripts_timeout)),
                 output: opts.scripts_output,
                 accessible: opts.accessible,
+                nuclei: nuclei.map(Arc::new),
             },
         )
     });

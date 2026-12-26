@@ -1,0 +1,81 @@
+# Nuclei templates
+
+RustScan can run [nuclei](https://github.com/projectdiscovery/nuclei) templates
+for HTTP on the open ports it finds. Nuclei does not have to be installed.
+RustScan comes with no templates, so get some first:
+
+```sh
+git clone --depth 1 https://github.com/projectdiscovery/nuclei-templates
+rustscan -a 192.0.2.7 --scripts none --nuclei nuclei-templates/http/exposures
+```
+
+`--nuclei` takes a template or a folder. It runs next to what `--scripts`
+selects, so without `--scripts none` you get the usual Nmap call as well.
+
+Only scan hosts that you are allowed to scan. Some templates send exploits or
+change things on the server, so look at what is in a folder before you run it.
+Every open port gets a request, to see if it speaks HTTP. Some printers print
+that on port 9100; leave it out with `-e 9100`.
+
+## What works
+
+- One request with `method`, `path`, `headers` and `body`. A `path` can be a
+  list, and starts with `{{BaseURL}}` or `{{RootURL}}`. `{{Hostname}}` works too.
+- The matchers `status`, `size`, `word` and `regex`, with `part` (`body`,
+  `header`, `all` or `response`), `condition`, `negative` and `case-insensitive`.
+- `matchers-condition`, `stop-at-first-match`, and `regex` extractors.
+
+A template that uses anything else is skipped as a whole, never run in part.
+RustScan says how many it skipped and what they need:
+
+```text
+nuclei: 312 templates will run, 398 skipped because they need raw (201), dsl (80), ...
+```
+
+`RUST_LOG=debug` shows this for each file. Skipped for now are, among others:
+DSL, raw requests, redirects, payloads, variables, `flow`, interactsh, JSON
+extractors, and every protocol but HTTP.
+
+## How requests are sent
+
+- **HTTPS certificates are not checked**, so that servers with a self-signed or
+  expired one can be scanned. Someone between you and the server could change
+  the answers. TLS 1.2 and 1.3 work, older versions do not.
+- A port gets plain HTTP requests, or HTTPS if it does not answer those
+  normally. If you gave a host name, it is in the `Host` header.
+- At most 8 requests run at once for each host, and `--scripts-parallel` sets
+  the number of hosts. A request may take 10 seconds. After 30 failed ones in a
+  row, RustScan gives up on the port and says so. `--scripts-timeout` does not
+  apply.
+- Only the first 10 MB of a body are looked at.
+- Cookies are not kept from one request to the next, and compressed answers are
+  not unpacked. RustScan does not ask for compression.
+
+`--nuclei` can't be used with `--proxy`, `--udp`, `--tui`, `--greppable` or
+options that print only the ports.
+
+## JSON
+
+With `--scripts-output json`, each host has one more entry in `scripts`:
+
+```json
+{
+  "script": "nuclei",
+  "ports": [80],
+  "error": null,
+  "nuclei": [
+    {
+      "id": "git-config",
+      "name": "Git Configuration - Detect",
+      "severity": "medium",
+      "url": "http://192.0.2.7/.git/config",
+      "matchers": [],
+      "extracted": []
+    }
+  ]
+}
+```
+
+It also has the other fields of a [script](scripting.md). `ports` are those that
+speak HTTP. `matchers` has the names of the matchers that matched, if they have
+names and one of them is enough. `error` says if requests failed.
