@@ -1,6 +1,7 @@
 //! Runs the `rustscan` binary with `--nuclei` against servers on this machine.
 
 use serde_json::Value;
+use std::convert::TryFrom;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
@@ -9,22 +10,25 @@ use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 use std::sync::Arc;
 use std::thread;
-use tokio_rustls::rustls::{Certificate, PrivateKey, ServerConfig, ServerConnection, StreamOwned};
+use tokio_rustls::rustls::crypto::ring;
+use tokio_rustls::rustls::pki_types::PrivateKeyDer;
+use tokio_rustls::rustls::{ServerConfig, ServerConnection, StreamOwned};
 
 /// Answers every request with 200, a header in lower case, and what was asked
 /// for in the body.
 fn serve(address: &str, tls: bool) -> String {
     let listener = TcpListener::bind((address, 0)).unwrap();
     let port = listener.local_addr().unwrap().port().to_string();
-    let config = ServerConfig::builder()
-        .with_safe_defaults()
+    #[allow(deprecated)] // See `tls_connector` in src/scripts/nuclei.rs.
+    let provider = Arc::new(ring::default_provider());
+    let config = ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
         .with_no_client_auth()
         .with_single_cert(
             // Self-signed, for another name, and expired.
-            vec![Certificate(
-                include_bytes!("../fixtures/nuclei/cert.der").to_vec(),
-            )],
-            PrivateKey(include_bytes!("../fixtures/nuclei/key.der").to_vec()),
+            vec![include_bytes!("../fixtures/nuclei/cert.der")[..].into()],
+            PrivateKeyDer::try_from(&include_bytes!("../fixtures/nuclei/key.der")[..]).unwrap(),
         )
         .unwrap();
     let config = Arc::new(config);
