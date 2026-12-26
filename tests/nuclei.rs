@@ -72,7 +72,7 @@ impl Templates {
         for (id, rest) in templates {
             let text = format!(
                 "id: {id}\ninfo:\n  name: Test\n  severity: low\n  tags: [a, b]\n\
-                 http:\n  - method: GET\n    path: ['{{{{BaseURL}}}}/x?a=<b>#c']\n{rest}"
+                 http:\n  - method: GET\n    path: ['{{{{BaseURL}}}}/<x>?a=<b>#c']\n{rest}"
             );
             fs::write(folder.join("more").join(format!("{id}.yaml")), text).unwrap();
         }
@@ -152,10 +152,10 @@ fn matchers_find_what_they_should() {
     assert_eq!(found(&result), expected);
     let last = &result["nuclei"][5];
     assert_eq!(last["severity"], "low");
-    assert_eq!(last["url"], format!("http://127.0.0.1:{port}/x?a=<b>#c"));
+    assert_eq!(last["url"], format!("http://127.0.0.1:{port}/<x>?a=<b>#c"));
     assert_eq!(
         last["extracted"],
-        serde_json::json!(["/x?a=%3Cb%3E", "1.25"])
+        serde_json::json!(["/%3Cx%3E?a=<b>", "1.25"])
     );
 }
 
@@ -190,7 +190,7 @@ fn templates_that_need_more_are_skipped_whole() {
     let output = folder.run(&["-a", "127.0.0.1", "-p", &port]);
     let stdout = String::from_utf8(output.stdout).unwrap();
     assert!(stdout.contains(expected), "{}", stdout);
-    let url = format!("[low] runs http://127.0.0.1:{port}/x?a=<b>#c\n");
+    let url = format!("[low] runs http://127.0.0.1:{port}/<x>?a=<b>#c\n");
     assert!(stdout.contains(&url), "{}", stdout);
 
     for option in &["--udp", "--greppable", "--proxy=socks5://127.0.0.1:1"] {
@@ -209,7 +209,7 @@ fn https_with_a_bad_certificate_and_the_host_header_work() {
     let finding = &result["nuclei"][0];
     assert_eq!(
         finding["url"],
-        format!("https://127.0.0.1:{port}/x?a=<b>#c")
+        format!("https://127.0.0.1:{port}/<x>?a=<b>#c")
     );
 
     // Some CI systems have no IPv6.

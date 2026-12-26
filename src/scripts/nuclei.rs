@@ -708,11 +708,14 @@ impl<'t> Target<'t> {
 }
 
 /// Escapes what can't be in a URL, and nothing else: some templates are about
-/// paths that are not clean. What comes after a `#` is not sent.
+/// paths that are not clean. As in nuclei, the query keeps characters such as
+/// `<`, which some templates look for in the answer. A `#` ends the URL.
 fn encode(path: &str) -> String {
     let mut out = String::new();
+    let mut in_query = false;
     for byte in path.bytes().take_while(|byte| *byte != b'#') {
-        if byte.is_ascii_graphic() && !b"\"<>\\^`{|}".contains(&byte) {
+        in_query |= byte == b'?';
+        if byte.is_ascii_graphic() && (in_query || !b"\"<>\\^`{|}".contains(&byte)) {
             out.push(byte.into());
         } else {
             let _ = write!(out, "%{byte:02X}");
