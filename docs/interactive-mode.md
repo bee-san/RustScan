@@ -24,8 +24,9 @@ rustscan --tui -a 192.168.0.0/24 -p 1-1000     # Starts to scan
 ```
 
 All other options and the config file work as usual, except for `--greppable`,
-`--host-port` and `--scripts-output`, which are for use without a terminal. The
-targets can't come from stdin (`-a -`), because the keyboard is there.
+`--host-port`, `--scripts-output` and [`--output-json`](saving-results.md) with its
+siblings, which are for use without a terminal. The targets can't come from stdin
+(`-a -`), because the keyboard is there.
 
 The form also shows the command that runs the same scan without `--tui`. Choose
 "Quit and print the command" to use it in a script.

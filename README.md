@@ -62,6 +62,7 @@ Some antivirus programs flag RustScan as a "hacktool", "riskware" or "potentiall
 | :----------------------------------------: | :------------------------------------: | :-------------------------: |
 | :book: [Installation Guide][toc-install] | :books: [Documentation][links-table-2] | :parrot: [Discord][discord] |
 |                                          | :penguin: [ARM Support](docs/arm-support.md) |                           |
+|                                          | :floppy_disk: [Saving the Results](docs/saving-results.md) |                           |
 |                                          | :page_facing_up: [Exporting Nmap Reports](docs/exporting-nmap-reports.md) |                           |
 |                                          | :link: [Pipes: Targets In, Ports Out](docs/pipes.md) |                           |
 |                                          | :scroll: [Scripting Guide](docs/scripting.md) |                           |
@@ -77,6 +78,7 @@ Some antivirus programs flag RustScan as a "hacktool", "riskware" or "potentiall
 - 📖 [Installation Guide][toc-install]
 - 🐋 [Docker Usage][toc-docker-usage]
 - 🐧 [ARM Support](docs/arm-support.md)
+- 💾 [Saving the Results](docs/saving-results.md)
 - 📄 [Exporting Nmap Reports](docs/exporting-nmap-reports.md)
 - 🤝 [SYN Scan](docs/syn-scan.md)
 - ⏱️ [Adaptive Timing](docs/adaptive-timing.md)
@@ -190,6 +192,16 @@ cat hosts.txt | rustscan --host-port -p 80,443 | httpx
 ```
 
 See [RustScan between other programs](docs/pipes.md) for the format of the list and what is printed for host names.
+
+## Saving the results
+
+RustScan writes the ports it finds as JSON, CSV, or XML for programs that read Nmap's files:
+
+```console
+rustscan -a 192.168.0.0/24 --output-json scan.jsonl --output-csv scan.csv --output-xml scan.xml
+```
+
+See [Saving the results](docs/saving-results.md) for the fields and for printing them instead.
 
 ## MCP server
 

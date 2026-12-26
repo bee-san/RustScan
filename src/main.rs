@@ -4,6 +4,7 @@
 
 use rustscan::benchmark::{Benchmark, NamedTimer};
 use rustscan::input::{self, Config, Opts, ScanType, ScriptsOutput, ScriptsRequired};
+use rustscan::output::printable;
 use rustscan::port_strategy::PortStrategy;
 use rustscan::scanner::{check_syn_scan, HostScan, PortStatus, ScanEvent, Scanner};
 use rustscan::scripts::{
@@ -24,7 +25,10 @@ extern crate dirs;
 
 #[cfg(feature = "tui")]
 mod interactive;
+mod report;
 mod stdin;
+
+use report::Outputs;
 
 // Average value for Ubuntu
 #[cfg(unix)]
@@ -53,7 +57,7 @@ fn main() {
     let mut rustscan_bench = NamedTimer::start("RustScan");
 
     let mut opts: Opts = Opts::read();
-    let config = if opts.host_port {
+    let config = if opts.prints_only_ports() {
         Config::try_read(opts.config_path.clone()).unwrap_or_else(|e| exit_with_error(e.trim_end()))
     } else {
         Config::read(opts.config_path.clone())
@@ -66,7 +70,8 @@ fn main() {
         .and(opts.validate_nse())
         .and(opts.validate_tui())
         .and(opts.validate_stdin())
-        .and(opts.validate_host_port());
+        .and(opts.validate_host_port())
+        .and(opts.validate_outputs());
     if let Err(message) = valid {
         eprintln!("error: {message}");
         std::process::exit(2);
@@ -102,11 +107,13 @@ fn main() {
         );
     }
 
+    let outputs = Outputs::new(&opts).unwrap_or_else(|e| exit_with_error(&format!("{e:#}")));
     let json = opts.scripts_output == ScriptsOutput::Json && !opts.greppable;
     let wants_scripts = opts.runs_scripts();
     // From here on, this silences everything else on stdout, which is what
     // JSON and `--host-port` need too.
-    opts.greppable |= json || opts.host_port;
+    let only_ports = opts.prints_only_ports();
+    opts.greppable |= json || only_ports;
 
     let selected = if wants_scripts {
         match init_scripts(&opts) {
@@ -143,7 +150,7 @@ fn main() {
     let targets = parse_targets_with_stdin(&opts, lines.as_deref());
     // `--greppable` hides these, but a list from another program is not
     // something that the user has seen.
-    let to_stderr = opts.host_port || (opts.greppable && lines.is_some());
+    let to_stderr = only_ports || (opts.greppable && lines.is_some());
     for message in &targets.warnings {
         if to_stderr {
             eprintln!("warning: {message}");
@@ -205,12 +212,30 @@ fn main() {
         }
     };
 
-    let mut portscan_bench = NamedTimer::start("Portscan");
-    let scan_result = if opts.host_port {
-        run_host_port_scan(&scanner, &targets)
-    } else {
-        run_scan(&scanner, runner.is_some().then_some(&mut on_host_done))
+    let mut host_port = opts.host_port.then(|| HostPortLines::new(&targets));
+    let mut report = outputs.map(|outputs| outputs.start(&scanner, &targets));
+    let wants_events = host_port.is_some() || report.is_some();
+    let mut on_event = |event| {
+        if let ScanEvent::Scanned {
+            status: Some(status),
+            ..
+        } = event
+        {
+            if let Some(lines) = &mut host_port {
+                lines.print(status);
+            }
+            if let Some(report) = &mut report {
+                report.add(status);
+            }
+        }
     };
+
+    let mut portscan_bench = NamedTimer::start("Portscan");
+    let scan_result = run_scan(
+        &scanner,
+        runner.is_some().then_some(&mut on_host_done),
+        wants_events.then_some(&mut on_event),
+    );
     let scan_result = match scan_result {
         Ok(scan_result) => scan_result,
         Err(e) => {
@@ -236,15 +261,18 @@ fn main() {
         warn_about_scan(&opts, &x);
     }
 
+    // Before the wait for the scripts, which can take long.
+    let is_saved = report.is_none_or(|report| report.finish(&opts));
+
     // The scripts started during the scan; this is the time left for them.
     let mut script_bench = NamedTimer::start("Scripts");
     if let Some(runner) = runner {
         runner.finish();
-    } else if !opts.host_port {
+    } else if !only_ports {
         print_ports(&ports_per_ip);
     }
 
-    if opts.closed && !json {
+    if opts.closed && !json && !only_ports {
         println_safe(format_args!("closed ports:"));
         print_ports(&closed_ports_per_ip);
     }
@@ -256,6 +284,10 @@ fn main() {
     benchmarks.push(rustscan_bench);
     debug!("Benchmarks raw {benchmarks:?}");
     info!("{}", benchmarks.summary());
+
+    if !is_saved {
+        std::process::exit(1);
+    }
 }
 
 /// Prints an error that must not be lost in greppable or JSON output.
@@ -264,10 +296,10 @@ fn exit_with_error(message: &str) -> ! {
     std::process::exit(1);
 }
 
-/// Prints a warning about the scan. `--greppable` and JSON output hide it, and
-/// with `--host-port` it goes to stderr.
+/// Prints a warning about the scan. `--greppable` and the JSON output of
+/// scripts hide it. If stdout is only for the ports, it goes to stderr.
 fn warn_about_scan(opts: &Opts, message: &str) {
-    if opts.host_port {
+    if opts.prints_only_ports() {
         eprintln!("warning: {}", message.trim_end());
     } else {
         warning!(message, opts.greppable, opts.accessible);
@@ -476,38 +508,50 @@ fn host_group(opts: &Opts, batch_size: usize, scripts_during_scan: usize) -> usi
 /// (blocking DNS lookups and file reads) happens before it is created, so it
 /// can never stall the scan, and scripts run on threads of their own.
 ///
-/// `on_host_done` is called as soon as the scan of a host is done.
+/// `on_host_done` is called as soon as the scan of a host is done, and
+/// `on_event` as soon as the scan of a port is done.
 fn run_scan(
     scanner: &Scanner,
     on_host_done: Option<&mut (impl FnMut(HostScan) + Send)>,
+    on_event: Option<&mut (impl FnMut(ScanEvent) + Send)>,
 ) -> std::io::Result<Vec<PortStatus>> {
     let runtime = scan_runtime()?;
-    Ok(match on_host_done {
-        Some(on_host_done) => runtime.block_on(scanner.run_with_hosts(on_host_done)),
-        None => runtime.block_on(scanner.run_with_status()),
+    Ok(match (on_host_done, on_event) {
+        (Some(on_host_done), Some(on_event)) => {
+            runtime.block_on(scanner.run_with_hosts_and_events(on_host_done, on_event))
+        }
+        (Some(on_host_done), None) => runtime.block_on(scanner.run_with_hosts(on_host_done)),
+        (None, Some(on_event)) => runtime.block_on(scanner.run_with_events(on_event)),
+        (None, None) => runtime.block_on(scanner.run_with_status()),
     })
 }
 
-/// Like [`run_scan`], and prints every open port as `host:port` as soon as it
-/// is found.
-fn run_host_port_scan(scanner: &Scanner, targets: &Targets) -> std::io::Result<Vec<PortStatus>> {
-    // A host name can have several addresses.
-    let mut printed = HashSet::new();
-    let mut on_event = |event| {
-        if let ScanEvent::Scanned {
-            status: Some(PortStatus::Open(socket)),
-            ..
-        } = event
-        {
-            for line in host_port_lines(targets, socket) {
-                if !printed.contains(&line) {
-                    println_safe(format_args!("{line}"));
-                    printed.insert(line);
-                }
+/// Prints every open port as `host:port`, for `--host-port`.
+struct HostPortLines<'t> {
+    targets: &'t Targets,
+    /// A host name can have several addresses.
+    printed: HashSet<String>,
+}
+
+impl<'t> HostPortLines<'t> {
+    fn new(targets: &'t Targets) -> Self {
+        Self {
+            targets,
+            printed: HashSet::new(),
+        }
+    }
+
+    fn print(&mut self, status: PortStatus) {
+        let PortStatus::Open(socket) = status else {
+            return;
+        };
+        for line in host_port_lines(self.targets, socket) {
+            if !self.printed.contains(&line) {
+                println_safe(format_args!("{line}"));
+                self.printed.insert(line);
             }
         }
-    };
-    Ok(scan_runtime()?.block_on(scanner.run_with_events(&mut on_event)))
+    }
 }
 
 /// An open port as `host:port`, once for each thing that the user called the
@@ -520,7 +564,8 @@ fn host_port_lines(targets: &Targets, socket: SocketAddr) -> Vec<String> {
         .map(|label| match label.parse::<IpAddr>() {
             // This has the brackets that IPv6 needs.
             Ok(ip) => SocketAddr::new(ip, port).to_string(),
-            Err(_) => format!("{label}:{port}"),
+            // It can be printed on a terminal.
+            Err(_) => format!("{}:{port}", printable(label)),
         })
         .collect()
 }

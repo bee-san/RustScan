@@ -224,6 +224,19 @@ pub enum PortStatus {
     Closed(SocketAddr),
 }
 
+/// How a [`Scanner`] finds out whether a port is open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScanMethod {
+    /// Opens a TCP connection.
+    Connect,
+    /// Sends the first packet of a TCP connection.
+    Syn,
+    /// Asks a SOCKS5 proxy to open a TCP connection.
+    Proxy,
+    /// Sends a UDP packet and waits for an answer.
+    Udp,
+}
+
 /// A step of a running scan, for [`Scanner::run_with_events`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -367,6 +380,25 @@ impl Scanner {
         self
     }
 
+    /// How this scanner scans.
+    pub fn method(&self) -> ScanMethod {
+        if self.udp {
+            ScanMethod::Udp
+        } else if self.proxy.is_some() {
+            ScanMethod::Proxy
+        } else if self.syn {
+            ScanMethod::Syn
+        } else {
+            ScanMethod::Connect
+        }
+    }
+
+    /// The ports that are scanned on each address. A random order is another
+    /// one each time.
+    pub fn ports(&self) -> Vec<u16> {
+        filter_excluded_ports(self.port_strategy.order(), &self.exclude_ports)
+    }
+
     /// Runs scan_range with chunk sizes
     /// If you want to run RustScan normally, this is the entry point used
     /// Returns all open sockets.
@@ -412,6 +444,17 @@ impl Scanner {
         self.run_unconstrained(None, Some(on_event)).await
     }
 
+    /// Does what [`Self::run_with_hosts`] and [`Self::run_with_events`] do in
+    /// one scan.
+    pub async fn run_with_hosts_and_events(
+        &self,
+        on_host_done: &mut (dyn FnMut(HostScan) + Send),
+        on_event: &mut (dyn FnMut(ScanEvent) + Send),
+    ) -> Vec<PortStatus> {
+        self.run_unconstrained(Some(on_host_done), Some(on_event))
+            .await
+    }
+
     async fn run_unconstrained<'c>(
         &self,
         on_host_done: Option<HostCallback<'c>>,
@@ -431,7 +474,7 @@ impl Scanner {
         on_host_done: Option<HostCallback<'c>>,
         on_event: Option<EventCallback<'c>>,
     ) -> Vec<PortStatus> {
-        let ports = filter_excluded_ports(self.port_strategy.order(), &self.exclude_ports);
+        let ports = self.ports();
         let errors = ScanErrors::new(log::log_enabled!(log::Level::Debug), self.ips.len() * 1000);
         let mut results = ScanResults::new(self.stop_after, errors);
         results.hosts = on_host_done.map(|callback| HostTracker::new(ports.len(), callback));

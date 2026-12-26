@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsString;
 use std::fs;
 use std::num::NonZeroUsize;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::address::STDIN_TARGET;
 use crate::scanner::ProxyUrl;
@@ -65,6 +65,35 @@ pub enum ScriptsOutput {
     Text,
     /// One JSON object per line for each host with open ports, and nothing else.
     Json,
+}
+
+/// The formats that the results of the port scan can be written in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutputFormat {
+    /// One JSON object per line for each port.
+    Json,
+    /// Comma-separated values, with a header.
+    Csv,
+    /// The format of Nmap's `-oX`.
+    Xml,
+}
+
+impl OutputFormat {
+    /// The option that asks for this format.
+    pub fn option(self) -> &'static str {
+        match self {
+            Self::Json => "--output-json",
+            Self::Csv => "--output-csv",
+            Self::Xml => "--output-xml",
+        }
+    }
+}
+
+/// The file name that stands for stdout in `--output-json` and the others.
+pub const STDOUT_PATH: &str = "-";
+
+fn is_stdout(path: &Path) -> bool {
+    path == Path::new(STDOUT_PATH)
 }
 
 /// The port ranges to scan, as inclusive `(start, end)` pairs.
@@ -307,6 +336,27 @@ pub struct Opts {
     /// See docs/pipes.md.
     #[arg(long, conflicts_with_all = ["greppable", "scripts_output", "nse", "closed", "tui", "command"])]
     pub host_port: bool,
+
+    /// Save the results of the port scan in this file, as one JSON object per
+    /// line for each open port. "-" prints them as soon as they are found, and
+    /// nothing else: no Nmap, no scripts. The file appears when the port scan
+    /// is complete. See docs/saving-results.md.
+    #[arg(long, value_name = "FILE")]
+    pub output_json: Option<PathBuf>,
+
+    /// Like --output-json, as CSV for spreadsheets, with a header.
+    #[arg(long, value_name = "FILE")]
+    pub output_csv: Option<PathBuf>,
+
+    /// Like --output-json, as XML for programs that read the files of
+    /// "nmap -oX". "-" prints it at the end of the scan.
+    #[arg(long, value_name = "FILE")]
+    pub output_xml: Option<PathBuf>,
+
+    /// Let --output-json, --output-csv and --output-xml replace files that
+    /// already exist. Without this, that is an error.
+    #[arg(long)]
+    pub overwrite: bool,
 
     /// Accessible mode. Turns off features which negatively affect screen readers.
     #[arg(long)]
@@ -611,28 +661,120 @@ impl Opts {
     ///
     /// Returns an error that names the other option.
     pub fn validate_host_port(&self) -> Result<(), String> {
+        let conflict = self
+            .other_stdout_option()
+            .or_else(|| self.closed.then_some("--closed"));
+        match conflict {
+            Some(option) if self.host_port => Err(format!(
+                "--host-port only prints open ports and can't be used with {option}. \
+                 Remove one of them from the command line or the config file."
+            )),
+            _ => Ok(()),
+        }
+    }
+
+    /// The formats to write the results in, and the files to write them to.
+    pub fn outputs(&self) -> impl Iterator<Item = (OutputFormat, &Path)> {
+        let outputs = [
+            (OutputFormat::Json, &self.output_json),
+            (OutputFormat::Csv, &self.output_csv),
+            (OutputFormat::Xml, &self.output_xml),
+        ];
+        // In this edition, `outputs.into_iter()` has references.
+        IntoIterator::into_iter(outputs)
+            .filter_map(|(format, path)| Some((format, path.as_deref()?)))
+    }
+
+    /// The format to print the results in. Nothing else may be printed then.
+    pub fn stdout_format(&self) -> Option<OutputFormat> {
+        self.outputs()
+            .find_map(|(format, path)| is_stdout(path).then_some(format))
+    }
+
+    /// The files to write the results to.
+    pub fn output_files(&self) -> impl Iterator<Item = (OutputFormat, &Path)> {
+        self.outputs().filter(|(_, path)| !is_stdout(path))
+    }
+
+    /// Whether stdout is for the open ports in a format for other programs,
+    /// and for nothing else.
+    pub fn prints_only_ports(&self) -> bool {
+        self.host_port || self.stdout_format().is_some()
+    }
+
+    /// Checks that the results can be written where the options say.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if stdout or a file is to be used for two things.
+    pub fn validate_outputs(&self) -> Result<(), String> {
+        let outputs: Vec<_> = self.outputs().collect();
+        if outputs.is_empty() {
+            return Ok(());
+        }
+        if self.is_interactive() {
+            return Err(format!(
+                "--tui does not write results. Remove it or {}.",
+                outputs[0].0.option()
+            ));
+        }
+
+        for (i, (format, path)) in outputs.iter().enumerate() {
+            let full = |path: &Path| std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
+            let same = outputs[..i].iter().find(|(_, p)| full(p) == full(path));
+            if let Some((other, _)) = same {
+                return Err(format!(
+                    "{} and {} can't both write to {}. Give one of them another file.",
+                    other.option(),
+                    format.option(),
+                    if is_stdout(path) {
+                        "stdout".to_owned()
+                    } else {
+                        path.display().to_string()
+                    }
+                ));
+            }
+        }
+
+        let Some(format) = self.stdout_format() else {
+            return Ok(());
+        };
+        let conflict = if self.host_port {
+            Some("--host-port")
+        } else if self.cli_args.contains("command") {
+            Some("arguments after --")
+        } else {
+            self.other_stdout_option()
+        };
+        match conflict {
+            Some(other) => Err(format!(
+                "{} - only prints results and can't be used with {other}. Give it a file name, \
+                 or remove one of them from the command line or the config file.",
+                format.option()
+            )),
+            None => Ok(()),
+        }
+    }
+
+    /// The option, if any, that asks for something on stdout that programs
+    /// which only want the ports can't read.
+    fn other_stdout_option(&self) -> Option<&'static str> {
         let wants_scripts = match self.scripts {
             ScriptsRequired::Custom => true,
             // This can also be there because nobody asked for anything else.
             ScriptsRequired::Default => self.cli_args.contains("scripts"),
             ScriptsRequired::None | ScriptsRequired::List => false,
         };
-        let conflicts = [
-            (self.greppable, "--greppable"),
-            (
-                self.scripts_output == ScriptsOutput::Json,
-                "--scripts-output json",
-            ),
-            (wants_scripts, "--scripts"),
-            (self.nse.is_some(), "--nse"),
-            (self.closed, "--closed"),
-        ];
-        match conflicts.iter().find(|(is_set, _)| *is_set) {
-            Some((_, option)) if self.host_port => Err(format!(
-                "--host-port only prints open ports and can't be used with {option}. \
-                 Remove one of them from the command line or the config file."
-            )),
-            _ => Ok(()),
+        if self.greppable {
+            Some("--greppable")
+        } else if self.scripts_output == ScriptsOutput::Json {
+            Some("--scripts-output json")
+        } else if wants_scripts {
+            Some("--scripts")
+        } else if self.nse.is_some() {
+            Some("--nse")
+        } else {
+            None
         }
     }
 
@@ -641,13 +783,18 @@ impl Opts {
         self.addresses.iter().any(|address| address == STDIN_TARGET)
     }
 
+    /// Whether this is the interactive mode, which `--accessible` turns off.
+    fn is_interactive(&self) -> bool {
+        self.tui && !self.accessible
+    }
+
     /// Checks that `--tui` does not have to share stdin with the targets.
     ///
     /// # Errors
     ///
     /// Returns an error if it does.
     pub fn validate_stdin(&self) -> Result<(), String> {
-        if self.tui && !self.accessible && self.has_stdin_target() {
+        if self.is_interactive() && self.has_stdin_target() {
             return Err(
                 "--tui reads the keyboard from stdin, so the targets can't come from there. \
                  Remove --tui, or name the targets or a file with --addresses."
@@ -657,14 +804,14 @@ impl Opts {
         Ok(())
     }
 
-    /// Whether scripts or Nmap run on hosts with open ports. Greppable mode
-    /// and `--host-port` only list the ports.
+    /// Whether scripts or Nmap run on hosts with open ports. Greppable mode,
+    /// `--host-port` and results on stdout only list the ports.
     pub fn runs_scripts(&self) -> bool {
         let is_selected = matches!(
             self.scripts,
             ScriptsRequired::Default | ScriptsRequired::Custom
         );
-        !self.greppable && !self.host_port && (is_selected || self.nse.is_some())
+        !self.greppable && !self.prints_only_ports() && (is_selected || self.nse.is_some())
     }
 
     /// Reads the command line arguments into an Opts struct and merge
@@ -686,40 +833,66 @@ impl Opts {
             if self.cli_args.contains("scripts") && !self.cli_args.contains("nse") {
                 self.nse = None;
             }
-            self.merge_host_port();
+            self.merge_stdout();
         }
         self.apply_top_ports(config);
         self.apply_proxy_defaults(config);
     }
 
-    /// Lets the command line win if `--host-port` is given there and an option
-    /// that it excludes in the config file, or the other way round.
-    fn merge_host_port(&mut self) {
-        let is_given = |id: &str| self.cli_args.contains(id);
+    /// Lets the command line win if options there and in the config file want
+    /// different things on stdout.
+    fn merge_stdout(&mut self) {
+        let given = self.cli_args.clone();
+        let is_given = |id: &str| given.contains(id);
 
-        if is_given("host_port") {
-            // clap refuses these next to it, so they are from the config file.
-            self.greppable = false;
-            self.scripts_output = ScriptsOutput::Text;
-            self.nse = None;
-            self.closed = false;
-            if !self.cli_args.contains("scripts") {
+        let outputs_ports = is_given("host_port")
+            || self
+                .outputs_mut()
+                .iter()
+                .any(|(id, path)| is_given(id) && path.as_deref().is_some_and(is_stdout));
+        let outputs_other = ["greppable", "scripts_output", "nse", "tui", "command"]
+            .iter()
+            .any(|id| is_given(id))
+            || (is_given("scripts") && self.scripts != ScriptsRequired::None);
+
+        if outputs_ports {
+            if !is_given("greppable") {
+                self.greppable = false;
+            }
+            if !is_given("scripts_output") {
+                self.scripts_output = ScriptsOutput::Text;
+            }
+            if !is_given("nse") {
+                self.nse = None;
+            }
+            if !is_given("scripts") {
                 self.scripts = ScriptsRequired::None;
             }
-        } else if [
-            "greppable",
-            "scripts_output",
-            "nse",
-            "closed",
-            "tui",
-            "command",
-        ]
-        .iter()
-        .any(|id| is_given(id))
-            || (is_given("scripts") && self.scripts != ScriptsRequired::None)
-        {
+        }
+        if is_given("host_port") {
+            // clap refuses this next to it, so it is from the config file.
+            self.closed = false;
+        } else if outputs_ports || outputs_other || is_given("closed") {
             self.host_port = false;
         }
+        let is_interactive = self.is_interactive();
+        for (id, path) in self.outputs_mut() {
+            let is_stdout = path.as_deref().is_some_and(is_stdout);
+            // The interactive mode can't write files either.
+            let is_unwanted = is_interactive || (is_stdout && (outputs_ports || outputs_other));
+            if is_unwanted && !is_given(id) {
+                *path = None;
+            }
+        }
+    }
+
+    /// The options for files with results, by their ids.
+    fn outputs_mut(&mut self) -> [(&'static str, &mut Option<PathBuf>); 3] {
+        [
+            ("output_json", &mut self.output_json),
+            ("output_csv", &mut self.output_csv),
+            ("output_xml", &mut self.output_xml),
+        ]
     }
 
     fn merge_required(&mut self, config: &Config) {
@@ -739,6 +912,7 @@ impl Opts {
             addresses,
             greppable,
             host_port,
+            overwrite,
             accessible,
             batch_size,
             timeout,
@@ -779,6 +953,9 @@ impl Opts {
             nse,
             nse_args,
             nse_path,
+            output_json,
+            output_csv,
+            output_xml,
             host_group,
             stop_after,
             proxy
@@ -816,11 +993,11 @@ impl Opts {
         self.warn(message);
     }
 
-    /// Prints a warning about the options, on stderr if stdout is for JSON or
-    /// `--host-port`.
+    /// Prints a warning about the options, on stderr if stdout is for another
+    /// program.
     fn warn(&self, message: &str) {
         let json = self.scripts_output == ScriptsOutput::Json && !self.greppable;
-        if json || self.host_port {
+        if json || self.prints_only_ports() {
             eprintln!("warning: {message}");
         } else {
             crate::warning!(message, self.greppable, self.accessible);
@@ -873,6 +1050,10 @@ impl Default for Opts {
             range: None,
             greppable: true,
             host_port: false,
+            output_json: None,
+            output_csv: None,
+            output_xml: None,
+            overwrite: false,
             batch_size: 0,
             timeout: 0,
             tries: 0,
@@ -922,6 +1103,10 @@ pub struct Config {
     range: Option<PortRanges>,
     greppable: Option<bool>,
     host_port: Option<bool>,
+    output_json: Option<PathBuf>,
+    output_csv: Option<PathBuf>,
+    output_xml: Option<PathBuf>,
+    overwrite: Option<bool>,
     accessible: Option<bool>,
     batch_size: Option<usize>,
     timeout: Option<u32>,
@@ -982,6 +1167,11 @@ impl Config {
     /// proxy = "socks5://127.0.0.1:1080"
     /// scan_type = "connect"
     /// adaptive = true
+    ///
+    /// output_json = "scan.jsonl"
+    /// output_csv = "scan.csv"
+    /// output_xml = "scan.xml"
+    /// overwrite = true
     ///
     /// With `host_port = true`, leave out `greppable`, `closed`, `nse`,
     /// `scripts` and `scripts_output`.
@@ -1064,8 +1254,11 @@ mod tests {
     use parameterized::parameterized;
     use std::collections::HashSet;
     use std::num::NonZeroUsize;
+    use std::path::Path;
 
-    use super::{Config, Opts, PortRanges, ScanOrder, ScanType, ScriptsOutput, ScriptsRequired};
+    use super::{
+        Config, Opts, OutputFormat, PortRanges, ScanOrder, ScanType, ScriptsOutput, ScriptsRequired,
+    };
 
     impl Config {
         fn default() -> Self {
@@ -1075,6 +1268,10 @@ mod tests {
                 range: None,
                 greppable: Some(true),
                 host_port: None,
+                output_json: None,
+                output_csv: None,
+                output_xml: None,
+                overwrite: None,
                 batch_size: Some(25_000),
                 timeout: Some(1_000),
                 tries: Some(1),
@@ -1783,6 +1980,115 @@ mod tests {
         ] {
             let opts = merged(&[], &format!("host_port = true\n{other}"));
             assert!(opts.validate_host_port().is_err(), "{}", other);
+        }
+    }
+
+    #[test]
+    fn results_go_to_files_and_stdout() {
+        let opts = merged(&["--output-json", "a", "--output-xml", "-"], "");
+        let files: Vec<_> = opts.output_files().collect();
+        assert_eq!(files, [(OutputFormat::Json, Path::new("a"))]);
+        assert_eq!(opts.stdout_format(), Some(OutputFormat::Xml));
+        assert!(opts.prints_only_ports() && !opts.runs_scripts());
+        assert_eq!(opts.validate_outputs(), Ok(()));
+
+        let opts = merged(
+            &["--output-csv", "b"],
+            "output_json = 'a'\noutput_csv = 'c'",
+        );
+        let files: Vec<_> = opts.output_files().map(|(_, path)| path).collect();
+        assert_eq!(files, [Path::new("a"), Path::new("b")]);
+        assert!(!opts.overwrite && !opts.prints_only_ports() && opts.runs_scripts());
+        assert!(merged(&[], "overwrite = true").overwrite);
+    }
+
+    #[test]
+    fn files_go_with_everything_but_the_interactive_mode() {
+        for other in [
+            &["--greppable"][..],
+            &["--host-port"],
+            &["--scripts-output", "json"],
+            &["--nse", "vuln"],
+            &["--closed"],
+            &["--scripts", "custom"],
+            &["--tui", "--accessible"],
+            &["--", "-A"],
+        ] {
+            let args = [&["--output-json", "a", "--output-csv", "b"], other].concat();
+            let opts = merged(&args, "");
+            assert_eq!(opts.validate_outputs(), Ok(()), "{:?}", other);
+        }
+
+        let error = merged(&["--tui", "--output-csv", "a"], "").validate_outputs();
+        assert!(error.unwrap_err().contains("--tui"));
+        let opts = merged(&["--tui"], "output_json = 'a'\noutput_csv = '-'");
+        assert_eq!(opts.outputs().count(), 0);
+        let opts = merged(&["--tui"], "output_json = 'a'\naccessible = true");
+        assert_eq!(opts.output_files().count(), 1);
+    }
+
+    #[test]
+    fn results_on_stdout_exclude_other_output() {
+        for (other, name) in [
+            (&["--greppable"][..], "--greppable"),
+            (&["--host-port"], "--host-port"),
+            (&["--scripts-output", "json"], "--scripts-output json"),
+            (&["--nse", "vuln"], "--nse"),
+            (&["--scripts", "default"], "--scripts"),
+            (&["--output-xml", "-"], "--output-xml"),
+            (&["--", "-A"], "arguments after --"),
+        ] {
+            // Also without a config file.
+            for config in [&[][..], &["--no-config"]] {
+                let args = [&["--output-json", "-"], config, other].concat();
+                let error = merged(&args, "").validate_outputs().unwrap_err();
+                assert!(error.contains("--output-json"), "{}", error);
+                assert!(error.contains(name), "{}", error);
+            }
+        }
+        for other in [&["--scripts", "none"][..], &["--closed"], &["--udp"]] {
+            let opts = merged(&[&["--output-json", "-"], other].concat(), "");
+            assert_eq!(opts.validate_outputs(), Ok(()), "{:?}", other);
+        }
+    }
+
+    #[test]
+    fn two_formats_need_two_files() {
+        for (json, csv) in [("a", "a"), ("a", "./a"), ("-", "-")] {
+            let opts = merged(&["--output-json", json, "--output-csv", csv], "");
+            assert!(opts.validate_outputs().is_err(), "{} {}", json, csv);
+        }
+    }
+
+    #[test]
+    fn the_command_line_decides_what_stdout_is_for() {
+        let others = "greppable = true\nhost_port = true\nscripts_output = 'json'\n\
+                      nse = 'vuln'\nscripts = 'custom'\ncommand = ['-A']\n\
+                      output_csv = '-'\noutput_xml = 'a.xml'\nclosed = true";
+        let opts = merged(&["--output-json", "-"], others);
+        assert_eq!(opts.stdout_format(), Some(OutputFormat::Json));
+        assert_eq!(opts.output_files().count(), 1);
+        assert!(!opts.greppable && !opts.host_port && opts.closed && !opts.runs_scripts());
+        assert_eq!(opts.validate_outputs(), Ok(()));
+
+        for args in [
+            &["--greppable"][..],
+            &["--host-port"],
+            &["--scripts-output", "json"],
+            &["--nse", "vuln"],
+            &["--scripts", "default"],
+            &["--", "-A"],
+        ] {
+            let opts = merged(args, "output_json = '-'\noutput_csv = 'a.csv'");
+            assert_eq!(opts.stdout_format(), None, "{:?}", args);
+            assert_eq!(opts.output_files().count(), 1);
+            assert_eq!(opts.validate_outputs(), Ok(()));
+        }
+
+        // Both are in the config file, so neither of them wins.
+        for other in ["greppable = true", "host_port = true", "nse = 'vuln'"] {
+            let opts = merged(&[], &format!("output_json = '-'\n{other}"));
+            assert!(opts.validate_outputs().is_err(), "{}", other);
         }
     }
 

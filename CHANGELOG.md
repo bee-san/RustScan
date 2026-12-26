@@ -6,6 +6,7 @@ Releases before 3.0.0 are described on the [releases page](https://github.com/be
 
 - Targets can be piped in, one per line: `cat hosts.txt | rustscan`, or `-a -`. See [docs/pipes.md](docs/pipes.md).
 - `--host-port` prints each open port as `host:port` as soon as it is found, and nothing else, for the next program in a pipe. A host given by name is printed with its name.
+- `--output-json`, `--output-csv` and `--output-xml` save the ports that were found, without running a script. The XML is for programs that read `nmap -oX`. With `-` as the file, the results are printed. See [docs/saving-results.md](docs/saving-results.md). (#213, #90)
 
 ## 3.0.0 (2026-12-25)
 

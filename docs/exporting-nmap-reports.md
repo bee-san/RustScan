@@ -5,6 +5,9 @@ command line is appended to that Nmap invocation. That makes it easy to keep
 Nmap's own reports (XML, greppable, normal output) with `-oA` / `-oX` / `-oN` /
 `-oG`.
 
+If you only need the open ports, RustScan can write them itself, also as XML in
+Nmap's format. See [Saving the results](saving-results.md).
+
 ## Local runs
 
 Point Nmap's output flag at a path on your machine:
