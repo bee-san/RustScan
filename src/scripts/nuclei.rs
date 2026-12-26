@@ -20,15 +20,17 @@ use std::convert::TryFrom;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 use std::{fmt::Write, fs, io};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite};
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
-use tokio_rustls::rustls::client::{
+use tokio_rustls::rustls::client::danger::{
     HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier,
 };
-use tokio_rustls::rustls::{self, Certificate, ClientConfig, DigitallySignedStruct, ServerName};
+use tokio_rustls::rustls::crypto::{ring, CryptoProvider};
+use tokio_rustls::rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use tokio_rustls::rustls::{self, ClientConfig, DigitallySignedStruct, SignatureScheme};
 use tokio_rustls::TlsConnector;
 
 /// For one request, from connecting to the end of the answer.
@@ -561,7 +563,7 @@ struct Target<'t> {
     authority: String,
     /// The URL without a path.
     base: String,
-    server_name: ServerName,
+    server_name: ServerName<'static>,
     tls: Option<&'t TlsConnector>,
     failures: RefCell<Vec<String>>,
     failures_in_a_row: Cell<usize>,
@@ -591,7 +593,7 @@ impl<'t> Target<'t> {
             (_, IpAddr::V6(ip)) => format!("[{ip}]"),
             (_, ip) => ip.to_string(),
         };
-        let server_name = ServerName::try_from(name.as_str());
+        let server_name = ServerName::try_from(name.clone());
         let (scheme, authority) = match (tls.is_some(), port) {
             (false, 80) => ("http", name),
             (false, _) => ("http", format!("{name}:{port}")),
@@ -600,7 +602,7 @@ impl<'t> Target<'t> {
         };
         Self {
             address: SocketAddr::new(host.ip, port),
-            server_name: server_name.unwrap_or(ServerName::IpAddress(host.ip)),
+            server_name: server_name.unwrap_or_else(|_| host.ip.into()),
             base: format!("{scheme}://{authority}"),
             authority,
             tls,
@@ -861,9 +863,15 @@ async fn read_exactly(
 }
 
 fn tls_connector() -> TlsConnector {
-    let config = ClientConfig::builder()
-        .with_safe_defaults()
-        .with_custom_certificate_verifier(Arc::new(AnyCertificate))
+    // Deprecated because it has no post-quantum key exchange. The other one,
+    // aws-lc-rs, needs a C compiler for every system that RustScan is built for.
+    #[allow(deprecated)]
+    let provider = Arc::new(ring::default_provider());
+    let config = ClientConfig::builder_with_provider(Arc::clone(&provider))
+        .with_safe_default_protocol_versions()
+        .expect("ring has ciphers for TLS 1.2 and 1.3")
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(AnyCertificate(provider)))
         .with_no_client_auth();
     TlsConnector::from(Arc::new(config))
 }
@@ -871,17 +879,17 @@ fn tls_connector() -> TlsConnector {
 /// Accepts every certificate, like nuclei: a scanner has to look at servers
 /// with a certificate that is self-signed, expired or for another name, and
 /// sends them no secrets.
-struct AnyCertificate;
+#[derive(Debug)]
+struct AnyCertificate(Arc<CryptoProvider>);
 
 impl ServerCertVerifier for AnyCertificate {
     fn verify_server_cert(
         &self,
-        _: &Certificate,
-        _: &[Certificate],
-        _: &ServerName,
-        _: &mut dyn Iterator<Item = &[u8]>,
+        _: &CertificateDer<'_>,
+        _: &[CertificateDer<'_>],
+        _: &ServerName<'_>,
         _: &[u8],
-        _: SystemTime,
+        _: UnixTime,
     ) -> Result<ServerCertVerified, rustls::Error> {
         Ok(ServerCertVerified::assertion())
     }
@@ -890,7 +898,7 @@ impl ServerCertVerifier for AnyCertificate {
     fn verify_tls12_signature(
         &self,
         _: &[u8],
-        _: &Certificate,
+        _: &CertificateDer<'_>,
         _: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
         Ok(HandshakeSignatureValid::assertion())
@@ -899,9 +907,13 @@ impl ServerCertVerifier for AnyCertificate {
     fn verify_tls13_signature(
         &self,
         _: &[u8],
-        _: &Certificate,
+        _: &CertificateDer<'_>,
         _: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
         Ok(HandshakeSignatureValid::assertion())
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.0.signature_verification_algorithms.supported_schemes()
     }
 }
