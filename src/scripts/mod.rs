@@ -41,6 +41,7 @@ mod command;
 mod header;
 mod nmap_xml;
 mod nse;
+mod nuclei;
 mod process;
 mod runner;
 mod services;
@@ -49,6 +50,7 @@ pub use command::{commands_for, ScriptCommand};
 pub use header::ScriptFile;
 pub use nmap_xml::{NseResult, XmlOutput};
 pub use nse::{list as list_nse_scripts, NseCall};
+pub use nuclei::{NucleiFinding, NucleiTemplates};
 pub use runner::{run_scripts, RunnerOptions, ScriptEvent, ScriptResult, ScriptRunner};
 pub use services::name_of as service_name;
 

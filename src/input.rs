@@ -480,6 +480,13 @@ pub struct Opts {
     #[arg(long)]
     pub nse_list: bool,
 
+    /// Run nuclei's HTTP templates on the open ports: a template file, or a
+    /// folder of them. Nuclei is not needed. Templates that use more than the
+    /// basic features are skipped and counted. HTTPS certificates are not
+    /// checked. See docs/nuclei.md.
+    #[arg(long, value_name = "PATH")]
+    pub nuclei: Option<PathBuf>,
+
     /// How many hosts to scan at a time. Scripts start on a host once all its
     /// ports are scanned, so with fewer hosts at a time the first scripts
     /// start sooner. 0 scans all hosts together, which is the gentlest on each
@@ -653,6 +660,28 @@ impl Opts {
                 .to_owned());
         }
         Ok(())
+    }
+
+    /// Checks that the other options work with `--nuclei`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error that names the other option.
+    pub fn validate_nuclei(&self) -> Result<(), String> {
+        let conflicts = [
+            // The templates would connect to the target directly.
+            (self.proxy.is_some(), "--proxy"),
+            (self.udp, "--udp"),
+            (self.is_interactive(), "--tui"),
+            (self.greppable, "--greppable"),
+            (self.prints_only_ports(), "--host-port or results on stdout"),
+        ];
+        match conflicts.iter().find(|(is_given, _)| *is_given) {
+            Some((_, option)) if self.nuclei.is_some() => {
+                Err(format!("--nuclei can't be used with {option}."))
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Checks that no other option asks for what `--host-port` leaves out.
@@ -1075,6 +1104,7 @@ impl Default for Opts {
             nse_args: None,
             nse_path: None,
             nse_list: false,
+            nuclei: None,
             host_group: None,
             config_path: None,
             exclude_ports: None,
