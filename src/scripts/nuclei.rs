@@ -396,6 +396,10 @@ impl Request {
                 return Err(format!("{:?} extractors", extractor.kind).to_lowercase());
             }
             extractor.patterns = compile(&extractor.regex)?;
+            let has_group = |pattern: &Regex| extractor.group < pattern.captures_len();
+            if !extractor.patterns.iter().all(has_group) {
+                return Err("a valid HTTP template".to_owned());
+            }
         }
         Ok(())
     }
@@ -492,6 +496,10 @@ impl Condition {
 }
 
 fn compile(patterns: &[String]) -> Result<Vec<Regex>, String> {
+    // It would match everything, so nuclei refuses it.
+    if patterns.iter().any(String::is_empty) {
+        return Err("a valid HTTP template".to_owned());
+    }
     compile_rust(patterns.iter().map(|pattern| from_go_regex(pattern)))
 }
 
