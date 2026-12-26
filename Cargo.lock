@@ -2089,6 +2089,7 @@ dependencies = [
  "rand",
  "ratatui",
  "regex",
+ "resolv-conf",
  "rlimit",
  "rmcp",
  "rmcp-macros",

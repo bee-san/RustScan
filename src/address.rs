@@ -487,12 +487,11 @@ fn windows_system_root_missing() -> bool {
     cfg!(windows) && std::env::var_os("SystemRoot").is_none()
 }
 
-/// The name servers and options of the system, e.g. from `/etc/resolv.conf`
-/// on *nix or the registry on Windows.
+/// The name servers and options of the system, from the registry.
 ///
 /// Returns an error without touching the system configuration when doing so
-/// would panic inside hickory-resolver: see [`windows_system_root_missing`],
-/// and on Android it asks the app around it, which a command doesn't have.
+/// would panic inside hickory-resolver (see [`windows_system_root_missing`]).
+#[cfg(windows)]
 fn system_config() -> io::Result<(ResolverConfig, ResolverOpts)> {
     if windows_system_root_missing() {
         debug!("SystemRoot is not set; skipping system resolver configuration");
@@ -501,11 +500,43 @@ fn system_config() -> io::Result<(ResolverConfig, ResolverOpts)> {
             "SystemRoot environment variable is not set",
         ));
     }
-    if cfg!(target_os = "android") {
-        return Err(io::ErrorKind::Unsupported.into());
-    }
 
     hickory_resolver::system_conf::read_system_conf().map_err(io::Error::other)
+}
+
+/// The name servers and options of the system, from `/etc/resolv.conf`.
+#[cfg(unix)]
+fn system_config() -> io::Result<(ResolverConfig, ResolverOpts)> {
+    parse_resolv_conf(&fs::read("/etc/resolv.conf")?)
+}
+
+/// The name servers and options in the text of a `resolv.conf`. What can't be
+/// read in it is left out.
+#[cfg(unix)]
+fn parse_resolv_conf(text: &[u8]) -> io::Result<(ResolverConfig, ResolverOpts)> {
+    use hickory_resolver::proto::rr::Name;
+
+    let (found, _) = resolv_conf::Config::parse_with_errors(text);
+    let servers: Vec<_> = found
+        .nameservers
+        .iter()
+        .map(|ip| NameServerConfig::udp_and_tcp(ip.into()))
+        .collect();
+    if servers.is_empty() {
+        return Err(io::ErrorKind::NotFound.into());
+    }
+    let domain = found.get_system_domain();
+    let domain = domain.and_then(|domain| Name::from_str(&domain).ok());
+    let search = found.get_last_search_or_domain();
+    let search = search.filter_map(|domain| Name::from_str_relaxed(domain).ok());
+    let config = ResolverConfig::from_parts(domain, search.collect(), servers);
+
+    let mut options = ResolverOpts::default();
+    options.ndots = found.ndots as usize;
+    options.timeout = std::time::Duration::from_secs(found.timeout.into());
+    options.attempts = found.attempts as usize;
+    options.edns0 = found.edns0;
+    Ok((config, options))
 }
 
 /// Parses and input file of IPs for use in DNS resolution.
@@ -720,6 +751,21 @@ mod tests {
         assert_eq!(resolver.lookup_ip("scan.test."), [ip("192.0.2.7")]);
         assert!(resolver.lookup_ip("other.test.").is_empty());
         assert!(resolver.lookup_ip("not a name..").is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolv_conf_has_the_name_servers_of_the_system() {
+        let text = b"# A comment\nnameserver 192.0.2.1\nnameserver fe80::1%en0\n\
+            search home.test office.test\noptions ndots:2 timeout:3 nonsense\n";
+        let (config, options) = super::parse_resolv_conf(text).unwrap();
+        let servers: Vec<_> = config.name_servers().iter().map(|s| s.ip).collect();
+        assert_eq!(servers, [ip("192.0.2.1"), ip("fe80::1")]);
+        let search: Vec<_> = config.search().iter().map(|n| n.to_string()).collect();
+        assert_eq!(search, ["home.test", "office.test"]);
+        assert_eq!((options.ndots, options.timeout.as_secs()), (2, 3));
+
+        assert!(super::parse_resolv_conf(b"search home.test\n").is_err());
     }
 
     #[test]
