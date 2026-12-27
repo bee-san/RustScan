@@ -246,6 +246,36 @@ fn an_answer_that_ends_too_early_is_still_looked_at() {
 }
 
 #[test]
+fn only_the_answer_itself_is_looked_at() {
+    let size = "    matchers:\n      - type: size\n        size: [2]\n";
+    let folder = Templates::new("answer", &[("size", size)]);
+    let early = "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 103 Early Hints\r\nLink: x\r\n\r\n";
+    let answer = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok, and more";
+    let port = serve_bytes(format!("{early}{answer}").into());
+    let (result, _) = folder.run_json("127.0.0.1", &port);
+    assert_eq!(found(&result), ["size"]);
+}
+
+#[test]
+fn templates_for_another_host_are_skipped() {
+    let folder = Templates::new("host", &[("runs", "")]);
+    let others = [
+        "{{BaseURL}}.example/",
+        "{{BaseURL}}@example/",
+        "http://example/",
+    ];
+    for (n, path) in others.iter().enumerate() {
+        let text = format!(
+            "id: other\ninfo:\n  name: Test\nhttp:\n  - method: GET\n    path: ['{path}']\n"
+        );
+        fs::write(folder.0.join(format!("{n}.yaml")), text).unwrap();
+    }
+    let (_, stderr) = folder.run_json("127.0.0.1", &serve("127.0.0.1", false));
+    let expected = "nuclei: 1 templates will run, 3 skipped because they need another path than {{BaseURL}}/... (3)";
+    assert!(stderr.contains(expected), "{}", stderr);
+}
+
+#[test]
 fn the_body_of_a_compressed_answer_is_not_judged() {
     let folder = Templates::new(
         "compressed",
