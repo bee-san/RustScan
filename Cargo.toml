@@ -1,6 +1,6 @@
 [package]
 name = "rustscan"
-version = "4.0.0"
+version = "4.0.1"
 authors = ["Autumn <autumn@skerritt.blog>"]
 edition = "2018"
 # Keeps the features of a dependency for Windows out of the other systems.

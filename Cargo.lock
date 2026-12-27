@@ -2078,7 +2078,7 @@ dependencies = [
 
 [[package]]
 name = "rustscan"
-version = "4.0.0"
+version = "4.0.1"
 dependencies = [
  "ansi_term",
  "anstream",

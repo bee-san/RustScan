@@ -9,7 +9,7 @@
 
 use super::{Host, ScriptResult};
 use crate::output::printable;
-use anyhow::{anyhow, bail, ensure, Context, Result};
+use anyhow::{anyhow, ensure, Context, Result};
 use futures::stream::{self, StreamExt};
 use itertools::Itertools;
 use log::debug;
@@ -44,8 +44,12 @@ const MAX_FAILURES: usize = 30;
 /// How many reasons for skipping templates are shown.
 const MAX_NEEDS: usize = 5;
 const MAX_HEAD: u64 = 64 * 1024;
+const COMPRESSED: &str = "the answer is compressed, which RustScan did not ask for";
 /// The rest of a longer body is not looked at.
 const MAX_BODY: usize = 10 * 1024 * 1024;
+/// Of one finding, in bytes. A server chooses what is extracted, and findings
+/// are kept until the end.
+const MAX_EXTRACTED: usize = 16 * 1024;
 
 /// `pack` in `nuclei-templates/update.py` describes the format.
 const BUILT_IN: &[u8] = include_bytes!("../../nuclei-templates/templates.bin");
@@ -392,6 +396,10 @@ impl Template {
             let Some(response) = target.send(request, path).await else {
                 continue;
             };
+            if response.is_compressed && request.reads_body() {
+                target.failures.borrow_mut().push(COMPRESSED.to_owned());
+                continue;
+            }
             if let Some((matchers, extracted)) = request.evaluate(&response) {
                 findings.push(NucleiFinding {
                     id: self.id.clone(),
@@ -433,6 +441,7 @@ impl Request {
         }
         let mut headers = self.headers.iter().flat_map(|(name, value)| [name, value]);
         if headers.any(|text| text.contains(char::is_control))
+            || self.method.is_empty()
             || !self.method.chars().all(|c| c.is_ascii_alphabetic())
         {
             return Err("a valid HTTP template".to_owned());
@@ -458,14 +467,23 @@ impl Request {
         Ok(())
     }
 
+    /// If the result depends on more than the status and the headers.
+    fn reads_body(&self) -> bool {
+        let matchers = self.matchers.iter().filter(|m| m.kind != Kind::Status);
+        let parts = matchers.map(|matcher| matcher.part);
+        parts
+            .chain(self.extractors.iter().map(|extractor| extractor.part))
+            .any(|part| !matches!(part, Part::Header))
+    }
+
     /// The names of the matchers and the extracted texts, if this is a finding.
     fn evaluate(&self, response: &Response) -> Option<(Vec<String>, Vec<String>)> {
         let results: Vec<bool> = self.matchers.iter().map(|m| m.matches(response)).collect();
-        let extracted: BTreeSet<String> = self
-            .extractors
-            .iter()
-            .flat_map(|extractor| extractor.extract(response))
-            .collect();
+        let mut extracted = BTreeSet::new();
+        let mut room = MAX_EXTRACTED;
+        for extractor in &self.extractors {
+            extractor.extract(response, &mut extracted, &mut room);
+        }
         let is_match = if results.is_empty() {
             !extracted.is_empty()
         } else {
@@ -505,6 +523,11 @@ impl Matcher {
         if self.words.iter().any(|word| word.contains("{{")) {
             return Err("variables".to_owned());
         }
+        // The patterns only know the case of ASCII letters.
+        let has_case = |c: char| !c.is_ascii() && (c.is_lowercase() || c.is_uppercase());
+        if self.case_insensitive && self.words.iter().any(|word| word.contains(has_case)) {
+            return Err("case-insensitive letters like é".to_owned());
+        }
         self.patterns = if self.kind == Kind::Word {
             let flag = if self.case_insensitive { "(?i)" } else { "" };
             let words = self.words.iter();
@@ -529,14 +552,22 @@ impl Matcher {
 }
 
 impl Extractor {
-    fn extract(&self, response: &Response) -> Vec<String> {
+    /// Adds what the patterns find to `texts`, until there is no `room`.
+    fn extract(&self, response: &Response, texts: &mut BTreeSet<String>, room: &mut usize) {
         let text = response.part(self.part);
         let captures = self.patterns.iter().flat_map(|p| p.captures_iter(&text));
-        captures
+        let found = captures
             .filter_map(|captures| captures.get(self.group))
-            .filter(|found| !found.is_empty())
-            .map(|found| String::from_utf8_lossy(found.as_bytes()).into_owned())
-            .collect()
+            .filter(|found| !found.is_empty());
+        for found in found {
+            if *room == 0 {
+                break;
+            }
+            let bytes = &found.as_bytes()[..found.len().min(*room)];
+            if texts.insert(String::from_utf8_lossy(bytes).into_owned()) {
+                *room -= bytes.len();
+            }
+        }
     }
 }
 
@@ -554,7 +585,8 @@ fn compile(patterns: &[String]) -> Result<Vec<Regex>, String> {
     if patterns.iter().any(String::is_empty) {
         return Err("a valid HTTP template".to_owned());
     }
-    compile_rust(patterns.iter().map(|pattern| from_go_regex(pattern)))
+    let patterns: Option<Vec<_>> = patterns.iter().map(|p| from_go_regex(p)).collect();
+    compile_rust(patterns.ok_or(UNREADABLE)?.into_iter())
 }
 
 /// Without Unicode, `\d`, `\w`, `\s` and `\b` are about ASCII, as in Go.
@@ -562,12 +594,16 @@ fn compile_rust(patterns: impl Iterator<Item = String>) -> Result<Vec<Regex>, St
     patterns
         .map(|pattern| RegexBuilder::new(&pattern).unicode(false).build())
         .collect::<Result<_, _>>()
-        .map_err(|_| "a regex that Rust can't read".to_owned())
+        .map_err(|_| UNREADABLE.to_owned())
 }
 
+const UNREADABLE: &str = "a regex that Rust can't read";
+
 /// Escapes what is an ordinary character in Go's regexes, but not in Rust's:
-/// `\<` and `\>`, and `[`, `&` and `~` in a class.
-fn from_go_regex(pattern: &str) -> String {
+/// `\<` and `\>`, and `[`, `&` and `~` in a class. There is no result for what
+/// Rust would accept with another meaning: `--` in a class, which subtracts, and
+/// `\x80` to `\xff`, which are bytes and not characters.
+fn from_go_regex(pattern: &str) -> Option<String> {
     let mut out = String::new();
     let mut in_class = false;
     let mut chars = pattern.chars().peekable();
@@ -575,6 +611,9 @@ fn from_go_regex(pattern: &str) -> String {
         match c {
             '\\' => match chars.next() {
                 Some(c @ ('<' | '>')) => out.push(c),
+                Some('x') if matches!(chars.peek(), Some('8' | '9' | 'a'..='f' | 'A'..='F')) => {
+                    return None
+                }
                 c => {
                     out.push('\\');
                     out.extend(c);
@@ -593,6 +632,7 @@ fn from_go_regex(pattern: &str) -> String {
                     out.push_str("\\]");
                 }
             }
+            '-' if in_class && chars.peek() == Some(&'-') => return None,
             '[' | '&' | '~' if in_class => {
                 out.push('\\');
                 out.push(c);
@@ -603,7 +643,7 @@ fn from_go_regex(pattern: &str) -> String {
             }
         }
     }
-    out
+    Some(out)
 }
 
 const VARIABLES: [&str; 3] = ["{{BaseURL}}", "{{RootURL}}", "{{Hostname}}"];
@@ -785,6 +825,8 @@ struct Response {
     /// does, which the templates expect.
     head: Vec<u8>,
     body: Vec<u8>,
+    /// `body` is not the text that the templates look for.
+    is_compressed: bool,
 }
 
 impl Response {
@@ -844,6 +886,11 @@ async fn read_head(reader: &mut (impl AsyncBufRead + Unpin)) -> Result<(Response
         status,
         head: head.into_bytes(),
         body: Vec::new(),
+        is_compressed: headers.iter().any(|(name, value)| {
+            name == "Content-Encoding"
+                && !value.is_empty()
+                && !value.eq_ignore_ascii_case("identity")
+        }),
     };
     Ok((response, headers))
 }
@@ -861,21 +908,36 @@ fn canonical(name: &str) -> String {
 async fn read_line(reader: &mut (impl AsyncBufRead + Unpin)) -> Result<String> {
     let mut line = Vec::new();
     reader.read_until(b'\n', &mut line).await?;
-    ensure!(line.ends_with(b"\n"), "the answer is cut off");
+    ensure!(line.ends_with(b"\n"), cut_off());
     Ok(String::from_utf8_lossy(&line).trim_end().to_owned())
 }
 
 async fn read_body(
-    mut reader: impl AsyncBufRead + Unpin,
+    reader: impl AsyncBufRead + Unpin,
     mut response: Response,
     headers: &Headers,
     method: &str,
 ) -> Result<Response> {
-    let header = |name| headers.iter().find(|(n, _)| n == name).map(|(_, v)| v);
-    let body = &mut response.body;
+    // These have none, whatever the headers say.
     if method == "HEAD" || matches!(response.status, 101 | 204 | 304) {
-        // These have none, whatever the headers say.
-    } else if header("Transfer-Encoding").is_some_and(|v| v.eq_ignore_ascii_case("chunked")) {
+        return Ok(response);
+    }
+    if let Err(error) = read_body_into(&mut response.body, reader, headers).await {
+        // Like nuclei, take what there is: some devices send a wrong length,
+        // and many servers just close a TLS connection.
+        let kind = error.downcast_ref().map(io::Error::kind);
+        ensure!(kind == Some(io::ErrorKind::UnexpectedEof), error);
+    }
+    Ok(response)
+}
+
+async fn read_body_into(
+    body: &mut Vec<u8>,
+    mut reader: impl AsyncBufRead + Unpin,
+    headers: &Headers,
+) -> Result<()> {
+    let header = |name| headers.iter().find(|(n, _)| n == name).map(|(_, v)| v);
+    if header("Transfer-Encoding").is_some_and(|v| v.eq_ignore_ascii_case("chunked")) {
         while body.len() < MAX_BODY {
             let line = read_line(&mut (&mut reader).take(MAX_HEAD)).await?;
             let size = line.split(';').next().unwrap_or_default().trim();
@@ -891,15 +953,13 @@ async fn read_body(
     } else if let Some(length) = header("Content-Length") {
         read_exactly(&mut reader, length.parse()?, body).await?;
     } else {
-        let end = reader.take(MAX_BODY as u64).read_to_end(body).await;
-        // Many servers just close a TLS connection.
-        if let Err(error) = end {
-            if error.kind() != io::ErrorKind::UnexpectedEof {
-                bail!(error);
-            }
-        }
+        reader.take(MAX_BODY as u64).read_to_end(body).await?;
     }
-    Ok(response)
+    Ok(())
+}
+
+fn cut_off() -> io::Error {
+    io::Error::new(io::ErrorKind::UnexpectedEof, "the answer is cut off")
 }
 
 /// Adds `length` bytes to `body`, or as many as fit.
@@ -910,7 +970,7 @@ async fn read_exactly(
 ) -> Result<()> {
     let length = length.min(MAX_BODY - body.len());
     let count = reader.take(length as u64).read_to_end(body).await?;
-    ensure!(count == length, "the answer is cut off");
+    ensure!(count == length, cut_off());
     Ok(())
 }
 
