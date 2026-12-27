@@ -14,8 +14,8 @@ use tokio_rustls::rustls::crypto::ring;
 use tokio_rustls::rustls::pki_types::PrivateKeyDer;
 use tokio_rustls::rustls::{ServerConfig, ServerConnection, StreamOwned};
 
-/// Answers every request with 200, a header in lower case, and what was asked
-/// for in the body.
+/// Answers every request with 200, a header in lower case, and a body with what
+/// was asked for and the name of a program that a built-in template looks for.
 fn serve(address: &str, tls: bool) -> String {
     let listener = TcpListener::bind((address, 0)).unwrap();
     let port = listener.local_addr().unwrap().port().to_string();
@@ -55,7 +55,17 @@ fn answer(stream: impl Read + Write) {
             return;
         }
     }
-    let chunk = format!("Version 1.25, asked for {request}");
+    // Windows resets the connection if it is closed with a part not read.
+    let length = request.lines().find_map(|line| {
+        let (name, value) = line.split_once(": ")?;
+        name.eq_ignore_ascii_case("content-length")
+            .then(|| value.parse().unwrap())
+    });
+    let mut body = vec![0; length.unwrap_or(0)];
+    if reader.read_exact(&mut body).is_err() {
+        return;
+    }
+    let chunk = format!("Version 1.25 of Web-FTP, asked for {request}");
     let answer = format!(
         "HTTP/1.1 200 OK\r\nx-test: Yes\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{chunk}\r\n0\r\n\r\n",
         chunk.len()
@@ -430,4 +440,42 @@ fn https_with_a_bad_certificate_and_the_host_header_work() {
         let finding = &result["nuclei"][0];
         assert_eq!(finding["extracted"][0], format!("Host: [::1]:{port}"));
     }
+}
+
+#[test]
+fn without_a_path_the_built_in_templates_run() {
+    let port = serve("127.0.0.1", false);
+    let run = |nuclei: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_rustscan"))
+            .args(["--no-config", "--no-banner", "--scripts", "none"])
+            .args(nuclei)
+            .args(["--scripts-output", "json", "-a", "127.0.0.1", "-p", &port])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    };
+
+    let output = run(&["--nuclei"]);
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(output.status.success(), "{}", stderr);
+    let list = include_str!("../nuclei-templates/templates.txt");
+    let release = list.split(' ').nth(2).unwrap();
+    let expected = format!(
+        "nuclei: {} built-in templates will run, from nuclei-templates {release}\n",
+        list.lines().count() - 1
+    );
+    assert!(stderr.contains(&expected), "{}", stderr);
+    let host: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(
+        found(&host["scripts"][0]).contains(&"web-ftp-detect"),
+        "{}",
+        host
+    );
+
+    // They only run if somebody asks for them.
+    let output = run(&[]);
+    let host: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(host["scripts"], serde_json::json!([]));
+    // As in `--nuclei "$FOLDER"` with a variable that is not set.
+    assert_eq!(run(&["--nuclei", ""]).status.code(), Some(2));
 }
