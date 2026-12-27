@@ -37,6 +37,32 @@ LEFT_OUT = {
     "http/cves/2018/CVE-2018-12675.yaml",
     # Saves a setting, next to the command that it runs.
     "http/cves/2018/CVE-2018-14933.yaml",
+    # Unlocks scheduled tasks.
+    "http/cves/2019/CVE-2019-10232.yaml",
+    # Switches a group of devices on.
+    "http/cves/2020/CVE-2020-21998.yaml",
+    # Empties the cache.
+    "http/cves/2020/CVE-2020-36365.yaml",
+    # Signs an address up for the newsletter.
+    "http/cves/2021/CVE-2021-24288.yaml",
+    # Saves the network settings of the device.
+    "http/cves/2021/CVE-2021-31249.yaml",
+    # Changes a setting.
+    "http/cves/2022/CVE-2022-24900.yaml",
+    # Can write a file, says its own description.
+    "http/cves/2022/CVE-2022-27593.yaml",
+    # Saves that a banner was put off.
+    "http/cves/2023/CVE-2023-34020.yaml",
+    # Turns the API of the device on.
+    "http/cves/2024/CVE-2024-1212.yaml",
+    # Resets the password of the administrator.
+    "http/cves/2024/CVE-2024-5910.yaml",
+    # Fetches the mail and publishes it as posts.
+    "http/cves/2026/CVE-2026-110706.yaml",
+    # Saves that a notice was closed.
+    "http/cves/2026/CVE-2026-1277.yaml",
+    # Empties the cache.
+    "http/misconfiguration/aem/aem-cached-pages.yaml",
     # Empties the cache.
     "http/misconfiguration/unauthenticated-varnish-cache-purge.yaml",
     # Runs the database migrations that are waiting.
@@ -45,6 +71,10 @@ LEFT_OUT = {
     "http/vulnerabilities/samsung/samsung-wlan-ap-rce.yaml",
     # Makes the server load another logging configuration.
     "http/vulnerabilities/springboot/springboot-actuators-jolokia-xxe.yaml",
+    # Saves the order of a list.
+    "http/vulnerabilities/wordpress/knr-widget-xss.yaml",
+    # Activates a user account and logs in.
+    "http/vulnerabilities/wordpress/wp-woocommerce-email-verification.yaml",
 }
 
 # Far more than the templates need now. Look at what is new before raising these.

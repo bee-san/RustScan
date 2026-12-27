@@ -19,8 +19,9 @@ rustscan -a 192.0.2.7 --scripts none --nuclei nuclei-templates/http/exposures
 get the usual Nmap call as well.
 
 Only scan hosts that you are allowed to scan. Many templates, built in or not,
-send an exploit to see if it works, such as one that runs `id`. Look at what is
-in a folder before you run it: some templates change things on the server.
+send an exploit to see if it works, such as one that runs `id`, or that makes the
+server contact a test site such as `interact.sh`. Look at what is in a folder
+before you run it: some templates change things on the server.
 Every open port gets a request, to see if it speaks HTTP. Some printers print
 that on port 9100; leave it out with `-e 9100`.
 

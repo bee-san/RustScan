@@ -420,7 +420,6 @@ http/cves/2019/CVE-2019-10068.yaml
 http/cves/2019/CVE-2019-10092.yaml
 http/cves/2019/CVE-2019-10098.yaml
 http/cves/2019/CVE-2019-1010290.yaml
-http/cves/2019/CVE-2019-10232.yaml
 http/cves/2019/CVE-2019-10475.yaml
 http/cves/2019/CVE-2019-10692.yaml
 http/cves/2019/CVE-2019-10717.yaml
@@ -550,7 +549,6 @@ http/cves/2020/CVE-2020-2096.yaml
 http/cves/2020/CVE-2020-20982.yaml
 http/cves/2020/CVE-2020-21224.yaml
 http/cves/2020/CVE-2020-2140.yaml
-http/cves/2020/CVE-2020-21998.yaml
 http/cves/2020/CVE-2020-22840.yaml
 http/cves/2020/CVE-2020-23015.yaml
 http/cves/2020/CVE-2020-23517.yaml
@@ -589,7 +587,6 @@ http/cves/2020/CVE-2020-35774.yaml
 http/cves/2020/CVE-2020-35846.yaml
 http/cves/2020/CVE-2020-35848.yaml
 http/cves/2020/CVE-2020-36289.yaml
-http/cves/2020/CVE-2020-36365.yaml
 http/cves/2020/CVE-2020-36723.yaml
 http/cves/2020/CVE-2020-4463.yaml
 http/cves/2020/CVE-2020-5284.yaml
@@ -645,7 +642,6 @@ http/cves/2021/CVE-2021-24235.yaml
 http/cves/2021/CVE-2021-24275.yaml
 http/cves/2021/CVE-2021-24276.yaml
 http/cves/2021/CVE-2021-24278.yaml
-http/cves/2021/CVE-2021-24288.yaml
 http/cves/2021/CVE-2021-24291.yaml
 http/cves/2021/CVE-2021-24370.yaml
 http/cves/2021/CVE-2021-24389.yaml
@@ -693,7 +689,6 @@ http/cves/2021/CVE-2021-3019.yaml
 http/cves/2021/CVE-2021-30213.yaml
 http/cves/2021/CVE-2021-30497.yaml
 http/cves/2021/CVE-2021-31195.yaml
-http/cves/2021/CVE-2021-31249.yaml
 http/cves/2021/CVE-2021-31581.yaml
 http/cves/2021/CVE-2021-31589.yaml
 http/cves/2021/CVE-2021-31602.yaml
@@ -841,7 +836,6 @@ http/cves/2022/CVE-2022-24124.yaml
 http/cves/2022/CVE-2022-24716.yaml
 http/cves/2022/CVE-2022-24856.yaml
 http/cves/2022/CVE-2022-24899.yaml
-http/cves/2022/CVE-2022-24900.yaml
 http/cves/2022/CVE-2022-24990.yaml
 http/cves/2022/CVE-2022-25216.yaml
 http/cves/2022/CVE-2022-25226.yaml
@@ -856,7 +850,6 @@ http/cves/2022/CVE-2022-25568.yaml
 http/cves/2022/CVE-2022-26148.yaml
 http/cves/2022/CVE-2022-26159.yaml
 http/cves/2022/CVE-2022-26564.yaml
-http/cves/2022/CVE-2022-27593.yaml
 http/cves/2022/CVE-2022-27849.yaml
 http/cves/2022/CVE-2022-27926.yaml
 http/cves/2022/CVE-2022-28005.yaml
@@ -962,7 +955,6 @@ http/cves/2023/CVE-2023-32235.yaml
 http/cves/2023/CVE-2023-33405.yaml
 http/cves/2023/CVE-2023-33510.yaml
 http/cves/2023/CVE-2023-33568.yaml
-http/cves/2023/CVE-2023-34020.yaml
 http/cves/2023/CVE-2023-34598.yaml
 http/cves/2023/CVE-2023-34843.yaml
 http/cves/2023/CVE-2023-35156.yaml
@@ -1021,7 +1013,6 @@ http/cves/2024/CVE-2024-11303.yaml
 http/cves/2024/CVE-2024-11868.yaml
 http/cves/2024/CVE-2024-1208.yaml
 http/cves/2024/CVE-2024-1210.yaml
-http/cves/2024/CVE-2024-1212.yaml
 http/cves/2024/CVE-2024-13126.yaml
 http/cves/2024/CVE-2024-21641.yaml
 http/cves/2024/CVE-2024-21644.yaml
@@ -1058,7 +1049,6 @@ http/cves/2024/CVE-2024-49757.yaml
 http/cves/2024/CVE-2024-51739.yaml
 http/cves/2024/CVE-2024-5421.yaml
 http/cves/2024/CVE-2024-56159.yaml
-http/cves/2024/CVE-2024-5910.yaml
 http/cves/2024/CVE-2024-5936.yaml
 http/cves/2024/CVE-2024-6690.yaml
 http/cves/2024/CVE-2024-8963.yaml
@@ -1088,13 +1078,11 @@ http/cves/2025/CVE-2025-68602.yaml
 http/cves/2026/CVE-2026-0561.yaml
 http/cves/2026/CVE-2026-0702.yaml
 http/cves/2026/CVE-2026-0717.yaml
-http/cves/2026/CVE-2026-110706.yaml
 http/cves/2026/CVE-2026-116747.yaml
 http/cves/2026/CVE-2026-116748.yaml
 http/cves/2026/CVE-2026-116817.yaml
 http/cves/2026/CVE-2026-121853.yaml
 http/cves/2026/CVE-2026-123704.yaml
-http/cves/2026/CVE-2026-1277.yaml
 http/cves/2026/CVE-2026-13153.yaml
 http/cves/2026/CVE-2026-136152.yaml
 http/cves/2026/CVE-2026-19264.yaml
@@ -2634,7 +2622,6 @@ http/misconfiguration/adobe/adobe-connect-version.yaml
 http/misconfiguration/aem/aem-acs-common.yaml
 http/misconfiguration/aem/aem-bg-servlet.yaml
 http/misconfiguration/aem/aem-bulkeditor.yaml
-http/misconfiguration/aem/aem-cached-pages.yaml
 http/misconfiguration/aem/aem-crx-browser.yaml
 http/misconfiguration/aem/aem-crx-namespace.yaml
 http/misconfiguration/aem/aem-crx-search.yaml
@@ -3855,7 +3842,6 @@ http/vulnerabilities/wordpress/flow-flow-social-stream-xss.yaml
 http/vulnerabilities/wordpress/hb-audio-lfi.yaml
 http/vulnerabilities/wordpress/hide-security-enhancer-lfi.yaml
 http/vulnerabilities/wordpress/issuu-panel-lfi.yaml
-http/vulnerabilities/wordpress/knr-widget-xss.yaml
 http/vulnerabilities/wordpress/members-list-xss.yaml
 http/vulnerabilities/wordpress/nativechurch-wp-theme-lfd.yaml
 http/vulnerabilities/wordpress/newsletter-open-redirect.yaml
@@ -3924,7 +3910,6 @@ http/vulnerabilities/wordpress/wp-tutor-lfi.yaml
 http/vulnerabilities/wordpress/wp-upload-data.yaml
 http/vulnerabilities/wordpress/wp-upward-theme-redirect.yaml
 http/vulnerabilities/wordpress/wp-vault-lfi.yaml
-http/vulnerabilities/wordpress/wp-woocommerce-email-verification.yaml
 http/vulnerabilities/wordpress/wp-woocommerce-file-download.yaml
 http/vulnerabilities/wordpress/wp-woocommerce-pdf-invoice-listing.yaml
 http/vulnerabilities/wordpress/wpdm-cache-session.yaml
