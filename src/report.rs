@@ -8,6 +8,7 @@ use rustscan::output::{csv_header, csv_line, xml_document, PortResult, ResultFil
 use rustscan::scanner::{PortStatus, ProxyUrl, Scanner};
 use rustscan::tui::println_safe;
 use std::fmt::Write;
+use std::io::{self, Write as _};
 use std::time::SystemTime;
 
 /// Where the results go.
@@ -81,7 +82,11 @@ impl Report<'_> {
     }
 
     /// Writes the files when the scan is complete. Returns whether that worked.
-    pub fn finish(mut self, opts: &Opts) -> bool {
+    pub fn finish(self, opts: &Opts) -> bool {
+        self.finish_with(opts, |xml| io::stdout().write_all(xml.as_bytes()))
+    }
+
+    fn finish_with(mut self, opts: &Opts, write_xml: impl FnOnce(&str) -> io::Result<()>) -> bool {
         self.scan.finished = SystemTime::now();
         self.results.sort_by_key(|result| (result.ip, result.port));
 
@@ -99,9 +104,15 @@ impl Report<'_> {
                 }
             }
         }
-        // Last, because RustScan ends here if nobody reads it.
+        // A closed XML pipe is harmless, but must not hide a file error.
         if self.stdout == Some(OutputFormat::Xml) {
-            println_safe(format_args!("{}", self.text(OutputFormat::Xml).trim_end()));
+            if let Err(e) = write_xml(&self.text(OutputFormat::Xml)) {
+                if e.kind() == io::ErrorKind::BrokenPipe {
+                    return is_saved;
+                }
+                let _ = writeln!(io::stderr(), "rustscan: failed writing to stdout: {e}");
+                return false;
+            }
         }
         is_saved
     }
@@ -150,6 +161,53 @@ fn command_line(arguments: impl Iterator<Item = String>, proxy: Option<&ProxyUrl
 #[cfg(test)]
 mod tests {
     use super::command_line;
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_closed_xml_pipe_preserves_file_errors() {
+        use super::{Opts, Outputs, Scanner, Targets};
+        use rustscan::port_strategy::PortStrategy;
+        use std::io::ErrorKind;
+        use std::time::Duration;
+
+        // Build a report with no targets. Even an empty CSV writes its header.
+        let targets = Targets::default();
+        let scanner = Scanner::new(
+            &[],
+            1,
+            Duration::from_secs(1),
+            1,
+            true,
+            PortStrategy::Manual(vec![1]),
+            true,
+            vec![],
+            false,
+        );
+        let report = |opts: &Opts| {
+            let outputs = Outputs::new(opts).unwrap().unwrap();
+            outputs.start(&scanner, &targets)
+        };
+        let opts = Opts {
+            output_xml: Some("-".into()),
+            ..Opts::default()
+        };
+        let closed = |_: &str| Err(ErrorKind::BrokenPipe.into());
+
+        assert!(report(&opts).finish_with(&opts, closed));
+        assert!(!report(&opts).finish_with(&opts, |_| Err(ErrorKind::WriteZero.into())));
+
+        let opts = Opts {
+            output_csv: Some("/dev/full".into()),
+            ..opts
+        };
+        assert!(!report(&opts).finish_with(&opts, closed));
+        let mut xml = String::new();
+        assert!(!report(&opts).finish_with(&opts, |text| {
+            xml.push_str(text);
+            Ok(())
+        }));
+        assert!(xml.ends_with("</nmaprun>\n"));
+    }
 
     #[test]
     fn command_line_has_no_password() {
