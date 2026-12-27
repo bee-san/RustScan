@@ -64,6 +64,26 @@ fn answer(stream: impl Read + Write) {
     let _ = reader.get_mut().flush();
 }
 
+/// Gives every request the same bytes, and closes the connection.
+fn serve_bytes(answer: Vec<u8>) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port().to_string();
+    thread::spawn(move || loop {
+        let Ok(Ok((stream, _))) = catch_unwind(AssertUnwindSafe(|| listener.accept())) else {
+            continue;
+        };
+        let mut reader = BufReader::new(stream);
+        let mut request = String::new();
+        while !request.ends_with("\r\n\r\n") {
+            if !matches!(reader.read_line(&mut request), Ok(1..)) {
+                break;
+            }
+        }
+        let _ = reader.get_mut().write_all(&answer);
+    });
+    port
+}
+
 /// A folder of templates, removed when the test is over.
 struct Templates(PathBuf);
 
@@ -201,6 +221,167 @@ fn templates_that_need_more_are_skipped_whole() {
         let output = folder.run(&["-a", "127.0.0.1", "-p", &port, option]);
         assert_eq!(output.status.code(), Some(2), "{}", option);
     }
+}
+
+#[test]
+fn an_answer_that_ends_too_early_is_still_looked_at() {
+    let word = "    matchers:\n      - type: word\n        words: [Version]\n";
+    let names: Vec<_> = (0..40).map(|n| format!("t{n:02}")).collect();
+    let templates: Vec<_> = names.iter().map(|name| (name.as_str(), word)).collect();
+    let folder = Templates::new("early", &templates);
+    for answer in [
+        "HTTP/1.1 200 OK\r\nContent-Length: 500\r\n\r\nVersion 1",
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n9\r\nVersion 1\r\n",
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n99\r\nVersion 1",
+    ] {
+        let port = serve_bytes(answer.into());
+        let (result, _) = folder.run_json("127.0.0.1", &port);
+        assert_eq!(found(&result), names, "{}", answer);
+    }
+
+    // There is nothing to look at without all of the headers.
+    let port = serve_bytes("HTTP/1.1 200 OK\r\nServer: x\r\n".into());
+    let (result, _) = folder.run_json("127.0.0.1", &port);
+    assert_eq!(result["ports"], serde_json::json!([]));
+}
+
+#[test]
+fn only_the_answer_itself_is_looked_at() {
+    let size = "    matchers:\n      - type: size\n        size: [2]\n";
+    let folder = Templates::new("answer", &[("size", size)]);
+    let early = "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 103 Early Hints\r\nLink: x\r\n\r\n";
+    let answer = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok, and more";
+    let port = serve_bytes(format!("{early}{answer}").into());
+    let (result, _) = folder.run_json("127.0.0.1", &port);
+    assert_eq!(found(&result), ["size"]);
+}
+
+#[test]
+fn templates_for_another_host_are_skipped() {
+    let folder = Templates::new("host", &[("runs", "")]);
+    let others = [
+        "{{BaseURL}}.example/",
+        "{{BaseURL}}@example/",
+        "http://example/",
+    ];
+    for (n, path) in others.iter().enumerate() {
+        let text = format!(
+            "id: other\ninfo:\n  name: Test\nhttp:\n  - method: GET\n    path: ['{path}']\n"
+        );
+        fs::write(folder.0.join(format!("{n}.yaml")), text).unwrap();
+    }
+    let (_, stderr) = folder.run_json("127.0.0.1", &serve("127.0.0.1", false));
+    let expected = "nuclei: 1 templates will run, 3 skipped because they need another path than {{BaseURL}}/... (3)";
+    assert!(stderr.contains(expected), "{}", stderr);
+}
+
+#[test]
+fn the_body_of_a_compressed_answer_is_not_judged() {
+    let folder = Templates::new(
+        "compressed",
+        &[
+            ("body", "    matchers:\n      - type: word\n        words: [Version]\n        negative: true\n"),
+            ("extract", "    extractors:\n      - type: regex\n        part: all\n        regex: ['.+']\n"),
+            ("header", "    matchers:\n      - type: word\n        part: header\n        words: [Server]\n"),
+            ("status", &format!("    matchers:\n{STATUS_200}")),
+        ],
+    );
+    let answer = |encoding| {
+        format!("HTTP/1.1 200 OK\r\nServer: x\r\ncontent-encoding: {encoding}\r\n\r\nabc").into()
+    };
+    let (result, _) = folder.run_json("127.0.0.1", &serve_bytes(answer("gzip")));
+    let ids: Vec<_> = (result["nuclei"].as_array().unwrap().iter())
+        .map(|finding| finding["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["header", "status"]);
+    let error = result["error"].as_str().unwrap();
+    assert!(error.contains("2 requests"), "{}", error);
+    assert!(error.contains("compressed"), "{}", error);
+
+    let (result, _) = folder.run_json("127.0.0.1", &serve_bytes(answer("identity")));
+    assert_eq!(found(&result), ["body", "extract", "header", "status"]);
+}
+
+#[test]
+fn patterns_mean_the_same_as_in_go() {
+    let regex = |regex| format!("    matchers:\n      - type: regex\n        regex: ['{regex}']\n");
+    let word = |word| {
+        format!("    matchers:\n      - type: word\n        words: ['{word}']\n        case-insensitive: true\n")
+    };
+    let templates = [
+        ("a-class", regex("v[]&~[]1")),
+        ("b-not-class", regex("v[^]&~[]1")),
+        ("c-word", word("V&1 中")),
+        ("skipped-word", word("CAFÉ")),
+        // Rust reads these in another way than Go, without an error.
+        ("skipped-minus", regex(r"[\w--.]1")),
+        ("skipped-byte", regex(r"caf\xe9")),
+    ];
+    let templates: Vec<_> = templates
+        .iter()
+        .map(|(id, rest)| (*id, rest.as_str()))
+        .collect();
+    let folder = Templates::new("patterns", &templates);
+    let port = serve_bytes("HTTP/1.1 200 OK\r\n\r\nv&1 中".into());
+    let (result, stderr) = folder.run_json("127.0.0.1", &port);
+    assert_eq!(found(&result), ["a-class", "c-word"]);
+    let expected =
+        "3 templates will run, 3 skipped because they need a regex that Rust can't read (2), case-insensitive letters like é (1)";
+    assert!(stderr.contains(expected), "{}", stderr);
+}
+
+/// What the other tests don't look at: several paths, `size`, the order in
+/// `all` and `response`, the names of matchers, and what is sent.
+#[test]
+fn paths_parts_sizes_and_names_work() {
+    let folder = Templates::new(
+        "parts",
+        &[
+            ("all", "    matchers:\n      - type: regex\n        part: all\n        regex: ['abcHTTP/1.1 200']\n"),
+            ("names", "    matchers:\n      - type: size\n        name: three\n        size: [2, 3]\n      - type: size\n        name: four\n        size: [4]\n"),
+            ("not-size", "    matchers:\n      - type: size\n        size: [4]\n"),
+            ("response", "    matchers:\n      - type: regex\n        part: response\n        regex: ['\\r\\n\\r\\nabc$']\n"),
+        ],
+    );
+    let two_paths = |id: &str, stop: bool| {
+        let text = format!(
+            "id: {id}\ninfo:\n  name: Test\nhttp:\n  - method: POST\n    path: ['{{{{BaseURL}}}}/1', '{{{{BaseURL}}}}/2']\n    \
+             headers:\n      X-One: '{{{{Hostname}}}}'\n    body: \"a\\nb\"\n    stop-at-first-match: {stop}\n    \
+             matchers:\n{STATUS_200}    extractors:\n      - type: regex\n        regex: ['X-One: \\S+', 'Content-Length: 4']\n"
+        );
+        fs::write(folder.0.join(format!("{id}.yaml")), text).unwrap();
+    };
+    two_paths("x-every-path", false);
+    two_paths("y-first-path", true);
+
+    let (result, _) = folder.run_json(
+        "127.0.0.1",
+        &serve_bytes("HTTP/1.1 200 OK\r\n\r\nabc".into()),
+    );
+    let expected = [
+        "all",
+        "names",
+        "response",
+        "x-every-path",
+        "x-every-path",
+        "y-first-path",
+    ];
+    assert_eq!(found(&result), expected);
+    assert_eq!(
+        result["nuclei"][1]["matchers"],
+        serde_json::json!(["three"])
+    );
+    assert!(result["nuclei"][4]["url"].as_str().unwrap().ends_with("/2"));
+
+    let port = serve("127.0.0.1", false);
+    let (result, _) = folder.run_json("127.0.0.1", &port);
+    let sent = result["nuclei"].as_array().unwrap().last().unwrap();
+    // A line break in a body is sent as two characters, as nuclei does.
+    let expected = [
+        String::from("Content-Length: 4"),
+        format!("X-One: 127.0.0.1:{port}"),
+    ];
+    assert_eq!(sent["extracted"], serde_json::json!(expected));
 }
 
 #[test]
