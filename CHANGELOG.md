@@ -2,6 +2,15 @@
 
 Releases before 3.0.0 are described on the [releases page](https://github.com/bee-san/RustScan/releases).
 
+## 4.0.1 (2026-12-27)
+
+**Please update if you use `--nuclei`.** Nothing else changed.
+
+- `--nuclei` limits how much extracted text is kept: 16 KB for each finding.
+- Answers that end too early are looked at as far as they arrived, as nuclei does. Before, they were dropped, so findings could be missed. (#1012)
+- The body of a compressed answer no longer gives false findings. Only templates that need nothing but the status and the headers look at such an answer, and `error` counts the others. (#1012)
+- Templates with a few unusual patterns, which meant something else than in nuclei, are now skipped and counted. (#1012)
+
 ## 4.0.0 (2026-12-27)
 
 The number is 4 because the Rust library changed. On the command line nothing from 3.0.0 was removed.
