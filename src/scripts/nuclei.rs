@@ -4,6 +4,8 @@
 //! This is a part of the format. A template that uses anything else is skipped
 //! as a whole, because leaving out one matcher gives false findings. Defaults
 //! are those of nuclei 3.11.
+//!
+//! `nuclei-templates/update.py` makes the templates that are built in.
 
 use super::{Host, ScriptResult};
 use crate::output::printable;
@@ -44,6 +46,11 @@ const MAX_NEEDS: usize = 5;
 const MAX_HEAD: u64 = 64 * 1024;
 /// The rest of a longer body is not looked at.
 const MAX_BODY: usize = 10 * 1024 * 1024;
+
+/// `pack` in `nuclei-templates/update.py` describes the format.
+const BUILT_IN: &[u8] = include_bytes!("../../nuclei-templates/templates.bin");
+/// Unpacked. The script has the same limit.
+const MAX_BUILT_IN: usize = 32 * 1024 * 1024;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -173,9 +180,37 @@ pub struct NucleiTemplates {
     templates: Vec<Template>,
     /// How many templates were skipped for each thing they need.
     skipped: BTreeMap<String, usize>,
+    /// The release of nuclei-templates, if these are built in.
+    release: Option<String>,
 }
 
 impl NucleiTemplates {
+    /// The templates that are built into RustScan: those of a release of
+    /// nuclei-templates that it can run, without the ones that change something
+    /// on the server or are unreliable.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if they are damaged.
+    pub fn built_in() -> Result<Self> {
+        let records = unpack(BUILT_IN)?;
+        let mut records = records.split_terminator('\0');
+        let release = records.next().and_then(|first| first.split(' ').next());
+        let release = release.map(str::to_owned);
+        // The licence of the templates has to be in every copy of them.
+        records.next();
+
+        let mut loaded = Self {
+            release,
+            ..Self::default()
+        };
+        for (path, text) in records.filter_map(|record| record.split_once('\n')) {
+            loaded.add(path, text);
+        }
+        ensure!(!loaded.templates.is_empty(), "{}", loaded.summary());
+        Ok(loaded)
+    }
+
     /// Reads a template, or all those in a folder and the folders in it.
     ///
     /// # Errors
@@ -193,23 +228,34 @@ impl NucleiTemplates {
         let mut loaded = Self::default();
         for file in files {
             let text = fs::read_to_string(&file).with_context(|| file.display().to_string())?;
-            match Template::parse(&text) {
-                Ok(template) => loaded.templates.push(template),
-                Err(need) => {
-                    debug!("Skipping {}: needs {need}", file.display());
-                    *loaded.skipped.entry(need).or_default() += 1;
-                }
-            }
+            loaded.add(&file.display().to_string(), &text);
         }
         ensure!(!loaded.templates.is_empty(), "{}", loaded.summary());
         Ok(loaded)
+    }
+
+    fn add(&mut self, name: &str, text: &str) {
+        match Template::parse(text) {
+            Ok(template) => self.templates.push(template),
+            Err(need) => {
+                debug!("Skipping {name}: needs {need}");
+                *self.skipped.entry(need).or_default() += 1;
+            }
+        }
     }
 
     /// How many templates will run, and what the others need.
     pub fn summary(&self) -> String {
         let run = self.templates.len();
         let skipped: usize = self.skipped.values().sum();
-        let mut text = format!("nuclei: {run} templates will run, {skipped} skipped");
+        let mut text = match &self.release {
+            Some(release) if skipped == 0 => {
+                return format!(
+                    "nuclei: {run} built-in templates will run, from nuclei-templates {release}"
+                )
+            }
+            _ => format!("nuclei: {run} templates will run, {skipped} skipped"),
+        };
         let needs = self
             .skipped
             .iter()
@@ -283,6 +329,12 @@ impl NucleiTemplates {
         result.error = (!errors.is_empty()).then(|| errors.join("; "));
         result.nuclei = Some(findings);
     }
+}
+
+fn unpack(packed: &[u8]) -> Result<String> {
+    let data = miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(packed, MAX_BUILT_IN)
+        .map_err(|error| anyhow!("the built-in templates are damaged: {error}"))?;
+    Ok(String::from_utf8(data)?)
 }
 
 fn find_templates(folder: &Path, files: &mut Vec<PathBuf>) -> io::Result<()> {
@@ -915,5 +967,55 @@ impl ServerCertVerifier for AnyCertificate {
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
         self.0.signature_verification_algorithms.supported_schemes()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Deserialize)]
+    struct Tagged {
+        info: Tags,
+    }
+
+    #[derive(Deserialize)]
+    struct Tags {
+        tags: String,
+    }
+
+    #[test]
+    fn every_built_in_template_loads() {
+        let records = unpack(BUILT_IN).unwrap();
+        let mut records = records.split_terminator('\0');
+        let list = include_str!("../../nuclei-templates/templates.txt");
+        let mut list = list.lines();
+        let release = records.next().unwrap();
+        assert_eq!(
+            list.next().unwrap(),
+            format!("# nuclei-templates {release}")
+        );
+        let licence = include_str!("../../nuclei-templates/LICENSE-nuclei-templates");
+        assert!(records.next().unwrap().lines().eq(licence.lines()));
+
+        let mut count = 0;
+        for record in records {
+            let (path, text) = record.split_once('\n').unwrap();
+            assert_eq!(list.next(), Some(path));
+            if let Err(need) = Template::parse(text) {
+                panic!("{} needs {}", path, need);
+            }
+            // The script finds the tags without a YAML parser.
+            let tags = serde_norway::from_str::<Tagged>(text).unwrap().info.tags;
+            let left_out = ["intrusive", "dos", "fuzz", "bruteforce", "local"];
+            let mut tags = tags.split(',').map(str::trim);
+            assert!(!tags.any(|tag| left_out.contains(&tag)), "{}", path);
+            count += 1;
+        }
+        assert_eq!(list.next(), None);
+
+        let loaded = NucleiTemplates::built_in().unwrap();
+        assert_eq!(loaded.templates.len(), count);
+        assert!(count > 1000, "{}", count);
     }
 }

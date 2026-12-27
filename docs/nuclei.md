@@ -2,20 +2,49 @@
 
 RustScan can run [nuclei](https://github.com/projectdiscovery/nuclei) templates
 for HTTP on the open ports it finds. Nuclei does not have to be installed.
-RustScan comes with no templates, so get some first:
+
+```sh
+rustscan -a 192.0.2.7 --scripts none --nuclei
+```
+
+Without a path, `--nuclei` runs the templates that are [built in](#the-built-in-templates).
+To run others, give it a template or a folder:
 
 ```sh
 git clone --depth 1 https://github.com/projectdiscovery/nuclei-templates
 rustscan -a 192.0.2.7 --scripts none --nuclei nuclei-templates/http/exposures
 ```
 
-`--nuclei` takes a template or a folder. It runs next to what `--scripts`
-selects, so without `--scripts none` you get the usual Nmap call as well.
+`--nuclei` runs next to what `--scripts` selects, so without `--scripts none` you
+get the usual Nmap call as well.
 
-Only scan hosts that you are allowed to scan. Some templates send exploits or
-change things on the server, so look at what is in a folder before you run it.
+Only scan hosts that you are allowed to scan. Many templates, built in or not,
+send an exploit to see if it works, such as one that runs `id`. Look at what is
+in a folder before you run it: some templates change things on the server.
 Every open port gets a request, to see if it speaks HTTP. Some printers print
 that on port 9100; leave it out with `-e 9100`.
+
+## The built-in templates
+
+These are about 3,900 templates from a release of
+[nuclei-templates](https://github.com/projectdiscovery/nuclei-templates), which
+RustScan names when it starts. They send about 5,000 requests to each port that
+speaks HTTP. [templates.txt](../nuclei-templates/templates.txt) lists them.
+
+They are the HTTP templates that RustScan can run, without
+
+- those with the tag `intrusive`, and a few more that change something on the
+  server;
+- those that nuclei leaves out by default, because of their tags (`dos`, `fuzz`,
+  `bruteforce` and others) or because they are unreliable.
+
+That is about a third of nuclei's HTTP templates, and some well-known ones are
+not among them. No findings does not mean that a server is safe. The templates
+only change with a new version of RustScan, so for the newest ones use a folder.
+
+They are under the [MIT licence](../nuclei-templates/LICENSE-nuclei-templates)
+of ProjectDiscovery. [update.py](../nuclei-templates/update.py) puts them
+together, and says how to take a newer release.
 
 ## What works
 

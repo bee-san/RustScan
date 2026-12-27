@@ -3,7 +3,9 @@
 #![allow(clippy::doc_markdown, clippy::if_not_else, clippy::non_ascii_literal)]
 
 use rustscan::benchmark::{Benchmark, NamedTimer};
-use rustscan::input::{self, Config, Opts, ScanType, ScriptsOutput, ScriptsRequired};
+use rustscan::input::{
+    self, Config, Opts, ScanType, ScriptsOutput, ScriptsRequired, BUILT_IN_TEMPLATES,
+};
 use rustscan::output::printable;
 use rustscan::port_strategy::PortStrategy;
 use rustscan::scanner::{check_syn_scan, HostScan, PortStatus, ScanEvent, Scanner};
@@ -16,6 +18,7 @@ use rustscan::{detail, funny_opening, warning};
 
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
+use std::path::Path;
 use std::string::ToString;
 use std::sync::Arc;
 use std::time::Duration;
@@ -118,7 +121,12 @@ fn main() {
     opts.greppable |= json || only_ports;
 
     let nuclei = opts.nuclei.as_deref().map(|path| {
-        NucleiTemplates::load(path).unwrap_or_else(|e| exit_with_error(&format!("{e:#}")))
+        let templates = if path == Path::new(BUILT_IN_TEMPLATES) {
+            NucleiTemplates::built_in()
+        } else {
+            NucleiTemplates::load(path)
+        };
+        templates.unwrap_or_else(|e| exit_with_error(&format!("{e:#}")))
     });
 
     let mut selected = if wants_scripts {

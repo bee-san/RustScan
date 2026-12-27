@@ -64,6 +64,9 @@ jobs:
           target: ${{ matrix.target }}
           archive-name: ${{ matrix.name }}
           changes-file: ""
+          extra-files: |
+            README.md
+            nuclei-templates/LICENSE-nuclei-templates
 
   build-deb:
     needs: [build-nix]
@@ -111,6 +114,9 @@ jobs:
           target: x86_64-apple-darwin
           archive-name: x86_64-macos-rustscan
           changes-file: ""
+          extra-files: |
+            README.md
+            nuclei-templates/LICENSE-nuclei-templates
 
   build-macos-aarch64:
     env:
@@ -135,6 +141,9 @@ jobs:
           target: aarch64-apple-darwin
           archive-name: aarch64-macos-rustscan
           changes-file: ""
+          extra-files: |
+            README.md
+            nuclei-templates/LICENSE-nuclei-templates
 
   build-windows:
     env:
@@ -175,6 +184,9 @@ jobs:
           target: ${{ matrix.target }}
           archive-name: ${{ matrix.name }}
           changes-file: ""
+          extra-files: |
+            README.md
+            nuclei-templates/LICENSE-nuclei-templates
 
   # Runs only for tag pushes (tags can only be created by maintainers), and
   # only after every build job succeeded, so a release never ships partially.

@@ -57,6 +57,8 @@ roxmltree = "0.21"
 # tokio-rustls, which has to stay on the version that hickory-resolver uses.
 regex = { version = "1", default-features = false, features = ["std", "perf"] }
 serde_norway = "0.9"
+# Unpacks the templates that are built in.
+miniz_oxide = { version = "0.9", default-features = false, features = ["with-alloc"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 # For `--tui`, see the `tui` feature.
 ratatui = { version = "0.30", optional = true, default-features = false, features = ["crossterm"] }
@@ -108,6 +110,7 @@ section = "rust"
 assets = [
     ["target/release/rustscan", "usr/bin/", "755"],
     ["README.md", "usr/share/doc/rustscan/README", "644"],
+    ["nuclei-templates/LICENSE-nuclei-templates", "usr/share/doc/rustscan/", "644"],
 ]
 
 [profile.release]

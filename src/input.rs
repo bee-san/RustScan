@@ -224,6 +224,10 @@ where
         .map_err(serde::de::Error::custom)
 }
 
+/// The value of `Opts::nuclei` for the templates that are built in. No file can
+/// have this name, so it is never one that somebody meant.
+pub const BUILT_IN_TEMPLATES: &str = "\0built-in";
+
 #[cfg(not(tarpaulin_include))]
 /// Parse a single port (`"8888"`) or `start-end` token (e.g. `"100-200"`) into `(start, end)`.
 /// Returns `None` when the token is malformed, cannot be parsed as `u16`,
@@ -480,11 +484,13 @@ pub struct Opts {
     #[arg(long)]
     pub nse_list: bool,
 
-    /// Run nuclei's HTTP templates on the open ports: a template file, or a
-    /// folder of them. Nuclei is not needed. Templates that use more than the
-    /// basic features are skipped and counted. HTTPS certificates are not
-    /// checked. See docs/nuclei.md.
-    #[arg(long, value_name = "PATH")]
+    /// Run nuclei's HTTP templates on the open ports. Nuclei is not needed.
+    /// Without a path, this runs the thousands of templates that are built in.
+    /// The path is a template file, or a folder of them; those that use more
+    /// than the basic features are skipped and counted. Some templates send
+    /// exploits, so only scan what you are allowed to. HTTPS certificates are
+    /// not checked. See docs/nuclei.md.
+    #[arg(long, value_name = "PATH", num_args = 0..=1, default_missing_value = BUILT_IN_TEMPLATES)]
     pub nuclei: Option<PathBuf>,
 
     /// How many hosts to scan at a time. Scripts start on a host once all its
