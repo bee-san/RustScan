@@ -87,6 +87,10 @@ rustscan -a 192.0.2.0/28 --output-json - > scan.jsonl
 before the scan. With `--overwrite` it replaces the file, but only when the new
 results are complete.
 
+If you redirect stdout to a file, choose a different file for each saved format.
+Even with `--overwrite`, RustScan refuses to replace the file receiving stdout.
+Your shell may truncate it with `>` before RustScan starts.
+
 If a file can't be written, the others still are, and RustScan ends with exit code
 1. While it writes a file, there is a `rustscan-….tmp` next to it. If somebody else
 creates the file during the scan, the results stay there, and RustScan says so.

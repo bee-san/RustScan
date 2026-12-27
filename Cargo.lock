@@ -2094,6 +2094,7 @@ dependencies = [
  "rmcp",
  "rmcp-macros",
  "roxmltree",
+ "same-file",
  "schemars",
  "serde",
  "serde_derive",

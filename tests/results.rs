@@ -362,3 +362,45 @@ fn options_come_from_the_config_file_too() {
     assert_eq!(output.status.code(), Some(2));
     assert!(text(&output.stderr).contains("--output-xml - only prints results"));
 }
+
+#[test]
+fn a_report_cannot_replace_redirected_stdout() {
+    let folder = Folder::new("redirected");
+    let file = folder.file("report");
+    fs::write(&file, "old").unwrap();
+
+    // Append keeps the original bytes. Empty stdin stops the control case
+    // after output validation, without contacting a host.
+    let check = |destination: &str| {
+        let stdout = fs::OpenOptions::new().append(true).open(&file).unwrap();
+        rustscan(&[
+            "--no-config",
+            "-a",
+            "-",
+            "--output-json",
+            "-",
+            "--output-csv",
+            destination,
+            "--overwrite",
+        ])
+        .stdout(stdout)
+        .output()
+        .unwrap()
+    };
+
+    let output = check(&file);
+    let error = text(&output.stderr);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        error.contains("--output-csv") && error.contains("stdout"),
+        "{}",
+        error
+    );
+    assert_eq!(fs::read_to_string(&file).unwrap(), "old");
+
+    let other = folder.file("other");
+    fs::write(&other, "untouched").unwrap();
+    let output = check(&other);
+    assert!(text(&output.stderr).contains("no targets on stdin"));
+    assert_eq!(fs::read_to_string(other).unwrap(), "untouched");
+}
