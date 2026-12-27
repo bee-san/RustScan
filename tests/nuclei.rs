@@ -55,6 +55,16 @@ fn answer(stream: impl Read + Write) {
             return;
         }
     }
+    // Windows resets the connection if it is closed with a part not read.
+    let length = request.lines().find_map(|line| {
+        let (name, value) = line.split_once(": ")?;
+        name.eq_ignore_ascii_case("content-length")
+            .then(|| value.parse().unwrap())
+    });
+    let mut body = vec![0; length.unwrap_or(0)];
+    if reader.read_exact(&mut body).is_err() {
+        return;
+    }
     let chunk = format!("Version 1.25 of Web-FTP, asked for {request}");
     let answer = format!(
         "HTTP/1.1 200 OK\r\nx-test: Yes\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{chunk}\r\n0\r\n\r\n",
