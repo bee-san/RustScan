@@ -48,8 +48,12 @@ extractors, and every protocol but HTTP.
   row, RustScan gives up on the port and says so. `--scripts-timeout` does not
   apply.
 - Only the first 10 MB of a body are looked at.
-- Cookies are not kept from one request to the next, and compressed answers are
-  not unpacked. RustScan does not ask for compression.
+- If a server closes the connection too early, the part that arrived is looked
+  at.
+- Cookies are not kept from one request to the next.
+- RustScan does not ask for compression and does not unpack it. If a server
+  compresses an answer anyway, only templates that need nothing but the status
+  and the headers look at it. `error` says how many requests that concerns.
 
 `--nuclei` can't be used with `--proxy`, `--udp`, `--tui`, `--greppable` or
 options that print only the ports.
