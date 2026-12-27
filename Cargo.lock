@@ -2063,7 +2063,7 @@ dependencies = [
 
 [[package]]
 name = "rustscan"
-version = "3.0.0"
+version = "4.0.0"
 dependencies = [
  "ansi_term",
  "anstream",
