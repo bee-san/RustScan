@@ -2,12 +2,25 @@
 
 Releases before 3.0.0 are described on the [releases page](https://github.com/bee-san/RustScan/releases).
 
-## Unreleased
+## 4.0.0 (2026-12-27)
 
-- Targets can be piped in, one per line: `cat hosts.txt | rustscan`, or `-a -`. See [docs/pipes.md](docs/pipes.md).
-- `--host-port` prints each open port as `host:port` as soon as it is found, and nothing else, for the next program in a pipe. A host given by name is printed with its name.
-- `--output-json`, `--output-csv` and `--output-xml` save the ports that were found, without running a script. The XML is for programs that read `nmap -oX`. With `-` as the file, the results are printed. See [docs/saving-results.md](docs/saving-results.md). (#213, #90)
-- `--nuclei` runs nuclei's simple HTTP templates on the open ports, without nuclei. Templates that need more are skipped and counted. See [docs/nuclei.md](docs/nuclei.md).
+The number is 4 because the Rust library changed. On the command line nothing from 3.0.0 was removed.
+
+### Security
+
+- **Please update if you scan hosts by name.** RustScan asks a DNS server itself when your system can't resolve a name. A hostile DNS server, or someone who can change its answers, could make 3.0.0 and older hang or use a lot of memory. Scans of IP addresses, and of names that your system resolves, don't use that code. The DNS and TLS libraries (hickory, rustls) are now versions without the known holes. (#1009)
+
+### New
+
+- Targets can be piped in, one per line: `cat hosts.txt | rustscan`, or `-a -`. See [docs/pipes.md](docs/pipes.md). (#1005)
+- `--host-port` prints each open port as `host:port` as soon as it is found, and nothing else, for the next program in a pipe. A host given by name is printed with its name. (#1005)
+- `--output-json`, `--output-csv` and `--output-xml` save the ports that were found, without running a script. The XML is for programs that read `nmap -oX`. With `-` as the file, the results are printed. See [docs/saving-results.md](docs/saving-results.md). (#1006, #213, #90)
+- `--nuclei` runs nuclei's simple HTTP templates on the open ports, without nuclei. Templates that need more are skipped and counted. See [docs/nuclei.md](docs/nuclei.md). (#1008)
+
+### If you use the Rust library
+
+- `address::parse_address` and `address::parse_excluded_networks` take RustScan's own `address::Resolver` instead of hickory's. Write `Resolver::new()?` where you had `Resolver::default()?`, and `Resolver::with_name_servers(&[ip])?` to choose the DNS servers. (#1009)
+- `Opts`, `RunnerOptions` and `ScriptResult` have new public fields. Code that lists every field has to add them. (#1005, #1006, #1008)
 
 ## 3.0.0 (2026-12-25)
 
