@@ -45,6 +45,9 @@ const MAX_HEAD: u64 = 64 * 1024;
 const COMPRESSED: &str = "the answer is compressed, which RustScan did not ask for";
 /// The rest of a longer body is not looked at.
 const MAX_BODY: usize = 10 * 1024 * 1024;
+/// Of one finding, in bytes. A server chooses what is extracted, and findings
+/// are kept until the end.
+const MAX_EXTRACTED: usize = 16 * 1024;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -424,11 +427,11 @@ impl Request {
     /// The names of the matchers and the extracted texts, if this is a finding.
     fn evaluate(&self, response: &Response) -> Option<(Vec<String>, Vec<String>)> {
         let results: Vec<bool> = self.matchers.iter().map(|m| m.matches(response)).collect();
-        let extracted: BTreeSet<String> = self
-            .extractors
-            .iter()
-            .flat_map(|extractor| extractor.extract(response))
-            .collect();
+        let mut extracted = BTreeSet::new();
+        let mut room = MAX_EXTRACTED;
+        for extractor in &self.extractors {
+            extractor.extract(response, &mut extracted, &mut room);
+        }
         let is_match = if results.is_empty() {
             !extracted.is_empty()
         } else {
@@ -497,14 +500,22 @@ impl Matcher {
 }
 
 impl Extractor {
-    fn extract(&self, response: &Response) -> Vec<String> {
+    /// Adds what the patterns find to `texts`, until there is no `room`.
+    fn extract(&self, response: &Response, texts: &mut BTreeSet<String>, room: &mut usize) {
         let text = response.part(self.part);
         let captures = self.patterns.iter().flat_map(|p| p.captures_iter(&text));
-        captures
+        let found = captures
             .filter_map(|captures| captures.get(self.group))
-            .filter(|found| !found.is_empty())
-            .map(|found| String::from_utf8_lossy(found.as_bytes()).into_owned())
-            .collect()
+            .filter(|found| !found.is_empty());
+        for found in found {
+            if *room == 0 {
+                break;
+            }
+            let bytes = &found.as_bytes()[..found.len().min(*room)];
+            if texts.insert(String::from_utf8_lossy(bytes).into_owned()) {
+                *room -= bytes.len();
+            }
+        }
     }
 }
 

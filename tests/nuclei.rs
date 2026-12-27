@@ -385,6 +385,32 @@ fn paths_parts_sizes_and_names_work() {
 }
 
 #[test]
+fn a_server_cannot_fill_the_memory_through_extractors() {
+    let folder = Templates::new(
+        "long",
+        &[
+            (
+                "a",
+                "    extractors:\n      - type: regex\n        regex: ['a+']\n",
+            ),
+            (
+                "b",
+                "    extractors:\n      - type: regex\n        regex: ['[0-9]+']\n",
+            ),
+        ],
+    );
+    let numbers: String = (0..100_000).map(|n| format!("{n} ")).collect();
+    let answer = format!("HTTP/1.1 200 OK\r\n\r\n{}{numbers}", "a".repeat(1_000_000));
+    let (result, _) = folder.run_json("127.0.0.1", &serve_bytes(answer.into()));
+    assert_eq!(found(&result), ["a", "b"]);
+    for finding in result["nuclei"].as_array().unwrap() {
+        let texts = finding["extracted"].as_array().unwrap().iter();
+        let length: usize = texts.map(|text| text.as_str().unwrap().len()).sum();
+        assert!((16_000..=16 * 1024).contains(&length), "{}", length);
+    }
+}
+
+#[test]
 fn https_with_a_bad_certificate_and_the_host_header_work() {
     let host = "    extractors:\n      - type: regex\n        regex: ['Host: \\S+']\n";
     let folder = Templates::new("https", &[("host", host)]);

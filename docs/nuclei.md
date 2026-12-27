@@ -47,7 +47,8 @@ extractors, and every protocol but HTTP.
   the number of hosts. A request may take 10 seconds. After 30 failed ones in a
   row, RustScan gives up on the port and says so. `--scripts-timeout` does not
   apply.
-- Only the first 10 MB of a body are looked at.
+- Only the first 10 MB of a body are looked at, and a finding keeps at most 16 KB
+  of extracted text.
 - If a server closes the connection too early, the part that arrived is looked
   at.
 - Cookies are not kept from one request to the next.
