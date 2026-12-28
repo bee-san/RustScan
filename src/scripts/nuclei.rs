@@ -7,6 +7,9 @@
 
 mod regex;
 mod tls;
+// Used from the next PR on, which adds the evaluator.
+#[allow(dead_code)]
+mod dsl;
 
 use self::regex::{compile, compile_rust};
 use self::tls::tls_connector;
