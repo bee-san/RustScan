@@ -250,6 +250,18 @@ fn precedence(op: &str) -> u8 {
 }
 
 impl Value {
+    /// The value as text, for extractors.
+    pub(super) fn text(&self) -> String {
+        match self {
+            Self::Str(text) => text.clone(),
+            Self::Num(number) if *number == number.trunc() && number.abs() < 1e15 => {
+                format!("{}", *number as i64)
+            }
+            Self::Num(number) => format!("{number}"),
+            Self::Bool(value) => value.to_string(),
+        }
+    }
+
     fn truth(&self) -> Result<bool, String> {
         match self {
             Self::Bool(value) => Ok(*value),
@@ -338,6 +350,11 @@ pub(super) fn eval(expr: &Expr, vars: &Vars<'_>) -> Result<Value, String> {
 /// The value of an expression as true or false; anything else is false.
 pub(super) fn eval_bool(expr: &Expr, vars: &Vars<'_>) -> bool {
     matches!(eval(expr, vars), Ok(Value::Bool(true)))
+}
+
+/// The value of an expression as text, for extractors.
+pub(super) fn eval_text(expr: &Expr, vars: &Vars<'_>) -> Option<String> {
+    eval(expr, vars).ok().map(|value| value.text())
 }
 
 fn binary(op: &str, left: &Value, right: &Value) -> Result<Value, String> {
@@ -512,5 +529,14 @@ mod tests {
         // `&&` and `||` stop at the first answer that decides it.
         assert!(yes("true || no_such_variable == 'x'"));
         assert!(!yes("false && no_such_variable == 'x'"));
+        assert_eq!(
+            eval_text(&parse("status_code").unwrap(), &vars),
+            Some("200".to_owned())
+        );
+        assert_eq!(
+            eval_text(&parse("body").unwrap(), &vars),
+            Some("hello world".to_owned())
+        );
+        assert_eq!(eval_text(&parse("1 / 0").unwrap(), &vars), None);
     }
 }

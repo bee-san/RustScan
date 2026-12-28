@@ -157,13 +157,18 @@ struct Extractor {
     kind: Kind,
     #[serde(rename = "name")]
     _name: Option<String>,
+    #[serde(default)]
     regex: Vec<String>,
+    #[serde(default)]
+    dsl: Vec<String>,
     #[serde(default)]
     group: usize,
     #[serde(default)]
     part: Part,
     #[serde(skip)]
     patterns: Vec<Regex>,
+    #[serde(skip)]
+    exprs: Vec<dsl::Expr>,
 }
 
 #[derive(Debug, Deserialize, Clone, Copy, PartialEq)]
@@ -486,13 +491,16 @@ impl Request {
             matcher.prepare()?;
         }
         for extractor in &mut self.extractors {
-            if extractor.kind != Kind::Regex {
-                return Err(format!("{:?} extractors", extractor.kind).to_lowercase());
-            }
-            extractor.patterns = compile(&extractor.regex)?;
-            let has_group = |pattern: &Regex| extractor.group < pattern.captures_len();
-            if !extractor.patterns.iter().all(has_group) {
-                return Err("a valid HTTP template".to_owned());
+            match extractor.kind {
+                Kind::Regex => {
+                    extractor.patterns = compile(&extractor.regex)?;
+                    let has_group = |pattern: &Regex| extractor.group < pattern.captures_len();
+                    if !extractor.patterns.iter().all(has_group) {
+                        return Err("a valid HTTP template".to_owned());
+                    }
+                }
+                Kind::Dsl => extractor.exprs = parse_dsl(&extractor.dsl)?,
+                _ => return Err(format!("{:?} extractors", extractor.kind).to_lowercase()),
             }
         }
         Ok(())
@@ -521,7 +529,7 @@ impl Request {
         let mut extracted = BTreeSet::new();
         let mut room = MAX_EXTRACTED;
         for extractor in &self.extractors {
-            extractor.extract(response, &mut extracted, &mut room);
+            extractor.extract(response, vars, &mut extracted, &mut room);
         }
         let is_match = if results.is_empty() {
             !extracted.is_empty()
@@ -730,7 +738,28 @@ impl Matcher {
 
 impl Extractor {
     /// Adds what the patterns find to `texts`, until there is no `room`.
-    fn extract(&self, response: &Response, texts: &mut BTreeSet<String>, room: &mut usize) {
+    fn extract(
+        &self,
+        response: &Response,
+        vars: &dsl::Vars<'_>,
+        texts: &mut BTreeSet<String>,
+        room: &mut usize,
+    ) {
+        if self.kind == Kind::Dsl {
+            for expr in &self.exprs {
+                if *room == 0 {
+                    break;
+                }
+                let Some(text) = dsl::eval_text(expr, vars) else {
+                    continue;
+                };
+                let bytes = &text.as_bytes()[..text.len().min(*room)];
+                if texts.insert(String::from_utf8_lossy(bytes).into_owned()) {
+                    *room -= bytes.len();
+                }
+            }
+            return;
+        }
         let text = response.part(self.part);
         let captures = self.patterns.iter().flat_map(|p| p.captures_iter(&text));
         let found = captures

@@ -591,3 +591,47 @@ fn dsl_matchers_read_the_answer() {
     let expected = "nuclei: 9 templates will run, 2 skipped because they need a dsl expression (1), the dsl function alert (1)";
     assert!(stderr.contains(expected), "{}", stderr);
 }
+
+/// `dsl` extractors give the value of each expression, and a template with
+/// one that fails to work out is still a finding when another gives a value.
+#[test]
+fn dsl_extractors_take_the_value_of_an_expression() {
+    let folder = Templates::new(
+        "dslx",
+        &[
+            (
+                "a",
+                "    extractors:\n      - type: dsl\n        dsl: ['status_code', 'body', '1 / 0']\n",
+            ),
+            (
+                "b",
+                "    extractors:\n      - type: dsl\n        dsl: ['1 / 0']\n",
+            ),
+            (
+                "c",
+                "    extractors:\n      - type: dsl\n        dsl: ['alert(body)']\n",
+            ),
+        ],
+    );
+    let port = serve("127.0.0.1", false);
+    let (result, stderr) = folder.run_json("127.0.0.1", &port);
+    assert_eq!(found(&result), ["a"], "{}", stderr);
+    let extracted: Vec<_> = result["nuclei"][0]["extracted"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|value| value.as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(extracted.len(), 2, "{:?}", extracted);
+    assert!(extracted.contains(&"200".to_owned()), "{:?}", extracted);
+    assert!(
+        extracted
+            .iter()
+            .any(|text| text.starts_with("Version 1.25")),
+        "{:?}",
+        extracted
+    );
+    let expected =
+        "nuclei: 2 templates will run, 1 skipped because they need the dsl function alert (1)";
+    assert!(stderr.contains(expected), "{}", stderr);
+}
