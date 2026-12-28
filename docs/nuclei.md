@@ -29,6 +29,16 @@ that on port 9100; leave it out with `-e 9100`.
 - The matchers `status`, `size`, `word` and `regex`, with `part` (`body`,
   `header`, `all` or `response`), `condition`, `negative` and `case-insensitive`.
 - `matchers-condition`, `stop-at-first-match`, and `regex` extractors.
+- `dsl` matchers and extractors, with part of nuclei's expression language:
+  `contains`, `contains_all`, `contains_any`, `to_lower`, `to_upper`, `regex`,
+  `len`, `compare_versions`, `md5`, `sha1`, `trim_space`, `base64_decode`,
+  `base64_py`, `hex_encode`, `hex_decode`, `dec_to_hex`, `concat`, `substr`,
+  `to_number`, `to_string`, `starts_with`, `split`, `json_minify`, `mmh3` and
+  `replace`. Expressions read `body`, `header`, `all_headers`, `response`,
+  `raw`, `status_code`, `content_length`, `content_type`, `duration`, `host`,
+  `hostname`, `port`, `scheme`, `path`, `method`, `ip`, `template_id`,
+  `template_name`, `severity` and `tags`. An expression is at most 8 KB, 4,096
+  tokens and 64 levels deep, and a function gives back at most 1 MB.
 
 A template that uses anything else is skipped as a whole, never run in part.
 RustScan says how many it skipped and what they need:
@@ -38,8 +48,8 @@ nuclei: 312 templates will run, 398 skipped because they need raw (201), dsl (80
 ```
 
 `RUST_LOG=debug` shows this for each file. Skipped for now are, among others:
-DSL, redirects, payloads, variables, `flow`, interactsh, JSON extractors, and
-every protocol but HTTP.
+redirects, payloads, variables, `flow`, interactsh, JSON extractors, and every
+protocol but HTTP.
 
 ## How requests are sent
 

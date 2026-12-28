@@ -4,6 +4,9 @@
 use super::regex::compile_one;
 use super::{Response, Target};
 use ::regex::bytes::Regex;
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine;
+use md5::Digest;
 use once_cell::sync::Lazy;
 use std::cmp::Ordering;
 use std::collections::HashMap;
@@ -16,6 +19,8 @@ const MAX_DEPTH: usize = 64;
 const BAD: &str = "a dsl expression";
 /// Patterns kept for `regex`; the cache is cleared when it is full.
 const MAX_PATTERNS: usize = 256;
+/// The longest string a function gives back.
+const MAX_STRING: usize = 1024 * 1024;
 
 static PATTERNS: Lazy<Mutex<HashMap<String, Option<Regex>>>> = Lazy::new(Default::default);
 
@@ -25,6 +30,7 @@ pub(super) enum Value {
     Str(String),
     Num(f64),
     Bool(bool),
+    List(Vec<String>),
 }
 
 /// A parsed expression.
@@ -269,6 +275,7 @@ impl Value {
             }
             Self::Num(number) => format!("{number}"),
             Self::Bool(value) => value.to_string(),
+            Self::List(items) => items.join(","),
         }
     }
 
@@ -371,7 +378,7 @@ fn binary(op: &str, left: &Value, right: &Value) -> Result<Value, String> {
     match (op, left, right) {
         ("==", _, _) => Ok(Value::Bool(same(left, right))),
         ("!=", _, _) => Ok(Value::Bool(!same(left, right))),
-        ("+", Value::Str(a), Value::Str(b)) => Ok(Value::Str(format!("{a}{b}"))),
+        ("+", Value::Str(a), Value::Str(b)) => Ok(Value::Str(capped(format!("{a}{b}")))),
         (_, Value::Num(a), Value::Num(b)) => match op {
             "+" => Ok(Value::Num(a + b)),
             "-" => Ok(Value::Num(a - b)),
@@ -403,6 +410,7 @@ fn same(left: &Value, right: &Value) -> bool {
         (Value::Str(a), Value::Str(b)) => a == b,
         (Value::Num(a), Value::Num(b)) => a == b,
         (Value::Bool(a), Value::Bool(b)) => a == b,
+        (Value::List(a), Value::List(b)) => a == b,
         _ => false,
     }
 }
@@ -416,9 +424,30 @@ pub(super) fn has_function(name: &str) -> bool {
             | "contains_any"
             | "to_lower"
             | "tolower"
+            | "to_upper"
+            | "toupper"
             | "regex"
             | "len"
             | "compare_versions"
+            | "md5"
+            | "sha1"
+            | "trim_space"
+            | "base64_decode"
+            | "hex_encode"
+            | "hex_decode"
+            | "concat"
+            | "substr"
+            | "to_number"
+            | "to_string"
+            | "tostring"
+            | "starts_with"
+            | "startswith"
+            | "split"
+            | "dec_to_hex"
+            | "json_minify"
+            | "base64_py"
+            | "mmh3"
+            | "replace"
     )
 }
 
@@ -449,12 +478,93 @@ fn call(name: &str, args: &[Value]) -> Result<Value, String> {
                 found.any(|found| found)
             }))
         }
-        "to_lower" | "tolower" => Ok(Value::Str(one_string(name, args)?.to_lowercase())),
+        "to_lower" | "tolower" => Ok(Value::Str(capped(one_string(name, args)?.to_lowercase()))),
         "regex" => {
             let (pattern, text) = two_strings(name, args)?;
             Ok(Value::Bool(regex_matches(pattern, text)))
         }
-        "len" => Ok(Value::Num(one_string(name, args)?.len() as f64)),
+        "len" => match args {
+            [Value::Str(text)] => Ok(Value::Num(text.len() as f64)),
+            [Value::List(items)] => Ok(Value::Num(items.len() as f64)),
+            _ => Err(format!("{name} takes a string or a list")),
+        },
+        "md5" => Ok(Value::Str(hex(&md5::Md5::digest(
+            one_string(name, args)?.as_bytes(),
+        )))),
+        "sha1" => Ok(Value::Str(hex(&sha1::Sha1::digest(
+            one_string(name, args)?.as_bytes(),
+        )))),
+        "trim_space" => Ok(Value::Str(capped(
+            one_string(name, args)?.trim().to_owned(),
+        ))),
+        "base64_decode" => {
+            let text = one_string(name, args)?;
+            let bytes = STANDARD
+                .decode(text)
+                .map_err(|_| format!("{name}: not base64"))?;
+            Ok(Value::Str(capped(
+                String::from_utf8_lossy(&bytes).into_owned(),
+            )))
+        }
+        "hex_encode" => Ok(Value::Str(capped(hex(one_string(name, args)?.as_bytes())))),
+        "hex_decode" => {
+            let bytes = unhex(one_string(name, args)?)?;
+            Ok(Value::Str(capped(
+                String::from_utf8_lossy(&bytes).into_owned(),
+            )))
+        }
+        "concat" => {
+            let mut out = String::new();
+            for arg in args {
+                out.push_str(&arg.text());
+            }
+            Ok(Value::Str(capped(out)))
+        }
+        "substr" => substr(name, args),
+        "to_number" => {
+            let number = match args {
+                [Value::Num(number)] => *number,
+                [Value::Str(text)] => text
+                    .trim()
+                    .parse()
+                    .map_err(|_| format!("{name}: not a number"))?,
+                _ => return Err(format!("{name} takes a number")),
+            };
+            Ok(Value::Num(number))
+        }
+        "to_string" | "tostring" => match args {
+            [value] => Ok(Value::Str(capped(value.text()))),
+            _ => Err(format!("{name} takes one value")),
+        },
+        "starts_with" | "startswith" => {
+            let (text, part) = two_strings(name, args)?;
+            Ok(Value::Bool(text.starts_with(part)))
+        }
+        "split" => {
+            let (text, separator) = two_strings(name, args)?;
+            if separator.is_empty() {
+                return Err(format!("{name} takes a separator"));
+            }
+            let items = text.split(separator).map(str::to_owned).collect();
+            Ok(Value::List(items))
+        }
+        "dec_to_hex" => match args {
+            [Value::Num(number)] => Ok(Value::Str(format!("{:x}", *number as i64))),
+            _ => Err(format!("{name} takes a number")),
+        },
+        "json_minify" => Ok(Value::Str(capped(json_minify(one_string(name, args)?)?))),
+        "base64_py" => Ok(Value::Str(capped(base64_py(
+            one_string(name, args)?.as_bytes(),
+        )))),
+        "mmh3" => Ok(Value::Num(mmh3(one_string(name, args)?.as_bytes()).into())),
+        "replace" => {
+            let (text, old, new) = match args {
+                [Value::Str(text), Value::Str(old), Value::Str(new)] => (text, old, new),
+                _ => return Err(format!("{name} takes three strings")),
+            };
+            Ok(Value::Str(capped(text.replace(old, new))))
+        }
+        "to_upper" | "toupper" => Ok(Value::Str(capped(one_string(name, args)?.to_uppercase()))),
         "compare_versions" => {
             let Some(Value::Str(version)) = args.first() else {
                 return Err(format!("{name} takes a version"));
@@ -539,6 +649,132 @@ fn regex_matches(pattern: &str, text: &str) -> bool {
     compiled
         .as_ref()
         .is_some_and(|regex| regex.is_match(text.as_bytes()))
+}
+
+/// Cuts a string to `MAX_STRING` bytes, on a character boundary.
+fn capped(mut text: String) -> String {
+    if text.len() > MAX_STRING {
+        let mut end = MAX_STRING;
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text.truncate(end);
+    }
+    text
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn unhex(text: &str) -> Result<Vec<u8>, String> {
+    let bytes = text.as_bytes();
+    if !bytes.len().is_multiple_of(2) {
+        return Err("odd hex".to_owned());
+    }
+    bytes
+        .chunks(2)
+        .map(|pair| {
+            let pair = std::str::from_utf8(pair).map_err(|_| "not hex".to_owned())?;
+            u8::from_str_radix(pair, 16).map_err(|_| "not hex".to_owned())
+        })
+        .collect()
+}
+
+fn substr(name: &str, args: &[Value]) -> Result<Value, String> {
+    let (text, start, end) = match args {
+        [Value::Str(text), Value::Num(start)] => (text, *start, None),
+        [Value::Str(text), Value::Num(start), Value::Num(end)] => (text, *start, Some(*end)),
+        _ => return Err(format!("{name} takes a string and numbers")),
+    };
+    let chars: Vec<char> = text.chars().collect();
+    let len = chars.len() as i64;
+    let start = if start < 0.0 {
+        len + start as i64
+    } else {
+        start as i64
+    };
+    let end = match end {
+        Some(end) if end < 0.0 => len + end as i64,
+        Some(end) => end as i64,
+        None => len,
+    };
+    let start = start.clamp(0, len) as usize;
+    let end = end.clamp(0, len) as usize;
+    if start >= end {
+        return Ok(Value::Str(String::new()));
+    }
+    Ok(Value::Str(capped(chars[start..end].iter().collect())))
+}
+
+/// Removes the spaces of JSON, and refuses what is not JSON.
+fn json_minify(text: &str) -> Result<String, String> {
+    serde_json::from_str::<serde_json::Value>(text).map_err(|_| "not json".to_owned())?;
+    let mut out = String::new();
+    let mut in_string = false;
+    let mut escaped = false;
+    for c in text.chars() {
+        if in_string {
+            out.push(c);
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_string = false;
+            }
+        } else if c == '"' {
+            in_string = true;
+            out.push(c);
+        } else if !c.is_whitespace() {
+            out.push(c);
+        }
+    }
+    Ok(out)
+}
+
+/// Base64 as Python's `base64.encodebytes` writes it: a line break every 76
+/// characters, and one at the end.
+fn base64_py(bytes: &[u8]) -> String {
+    let encoded = STANDARD.encode(bytes);
+    let mut out = String::new();
+    for chunk in encoded.as_bytes().chunks(76) {
+        out.push_str(std::str::from_utf8(chunk).unwrap_or_default());
+        out.push('\n');
+    }
+    out
+}
+
+/// MurmurHash3 x86_32, as nuclei's `mmh3` (used for favicon hashes).
+fn mmh3(bytes: &[u8]) -> i32 {
+    const C1: u32 = 0xcc9e2d51;
+    const C2: u32 = 0x1b873593;
+    let mut hash: u32 = 0;
+    let (chunks, rest) = bytes.as_chunks::<4>();
+    for chunk in chunks {
+        let mut k = u32::from_le_bytes(*chunk);
+        k = k.wrapping_mul(C1).rotate_left(15).wrapping_mul(C2);
+        hash ^= k;
+        hash = hash
+            .rotate_left(13)
+            .wrapping_mul(5)
+            .wrapping_add(0xe6546b64);
+    }
+    let mut k = 0u32;
+    for (at, byte) in rest.iter().enumerate() {
+        k |= u32::from(*byte) << (8 * at);
+    }
+    if !rest.is_empty() {
+        k = k.wrapping_mul(C1).rotate_left(15).wrapping_mul(C2);
+        hash ^= k;
+    }
+    hash ^= bytes.len() as u32;
+    hash ^= hash >> 16;
+    hash = hash.wrapping_mul(0x85ebca6b);
+    hash ^= hash >> 13;
+    hash = hash.wrapping_mul(0xc2b2ae35);
+    hash ^= hash >> 16;
+    hash as i32
 }
 
 fn one_string<'a>(name: &str, args: &'a [Value]) -> Result<&'a str, String> {
@@ -686,6 +922,63 @@ mod tests {
         assert!(!yes("compare_versions('1.2.3', '!= 1.2.3')"));
         assert!(yes("compare_versions('v1.2.3-beta', '>= 1.2.3')"));
         assert!(!yes("compare_versions('1.2.3')"));
+        assert!(yes("md5('abc') == '900150983cd24fb0d6963f7d28e17f72'"));
+        assert!(yes(
+            "sha1('abc') == 'a9993e364706816aba3e25717850c26c9cd0d89d'"
+        ));
+        assert!(yes("trim_space('  a  ') == 'a'"));
+        assert!(yes("base64_decode('aGVsbG8=') == 'hello'"));
+        assert!(yes("hex_encode('ab') == '6162'"));
+        assert!(yes("hex_decode('6162') == 'ab'"));
+        assert!(yes("concat('a', 'b', 1) == 'ab1'"));
+        assert!(yes("substr('abcdef', 1, 3) == 'bc'"));
+        assert!(yes("substr('abcdef', 2) == 'cdef'"));
+        assert!(yes("substr('abcdef', -2) == 'ef'"));
+        assert!(yes("to_number('42') == 42"));
+        assert!(yes("to_string(42) == '42'"));
+        assert!(yes("starts_with('abc', 'ab')"));
+        assert!(yes("len(split('a,b,c', ',')) == 3"));
+        assert!(yes("dec_to_hex(255) == 'ff'"));
+        assert!(yes("json_minify('{ \"a\": [1, 2] }') == '{\"a\":[1,2]}'"));
+        assert!(yes("base64_py('hello') == 'aGVsbG8=\\n'"));
+        assert!(yes("mmh3('hello') == 613153351"));
+        assert!(yes("replace('a-b', '-', '_') == 'a_b'"));
+        assert!(yes("to_upper('aBc') == 'ABC'"));
+        assert!(yes("toupper('aBc') == 'ABC'"));
+        // A function gives back at most 1 MB.
+        let mut nested = String::from("'a'");
+        for _ in 0..25 {
+            nested = format!("replace({nested}, 'a', 'aa')");
+        }
+        assert!(yes(&format!("len({nested}) == {MAX_STRING}")));
+
+        // Random expressions and characters never panic.
+        let alphabet: Vec<char> = "ab01 '\\\"()+-*/%<>=!&|,.{}[]_\n".chars().collect();
+        let mut state: u64 = 0x1234_5678_9abc_def0;
+        let mut next = || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) as usize
+        };
+        for _ in 0..100_000 {
+            let len = next() % 48;
+            let text: String = (0..len)
+                .map(|_| alphabet[next() % alphabet.len()])
+                .collect();
+            if let Ok(expr) = parse(&text) {
+                let _ = eval(&expr, &vars);
+            }
+        }
+        for _ in 0..20_000 {
+            let len = next() % 64;
+            let text: String = (0..len)
+                .filter_map(|_| char::from_u32((next() % 0x2fff) as u32))
+                .collect();
+            if let Ok(expr) = parse(&text) {
+                let _ = eval(&expr, &vars);
+            }
+        }
         // `&&` and `||` stop at the first answer that decides it.
         assert!(yes("true || no_such_variable == 'x'"));
         assert!(!yes("false && no_such_variable == 'x'"));
