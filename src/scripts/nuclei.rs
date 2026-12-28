@@ -68,8 +68,16 @@ struct Info {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
 struct Request {
+    #[serde(default)]
     method: String,
+    #[serde(default)]
     path: Vec<String>,
+    /// Whole requests, sent as written. A template uses `path` or `raw`.
+    #[serde(default)]
+    raw: Vec<String>,
+    /// `raw`, parsed and checked.
+    #[serde(skip)]
+    raw_requests: Vec<RawRequest>,
     #[serde(default)]
     headers: BTreeMap<String, String>,
     #[serde(default)]
@@ -340,9 +348,20 @@ impl Template {
     async fn run(&self, target: &Target<'_>) -> Vec<NucleiFinding> {
         let request = &self.http[0];
         let mut findings = Vec::new();
-        for path in &request.path {
-            let Some(response) = target.send(request, path).await else {
-                continue;
+        for send in request.sends() {
+            let (response, url) = match send {
+                Send::Path(path) => {
+                    let Some(response) = target.send(request, path).await else {
+                        continue;
+                    };
+                    (response, target.expand(path))
+                }
+                Send::Raw(raw) => {
+                    let Some(response) = target.send_raw(raw).await else {
+                        continue;
+                    };
+                    (response, target.url_for_raw(raw))
+                }
             };
             if response.is_compressed && request.reads_body() {
                 target.failures.borrow_mut().push(COMPRESSED.to_owned());
@@ -353,7 +372,7 @@ impl Template {
                     id: self.id.clone(),
                     name: self.info.name.clone(),
                     severity: self.info.severity.clone(),
-                    url: target.expand(path),
+                    url,
                     matchers,
                     extracted,
                 });
@@ -367,18 +386,38 @@ impl Template {
 }
 
 impl Request {
+    /// The requests to send: each path, or each entry of `raw`.
+    fn sends(&self) -> impl Iterator<Item = Send<'_>> + '_ {
+        let paths = self.path.iter().map(|path| Send::Path(path));
+        let raws = self.raw_requests.iter().map(Send::Raw);
+        paths.chain(raws)
+    }
+
     /// Checks what the types of the fields don't, and compiles the patterns.
     fn prepare(&mut self) -> Result<(), String> {
-        for path in &self.path {
-            let rest = path
-                .strip_prefix("{{BaseURL}}")
-                .or_else(|| path.strip_prefix("{{RootURL}}"));
-            if !rest.is_some_and(|rest| rest.is_empty() || rest.starts_with(&['/', '?'][..])) {
-                return Err("another path than {{BaseURL}}/...".to_owned());
+        if self.raw.is_empty() {
+            for path in &self.path {
+                let rest = path
+                    .strip_prefix("{{BaseURL}}")
+                    .or_else(|| path.strip_prefix("{{RootURL}}"));
+                if !rest.is_some_and(|rest| rest.is_empty() || rest.starts_with(&['/', '?'][..])) {
+                    return Err("another path than {{BaseURL}}/...".to_owned());
+                }
+            }
+            if self.method.is_empty() || !self.method.chars().all(|c| c.is_ascii_alphabetic()) {
+                return Err("a valid HTTP template".to_owned());
+            }
+        } else {
+            if !self.path.is_empty() || !self.method.is_empty() {
+                return Err("a valid HTTP template".to_owned());
+            }
+            for raw in &self.raw {
+                self.raw_requests.push(RawRequest::parse(raw)?);
             }
         }
         let texts = self.path.iter().chain(self.headers.values());
-        for text in texts.chain(Some(&self.body)) {
+        let raw_texts = self.raw_requests.iter().map(|raw| &raw.text);
+        for text in texts.chain(raw_texts).chain(Some(&self.body)) {
             if VARIABLES
                 .iter()
                 .fold(text.clone(), |text, name| text.replace(name, ""))
@@ -388,10 +427,7 @@ impl Request {
             }
         }
         let mut headers = self.headers.iter().flat_map(|(name, value)| [name, value]);
-        if headers.any(|text| text.contains(char::is_control))
-            || self.method.is_empty()
-            || !self.method.chars().all(|c| c.is_ascii_alphabetic())
-        {
+        if headers.any(|text| text.contains(char::is_control)) {
             return Err("a valid HTTP template".to_owned());
         }
         // This is how nuclei sends it.
@@ -451,6 +487,136 @@ impl Request {
         Some((names, extracted.into_iter().collect()))
     }
 }
+
+/// What a request sends: a path, or a whole request from `raw:`.
+enum Send<'a> {
+    Path(&'a str),
+    Raw(&'a RawRequest),
+}
+
+/// One request from `raw:`, parsed and checked.
+#[derive(Debug, Clone)]
+struct RawRequest {
+    /// The method, for answers that have no body.
+    method: String,
+    /// The request line, headers and body, with variables still in them.
+    text: String,
+    /// What the request line asks for, for the finding's URL.
+    target: String,
+    timeout: Option<Duration>,
+}
+
+impl RawRequest {
+    /// Reads one entry of `raw:`. The error is what it needs that is not
+    /// supported.
+    fn parse(raw: &str) -> Result<Self, String> {
+        let text = raw.replace("\r\n", "\n");
+        let mut lines = text.trim().lines().map(|line| line.trim_end());
+        let mut timeout = None;
+        let mut host_annotation = false;
+        while let Some(line) = lines.clone().next() {
+            let Some(rest) = line.trim().strip_prefix('@') else {
+                break;
+            };
+            lines.next();
+            let (name, value) = rest.split_once(':').ok_or(INVALID)?;
+            let value = value.trim();
+            match name.trim() {
+                "timeout" => timeout = Some(parse_timeout(value)?),
+                "Host" if matches!(value, "{{Hostname}}" | "{{BaseURL}}" | "{{RootURL}}") => {
+                    host_annotation = true
+                }
+                "Host" => return Err("a raw request to another host".to_owned()),
+                _ => return Err(INVALID.to_owned()),
+            }
+        }
+        let first = lines.next().ok_or(INVALID)?;
+        let mut words = first.split_whitespace();
+        let (method, target, version) = match (words.next(), words.next(), words.next()) {
+            (Some(method), Some(target), Some(version)) if words.next().is_none() => {
+                (method, target, version)
+            }
+            _ => return Err(INVALID.to_owned()),
+        };
+        if !matches!(version, "HTTP/1.0" | "HTTP/1.1")
+            || method.is_empty()
+            || !method.chars().all(|c| c.is_ascii_alphabetic())
+        {
+            return Err(INVALID.to_owned());
+        }
+        if method == "CONNECT" {
+            return Err("a CONNECT request".to_owned());
+        }
+        let absolute = target.starts_with("{{BaseURL}}") || target.starts_with("{{RootURL}}");
+        if target.contains("://") && !absolute {
+            return Err("a raw request to another host".to_owned());
+        }
+        let rest: Vec<_> = lines.collect();
+        let blank = rest.iter().position(|line| line.is_empty());
+        let (headers, body) = match blank {
+            Some(at) => (&rest[..at], &rest[at + 1..]),
+            None => (&rest[..], &[][..]),
+        };
+        for line in headers {
+            let Some((name, _)) = line.split_once(':') else {
+                return Err(INVALID.to_owned());
+            };
+            if name.is_empty() || name.contains(char::is_whitespace) {
+                return Err(INVALID.to_owned());
+            }
+        }
+        // A second request line would be a second request to a server that
+        // reads it as one.
+        if headers.iter().chain(body).any(|line| is_request_line(line)) {
+            return Err("a raw request with two requests in it".to_owned());
+        }
+        let has_host = headers
+            .iter()
+            .any(|line| line.to_ascii_lowercase().starts_with("host:"));
+        let mut out = format!("{first}\r\n");
+        for line in headers {
+            out.push_str(line);
+            out.push_str("\r\n");
+        }
+        if !has_host && !host_annotation {
+            out.push_str("Host: {{Hostname}}\r\n");
+        }
+        out.push_str("\r\n");
+        out.push_str(&body.join("\r\n"));
+        Ok(Self {
+            method: method.to_owned(),
+            text: out,
+            target: target.to_owned(),
+            timeout,
+        })
+    }
+}
+
+/// `GET / HTTP/1.1`, the shape of a request line.
+fn is_request_line(line: &str) -> bool {
+    let mut words = line.split_whitespace();
+    let (Some(method), Some(target), Some(version)) = (words.next(), words.next(), words.next())
+    else {
+        return false;
+    };
+    words.next().is_none()
+        && !method.is_empty()
+        && method.chars().all(|c| c.is_ascii_uppercase())
+        && (target.starts_with('/') || target.contains("://"))
+        && version.starts_with("HTTP/")
+}
+
+/// `@timeout: 30s`. Longer ones are cut to a minute.
+fn parse_timeout(value: &str) -> Result<Duration, String> {
+    let seconds = value
+        .strip_suffix('s')
+        .ok_or(INVALID)?
+        .parse::<u64>()
+        .map_err(|_| INVALID.to_owned())?;
+    Ok(Duration::from_secs(seconds.clamp(1, 60)))
+}
+
+const INVALID: &str = "a valid HTTP template";
 
 impl Matcher {
     fn prepare(&mut self) -> Result<(), String> {
@@ -605,16 +771,42 @@ impl<'t> Target<'t> {
         let answer = self
             .fetch(&method, path, &headers, &self.expand(&request.body))
             .await;
+        self.record(answer)
+    }
+
+    /// Sends a whole request from `raw:`. Failures are kept for the report.
+    async fn send_raw(&self, raw: &RawRequest) -> Option<Response> {
+        if self.failures_in_a_row.get() >= MAX_FAILURES {
+            return None;
+        }
+        let timeout = raw.timeout.unwrap_or(TIMEOUT);
+        let answer = self
+            .fetch_raw(&raw.method, &self.expand(&raw.text), timeout)
+            .await;
+        self.record(answer)
+    }
+
+    fn record<T>(&self, answer: Result<T>) -> Option<T> {
         match answer {
-            Ok(response) => {
+            Ok(value) => {
                 self.failures_in_a_row.set(0);
-                Some(response)
+                Some(value)
             }
             Err(error) => {
                 self.failures_in_a_row.set(self.failures_in_a_row.get() + 1);
                 self.failures.borrow_mut().push(format!("{error:#}"));
                 None
             }
+        }
+    }
+
+    /// The URL of a request from `raw:`, for the finding.
+    fn url_for_raw(&self, raw: &RawRequest) -> String {
+        let target = self.expand(&raw.target);
+        if target.starts_with('/') {
+            format!("{}{}", self.base, target)
+        } else {
+            target
         }
     }
 
@@ -666,20 +858,23 @@ impl<'t> Target<'t> {
             let _ = write!(head, "Content-Length: {}\r\n", body.len());
         }
         let message = format!("{head}\r\n{body}");
+        self.fetch_raw(method, &message, TIMEOUT).await
+    }
 
+    async fn fetch_raw(&self, method: &str, message: &str, timeout: Duration) -> Result<Response> {
         let answer = async {
             let stream = TcpStream::connect(self.address).await?;
             match self.tls {
                 Some(tls) => {
                     let stream = tls.connect(self.server_name.clone(), stream).await?;
-                    exchange(stream, &message, method).await
+                    exchange(stream, message, method).await
                 }
-                None => exchange(stream, &message, method).await,
+                None => exchange(stream, message, method).await,
             }
         };
-        tokio::time::timeout(TIMEOUT, answer)
+        tokio::time::timeout(timeout, answer)
             .await
-            .map_err(|_| anyhow!("no complete answer in {} seconds", TIMEOUT.as_secs()))?
+            .map_err(|_| anyhow!("no complete answer in {} seconds", timeout.as_secs()))?
     }
 }
 

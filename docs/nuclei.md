@@ -21,6 +21,11 @@ that on port 9100; leave it out with `-e 9100`.
 
 - One request with `method`, `path`, `headers` and `body`. A `path` can be a
   list, and starts with `{{BaseURL}}` or `{{RootURL}}`. `{{Hostname}}` works too.
+- Whole requests from `raw:`, sent as written. No default headers are added; a
+  `Host` header is added only when the request has none. `@timeout: 30s` sets
+  the time limit for that request (at most a minute). A request that would go
+  to another host (`@Host` other than the target, or an absolute URL), a
+  `CONNECT`, or a second request line in the same request skips the template.
 - The matchers `status`, `size`, `word` and `regex`, with `part` (`body`,
   `header`, `all` or `response`), `condition`, `negative` and `case-insensitive`.
 - `matchers-condition`, `stop-at-first-match`, and `regex` extractors.
@@ -33,8 +38,8 @@ nuclei: 312 templates will run, 398 skipped because they need raw (201), dsl (80
 ```
 
 `RUST_LOG=debug` shows this for each file. Skipped for now are, among others:
-DSL, raw requests, redirects, payloads, variables, `flow`, interactsh, JSON
-extractors, and every protocol but HTTP.
+DSL, redirects, payloads, variables, `flow`, interactsh, JSON extractors, and
+every protocol but HTTP.
 
 ## How requests are sent
 

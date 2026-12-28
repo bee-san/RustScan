@@ -189,7 +189,6 @@ fn templates_that_need_more_are_skipped_whole() {
     let templates = [
         ("runs", matcher("")),
         ("dsl", matcher("      - type: dsl\n        dsl: ['true']\n")),
-        ("raw", format!("    raw: ['GET /']\n{}", matcher(""))),
         ("unknown", format!("    unheard-of: 1\n{}", matcher(""))),
         ("part", matcher("        part: interactsh_protocol\n")),
         ("list", matcher("        words: [no]\n")),
@@ -204,11 +203,13 @@ fn templates_that_need_more_are_skipped_whole() {
         .map(|(id, rest)| (*id, rest.as_str()))
         .collect();
     let folder = Templates::new("skipped", &templates);
+    let raw = "id: raw\ninfo:\n  name: Test\nhttp:\n  - raw: [\"GET / HTTP/1.1\\nHost: {{Hostname}}\"]\n    matchers:\n      - type: status\n        status: [200, 201]\n";
+    fs::write(folder.0.join("raw.yaml"), raw).unwrap();
     let port = serve("127.0.0.1", false);
 
     let (result, stderr) = folder.run_json("127.0.0.1", &port);
-    assert_eq!(found(&result), ["runs"]);
-    let expected = "nuclei: 1 templates will run, 7 skipped because they need a valid HTTP template (1), dsl (1), flow (1), interactsh_protocol (1), raw (1) and other things";
+    assert_eq!(found(&result), ["runs", "raw"]);
+    let expected = "nuclei: 2 templates will run, 6 skipped because they need a valid HTTP template (1), dsl (1), flow (1), interactsh_protocol (1), unheard-of (1) and other things";
     assert!(stderr.contains(expected), "{}", stderr);
 
     let output = folder.run(&["-a", "127.0.0.1", "-p", &port]);
@@ -430,4 +431,117 @@ fn https_with_a_bad_certificate_and_the_host_header_work() {
         let finding = &result["nuclei"][0];
         assert_eq!(finding["extracted"][0], format!("Host: [::1]:{port}"));
     }
+}
+
+/// Requests from `raw:` go out as written, and a template that would reach
+/// another host or send a second request is skipped whole.
+#[test]
+fn raw_requests_are_sent_as_written_and_stay_on_the_host() {
+    let folder = Templates::new(
+        "raw",
+        &[(
+            "runs",
+            "    matchers:\n      - type: status\n        status: [200, 201]\n",
+        )],
+    );
+    let raw = |id: &str, lines: &[&str], rest: &str| {
+        let body: String = lines
+            .iter()
+            .map(|line| format!("        {line}\n"))
+            .collect();
+        let text =
+            format!("id: {id}\ninfo:\n  name: Test\nhttp:\n  - raw:\n      - |\n{body}{rest}");
+        fs::write(folder.0.join(format!("{id}.yaml")), text).unwrap();
+    };
+    let word =
+        |text: &str| format!("    matchers:\n      - type: word\n        words: ['{text}']\n");
+    let get = ["GET /raw HTTP/1.1", "Host: {{Hostname}}"];
+    raw("a-get", &get, &word("asked for GET /raw"));
+    raw(
+        "b-post",
+        &[
+            "POST /p HTTP/1.1",
+            "Host: {{Hostname}}",
+            "Content-Length: 3",
+            "",
+            "abc",
+        ],
+        &word("Content-Length: 3"),
+    );
+    raw(
+        "c-timeout",
+        &["@timeout: 5s", "GET / HTTP/1.1", "Host: {{Hostname}}"],
+        &word("asked for GET / HTTP/1.1"),
+    );
+    raw(
+        "d-host-annotation",
+        &["@Host: {{Hostname}}", "GET / HTTP/1.1"],
+        "    matchers:\n      - type: word\n        words: ['Host:']\n        negative: true\n",
+    );
+    raw(
+        "e-absolute",
+        &["GET {{BaseURL}}/abs HTTP/1.1", "Host: {{Hostname}}"],
+        &word("asked for GET http://127.0.0.1:"),
+    );
+    raw(
+        "s-other-host",
+        &[
+            "@Host: http://example.com",
+            "GET / HTTP/1.1",
+            "Host: example.com",
+        ],
+        &word("asked for"),
+    );
+    raw(
+        "s-absolute-other",
+        &["GET http://example.com/ HTTP/1.1", "Host: example.com"],
+        &word("asked for"),
+    );
+    raw(
+        "s-smuggled",
+        &[
+            "POST / HTTP/1.1",
+            "Host: {{Hostname}}",
+            "",
+            "GET /2 HTTP/1.1",
+        ],
+        &word("asked for"),
+    );
+    raw(
+        "s-connect",
+        &["CONNECT example.com:443 HTTP/1.1", "Host: {{Hostname}}"],
+        &word("asked for"),
+    );
+    raw(
+        "s-variable",
+        &["GET /{{path}} HTTP/1.1", "Host: {{Hostname}}"],
+        &word("asked for"),
+    );
+    raw(
+        "s-annotation",
+        &["@once", "GET / HTTP/1.1", "Host: {{Hostname}}"],
+        &word("asked for"),
+    );
+
+    let port = serve("127.0.0.1", false);
+    let (result, stderr) = folder.run_json("127.0.0.1", &port);
+    assert_eq!(
+        found(&result),
+        [
+            "a-get",
+            "b-post",
+            "c-timeout",
+            "d-host-annotation",
+            "e-absolute",
+            "runs"
+        ],
+        "{}",
+        stderr
+    );
+    let expected = "nuclei: 6 templates will run, 6 skipped because they need a raw request to another host (2), a CONNECT request (1), a raw request with two requests in it (1), a valid HTTP template (1), variables (1)";
+    assert!(stderr.contains(expected), "{}", stderr);
+    let url = result["nuclei"][0]["url"].as_str().unwrap();
+    assert_eq!(url, format!("http://127.0.0.1:{port}/raw"));
+    let absolute = result["nuclei"][4]["url"].as_str().unwrap();
+    assert_eq!(absolute, format!("http://127.0.0.1:{port}/abs"));
 }
