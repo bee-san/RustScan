@@ -19,7 +19,7 @@ use tokio_rustls::rustls::{ServerConfig, ServerConnection, StreamOwned};
 fn serve(address: &str, tls: bool) -> String {
     let listener = TcpListener::bind((address, 0)).unwrap();
     let port = listener.local_addr().unwrap().port().to_string();
-    #[allow(deprecated)] // See `tls_connector` in src/scripts/nuclei.rs.
+    #[allow(deprecated)] // See `tls_connector` in src/scripts/nuclei/tls.rs.
     let provider = Arc::new(ring::default_provider());
     let config = ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
