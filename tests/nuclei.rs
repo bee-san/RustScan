@@ -208,8 +208,8 @@ fn templates_that_need_more_are_skipped_whole() {
     let port = serve("127.0.0.1", false);
 
     let (result, stderr) = folder.run_json("127.0.0.1", &port);
-    assert_eq!(found(&result), ["runs", "raw"]);
-    let expected = "nuclei: 2 templates will run, 6 skipped because they need a valid HTTP template (1), dsl (1), flow (1), interactsh_protocol (1), unheard-of (1) and other things";
+    assert_eq!(found(&result), ["dsl", "runs", "raw"]);
+    let expected = "nuclei: 3 templates will run, 5 skipped because they need a valid HTTP template (1), flow (1), interactsh_protocol (1), unheard-of (1), variables (1)";
     assert!(stderr.contains(expected), "{}", stderr);
 
     let output = folder.run(&["-a", "127.0.0.1", "-p", &port]);
@@ -544,4 +544,50 @@ fn raw_requests_are_sent_as_written_and_stay_on_the_host() {
     assert_eq!(url, format!("http://127.0.0.1:{port}/raw"));
     let absolute = result["nuclei"][4]["url"].as_str().unwrap();
     assert_eq!(absolute, format!("http://127.0.0.1:{port}/abs"));
+}
+
+/// `dsl` matchers work out their expressions on the answer, and a template
+/// with an expression or function that RustScan can't read is skipped whole.
+#[test]
+fn dsl_matchers_read_the_answer() {
+    let dsl = |expr: &str| format!("    matchers:\n      - type: dsl\n        dsl: ['{expr}']\n");
+    let both = |condition: &str| {
+        format!(
+            "    matchers:\n      - type: dsl\n        condition: {condition}\n        dsl: ['contains(body, \"Version\")', 'status_code == 404']\n"
+        )
+    };
+    let templates = [
+        ("a-contains", dsl("contains(body, \"Version\")")),
+        ("b-not-contains", dsl("contains(body, \"Nope\")")),
+        ("c-status", dsl("status_code == 200 && content_length > 0")),
+        ("d-header", dsl("contains(header, \"X-Test: Yes\")")),
+        ("e-and", both("and")),
+        ("f-or", both("or")),
+        (
+            "g-negative",
+            "    matchers:\n      - type: dsl\n        negative: true\n        dsl: ['contains(body, \"Version\")']\n".to_owned(),
+        ),
+        ("h-unknown-var", dsl("contains(no_such_variable, \"x\")")),
+        ("i-unknown-fn", dsl("alert(body, \"x\")")),
+        ("j-bad-expr", dsl("contains(body,")),
+        (
+            "k-vars",
+            dsl("scheme == \"http\" && method == \"GET\" && path == \"/<x>?a=<b>#c\""),
+        ),
+    ];
+    let templates: Vec<_> = templates
+        .iter()
+        .map(|(id, rest)| (*id, rest.as_str()))
+        .collect();
+    let folder = Templates::new("dsl", &templates);
+    let port = serve("127.0.0.1", false);
+    let (result, stderr) = folder.run_json("127.0.0.1", &port);
+    assert_eq!(
+        found(&result),
+        ["a-contains", "c-status", "d-header", "f-or", "k-vars"],
+        "{}",
+        stderr
+    );
+    let expected = "nuclei: 9 templates will run, 2 skipped because they need a dsl expression (1), the dsl function alert (1)";
+    assert!(stderr.contains(expected), "{}", stderr);
 }

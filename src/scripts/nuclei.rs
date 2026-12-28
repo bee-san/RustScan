@@ -5,11 +5,9 @@
 //! as a whole, because leaving out one matcher gives false findings. Defaults
 //! are those of nuclei 3.11.
 
+mod dsl;
 mod regex;
 mod tls;
-// Used from the next PR on, which adds the evaluator.
-#[allow(dead_code)]
-mod dsl;
 
 use self::regex::{compile, compile_rust};
 use self::tls::tls_connector;
@@ -66,6 +64,32 @@ struct Info {
     name: String,
     #[serde(default)]
     severity: String,
+    #[serde(default, deserialize_with = "tags")]
+    tags: Vec<String>,
+}
+
+/// `tags` is a list or a comma-separated string.
+fn tags<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Tags {
+        List(Vec<String>),
+        Text(String),
+    }
+    Ok(
+        match <Tags as serde::Deserialize>::deserialize(deserializer)? {
+            Tags::List(tags) => tags,
+            Tags::Text(text) => text
+                .split(',')
+                .map(str::trim)
+                .filter(|tag| !tag.is_empty())
+                .map(str::to_owned)
+                .collect(),
+        },
+    )
 }
 
 #[derive(Debug, Deserialize)]
@@ -117,9 +141,13 @@ struct Matcher {
     negative: bool,
     #[serde(default)]
     case_insensitive: bool,
+    #[serde(default)]
+    dsl: Vec<String>,
     /// `words` or `regex`.
     #[serde(skip)]
     patterns: Vec<Regex>,
+    #[serde(skip)]
+    exprs: Vec<dsl::Expr>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -145,6 +173,7 @@ enum Kind {
     Size,
     Word,
     Regex,
+    Dsl,
 }
 
 #[derive(Debug, Deserialize, Clone, Copy, Default)]
@@ -351,26 +380,41 @@ impl Template {
     async fn run(&self, target: &Target<'_>) -> Vec<NucleiFinding> {
         let request = &self.http[0];
         let mut findings = Vec::new();
+        let tags = self.info.tags.join(",");
         for send in request.sends() {
-            let (response, url) = match send {
+            let (response, url, path, method) = match send {
                 Send::Path(path) => {
                     let Some(response) = target.send(request, path).await else {
                         continue;
                     };
-                    (response, target.expand(path))
+                    let url = target.expand(path);
+                    let path = url.strip_prefix(&target.base).unwrap_or(&url).to_owned();
+                    (response, url, path, request.method.to_uppercase())
                 }
                 Send::Raw(raw) => {
                     let Some(response) = target.send_raw(raw).await else {
                         continue;
                     };
-                    (response, target.url_for_raw(raw))
+                    let url = target.url_for_raw(raw);
+                    let path = url.strip_prefix(&target.base).unwrap_or(&url).to_owned();
+                    (response, url, path, raw.method.clone())
                 }
             };
             if response.is_compressed && request.reads_body() {
                 target.failures.borrow_mut().push(COMPRESSED.to_owned());
                 continue;
             }
-            if let Some((matchers, extracted)) = request.evaluate(&response) {
+            let vars = dsl::Vars {
+                response: &response,
+                target,
+                template_id: &self.id,
+                template_name: &self.info.name,
+                severity: &self.info.severity,
+                tags: &tags,
+                path: &path,
+                method: &method,
+            };
+            if let Some((matchers, extracted)) = request.evaluate(&response, &vars) {
                 findings.push(NucleiFinding {
                     id: self.id.clone(),
                     name: self.info.name.clone(),
@@ -464,8 +508,16 @@ impl Request {
     }
 
     /// The names of the matchers and the extracted texts, if this is a finding.
-    fn evaluate(&self, response: &Response) -> Option<(Vec<String>, Vec<String>)> {
-        let results: Vec<bool> = self.matchers.iter().map(|m| m.matches(response)).collect();
+    fn evaluate(
+        &self,
+        response: &Response,
+        vars: &dsl::Vars<'_>,
+    ) -> Option<(Vec<String>, Vec<String>)> {
+        let results: Vec<bool> = self
+            .matchers
+            .iter()
+            .map(|m| m.matches(response, vars))
+            .collect();
         let mut extracted = BTreeSet::new();
         let mut room = MAX_EXTRACTED;
         for extractor in &self.extractors {
@@ -629,6 +681,7 @@ impl Matcher {
             (Kind::Size, self.size.is_empty()),
             (Kind::Word, self.words.is_empty()),
             (Kind::Regex, self.regex.is_empty()),
+            (Kind::Dsl, self.dsl.is_empty()),
         ];
         if lists
             .iter()
@@ -636,6 +689,10 @@ impl Matcher {
             || (self.case_insensitive && self.kind != Kind::Word)
         {
             return Err("a valid HTTP template".to_owned());
+        }
+        if self.kind == Kind::Dsl {
+            self.exprs = parse_dsl(&self.dsl)?;
+            return Ok(());
         }
         if self.words.iter().any(|word| word.contains("{{")) {
             return Err("variables".to_owned());
@@ -655,7 +712,7 @@ impl Matcher {
         Ok(())
     }
 
-    fn matches(&self, response: &Response) -> bool {
+    fn matches(&self, response: &Response, vars: &dsl::Vars<'_>) -> bool {
         let text = response.part(self.part);
         let is_match = match self.kind {
             Kind::Status => self.status.contains(&response.status),
@@ -663,6 +720,9 @@ impl Matcher {
             Kind::Word | Kind::Regex => self
                 .condition
                 .combine(self.patterns.iter().map(|pattern| pattern.is_match(&text))),
+            Kind::Dsl => self
+                .condition
+                .combine(self.exprs.iter().map(|expr| dsl::eval_bool(expr, vars))),
         };
         is_match != self.negative
     }
@@ -688,6 +748,34 @@ impl Extractor {
     }
 }
 
+fn parse_dsl(expressions: &[String]) -> Result<Vec<dsl::Expr>, String> {
+    expressions
+        .iter()
+        .map(|text| {
+            let expr = dsl::parse(text)?;
+            check_functions(&expr)?;
+            Ok(expr)
+        })
+        .collect()
+}
+
+fn check_functions(expr: &dsl::Expr) -> Result<(), String> {
+    match expr {
+        dsl::Expr::Call(name, args) => {
+            if !dsl::has_function(name) {
+                return Err(format!("the dsl function {name}"));
+            }
+            args.iter().try_for_each(check_functions)
+        }
+        dsl::Expr::Not(inner) | dsl::Expr::Neg(inner) => check_functions(inner),
+        dsl::Expr::Bin(_, left, right) => {
+            check_functions(left)?;
+            check_functions(right)
+        }
+        dsl::Expr::Lit(_) | dsl::Expr::Var(_) => Ok(()),
+    }
+}
+
 impl Condition {
     fn combine(self, mut results: impl Iterator<Item = bool>) -> bool {
         match self {
@@ -702,6 +790,10 @@ const VARIABLES: [&str; 3] = ["{{BaseURL}}", "{{RootURL}}", "{{Hostname}}"];
 /// An open port that speaks HTTP.
 struct Target<'t> {
     address: SocketAddr,
+    /// The name or address without the port.
+    host: String,
+    /// `http` or `https`.
+    scheme: &'static str,
     /// The name or address in URLs, and the port if it is not the usual one.
     authority: String,
     /// The URL without a path.
@@ -738,15 +830,17 @@ impl<'t> Target<'t> {
         };
         let server_name = ServerName::try_from(name.clone());
         let (scheme, authority) = match (tls.is_some(), port) {
-            (false, 80) => ("http", name),
+            (false, 80) => ("http", name.clone()),
             (false, _) => ("http", format!("{name}:{port}")),
-            (true, 443) => ("https", name),
+            (true, 443) => ("https", name.clone()),
             (true, _) => ("https", format!("{name}:{port}")),
         };
         Self {
             address: SocketAddr::new(host.ip, port),
             server_name: server_name.unwrap_or_else(|_| host.ip.into()),
             base: format!("{scheme}://{authority}"),
+            host: name,
+            scheme,
             authority,
             tls,
             failures: RefCell::default(),
@@ -865,6 +959,7 @@ impl<'t> Target<'t> {
     }
 
     async fn fetch_raw(&self, method: &str, message: &str, timeout: Duration) -> Result<Response> {
+        let start = Instant::now();
         let answer = async {
             let stream = TcpStream::connect(self.address).await?;
             match self.tls {
@@ -875,9 +970,11 @@ impl<'t> Target<'t> {
                 None => exchange(stream, message, method).await,
             }
         };
-        tokio::time::timeout(timeout, answer)
+        let mut response = tokio::time::timeout(timeout, answer)
             .await
-            .map_err(|_| anyhow!("no complete answer in {} seconds", timeout.as_secs()))?
+            .map_err(|_| anyhow!("no complete answer in {} seconds", timeout.as_secs()))??;
+        response.duration = start.elapsed().as_secs_f64();
+        Ok(response)
     }
 }
 
@@ -907,6 +1004,10 @@ struct Response {
     body: Vec<u8>,
     /// `body` is not the text that the templates look for.
     is_compressed: bool,
+    /// The `Content-Type` header, if there was one.
+    content_type: String,
+    /// How long the request took, in seconds.
+    duration: f64,
 }
 
 impl Response {
@@ -962,6 +1063,11 @@ async fn read_head(reader: &mut (impl AsyncBufRead + Unpin)) -> Result<(Response
         let _ = write!(head, "{name}: {value}\r\n");
     }
     head.push_str("\r\n");
+    let content_type = headers
+        .iter()
+        .find(|(name, _)| name == "Content-Type")
+        .map(|(_, value)| value.clone())
+        .unwrap_or_default();
     let response = Response {
         status,
         head: head.into_bytes(),
@@ -971,6 +1077,8 @@ async fn read_head(reader: &mut (impl AsyncBufRead + Unpin)) -> Result<(Response
                 && !value.is_empty()
                 && !value.eq_ignore_ascii_case("identity")
         }),
+        content_type,
+        duration: 0.0,
     };
     Ok((response, headers))
 }

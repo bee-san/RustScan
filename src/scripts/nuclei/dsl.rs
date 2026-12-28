@@ -1,6 +1,8 @@
 //! nuclei's expression language for `dsl` matchers and extractors: a subset of
 //! govaluate. Parsing is bounded in length, tokens and nesting depth.
 
+use super::{Response, Target};
+
 /// An expression longer than this is skipped.
 const MAX_EXPR: usize = 8 * 1024;
 const MAX_TOKENS: usize = 4096;
@@ -247,9 +249,163 @@ fn precedence(op: &str) -> u8 {
     }
 }
 
+impl Value {
+    fn truth(&self) -> Result<bool, String> {
+        match self {
+            Self::Bool(value) => Ok(*value),
+            _ => Err("not true or false".to_owned()),
+        }
+    }
+}
+
+/// What an expression can read.
+pub(super) struct Vars<'a> {
+    pub response: &'a Response,
+    pub target: &'a Target<'a>,
+    pub template_id: &'a str,
+    pub template_name: &'a str,
+    pub severity: &'a str,
+    pub tags: &'a str,
+    pub path: &'a str,
+    pub method: &'a str,
+}
+
+impl Vars<'_> {
+    fn get(&self, name: &str) -> Option<Value> {
+        let text = |bytes: &[u8]| Value::Str(String::from_utf8_lossy(bytes).into_owned());
+        Some(match name {
+            "body" => text(&self.response.body),
+            "header" | "all_headers" => text(&self.response.head),
+            "response" | "raw" => text(&[&self.response.head[..], &self.response.body].concat()),
+            "status_code" => Value::Num(self.response.status.into()),
+            "content_length" => Value::Num(self.response.body.len() as f64),
+            "content_type" => Value::Str(self.response.content_type.clone()),
+            "duration" => Value::Num(self.response.duration),
+            "host" => Value::Str(self.target.host.clone()),
+            "hostname" => Value::Str(self.target.authority.clone()),
+            "port" => Value::Num(self.target.address.port().into()),
+            "scheme" => Value::Str(self.target.scheme.to_owned()),
+            "ip" => Value::Str(self.target.address.ip().to_string()),
+            "path" => Value::Str(self.path.to_owned()),
+            "method" => Value::Str(self.method.to_owned()),
+            "template_id" => Value::Str(self.template_id.to_owned()),
+            "template_name" => Value::Str(self.template_name.to_owned()),
+            "severity" => Value::Str(self.severity.to_owned()),
+            "tags" => Value::Str(self.tags.to_owned()),
+            _ => return None,
+        })
+    }
+}
+
+/// Works out an expression. A missing variable or a wrong type is an error,
+/// which makes the expression false.
+pub(super) fn eval(expr: &Expr, vars: &Vars<'_>) -> Result<Value, String> {
+    match expr {
+        Expr::Lit(value) => Ok(value.clone()),
+        Expr::Var(name) => vars.get(name).ok_or_else(|| format!("no variable {name}")),
+        Expr::Call(name, args) => {
+            let args = args
+                .iter()
+                .map(|arg| eval(arg, vars))
+                .collect::<Result<Vec<_>, _>>()?;
+            call(name, &args)
+        }
+        Expr::Not(inner) => Ok(Value::Bool(!eval(inner, vars)?.truth()?)),
+        Expr::Neg(inner) => match eval(inner, vars)? {
+            Value::Num(number) => Ok(Value::Num(-number)),
+            _ => Err("not a number".to_owned()),
+        },
+        Expr::Bin("&&", left, right) => {
+            if !eval(left, vars)?.truth()? {
+                return Ok(Value::Bool(false));
+            }
+            Ok(Value::Bool(eval(right, vars)?.truth()?))
+        }
+        Expr::Bin("||", left, right) => {
+            if eval(left, vars)?.truth()? {
+                return Ok(Value::Bool(true));
+            }
+            Ok(Value::Bool(eval(right, vars)?.truth()?))
+        }
+        Expr::Bin(op, left, right) => {
+            let left = eval(left, vars)?;
+            let right = eval(right, vars)?;
+            binary(op, &left, &right)
+        }
+    }
+}
+
+/// The value of an expression as true or false; anything else is false.
+pub(super) fn eval_bool(expr: &Expr, vars: &Vars<'_>) -> bool {
+    matches!(eval(expr, vars), Ok(Value::Bool(true)))
+}
+
+fn binary(op: &str, left: &Value, right: &Value) -> Result<Value, String> {
+    match (op, left, right) {
+        ("==", _, _) => Ok(Value::Bool(same(left, right))),
+        ("!=", _, _) => Ok(Value::Bool(!same(left, right))),
+        ("+", Value::Str(a), Value::Str(b)) => Ok(Value::Str(format!("{a}{b}"))),
+        (_, Value::Num(a), Value::Num(b)) => match op {
+            "+" => Ok(Value::Num(a + b)),
+            "-" => Ok(Value::Num(a - b)),
+            "*" => Ok(Value::Num(a * b)),
+            "/" if *b != 0.0 => Ok(Value::Num(a / b)),
+            "%" if *b != 0.0 => Ok(Value::Num(a % b)),
+            "/" | "%" => Err("division by zero".to_owned()),
+            _ => Ok(Value::Bool(compare(op, a, b)?)),
+        },
+        (_, Value::Str(a), Value::Str(b)) if matches!(op, "<" | "<=" | ">" | ">=") => {
+            Ok(Value::Bool(compare(op, a, b)?))
+        }
+        _ => Err("not numbers or strings".to_owned()),
+    }
+}
+
+fn compare<T: PartialOrd>(op: &str, a: &T, b: &T) -> Result<bool, String> {
+    Ok(match op {
+        "<" => a < b,
+        "<=" => a <= b,
+        ">" => a > b,
+        ">=" => a >= b,
+        _ => return Err("an operator".to_owned()),
+    })
+}
+
+fn same(left: &Value, right: &Value) -> bool {
+    match (left, right) {
+        (Value::Str(a), Value::Str(b)) => a == b,
+        (Value::Num(a), Value::Num(b)) => a == b,
+        (Value::Bool(a), Value::Bool(b)) => a == b,
+        _ => false,
+    }
+}
+
+/// If RustScan knows the function.
+pub(super) fn has_function(name: &str) -> bool {
+    matches!(name, "contains")
+}
+
+fn call(name: &str, args: &[Value]) -> Result<Value, String> {
+    match name {
+        "contains" => {
+            let (text, part) = two_strings(name, args)?;
+            Ok(Value::Bool(text.contains(part)))
+        }
+        _ => Err(format!("the dsl function {name}")),
+    }
+}
+
+fn two_strings<'a>(name: &str, args: &'a [Value]) -> Result<(&'a str, &'a str), String> {
+    match args {
+        [Value::Str(a), Value::Str(b)] => Ok((a, b)),
+        _ => Err(format!("{name} takes two strings")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::convert::TryInto;
 
     fn call(expr: &Expr) -> Option<&str> {
         match expr {
@@ -297,5 +453,64 @@ mod tests {
         assert!(parse(&format!("{}true", "!".repeat(64))).is_ok());
         assert!(parse(&format!("{}1", "1+".repeat(3000))).is_err());
         assert!(parse(&"a".repeat(MAX_EXPR + 1)).is_err());
+    }
+
+    fn vars<'a>(response: &'a Response, target: &'a Target<'a>) -> Vars<'a> {
+        Vars {
+            response,
+            target,
+            template_id: "id",
+            template_name: "name",
+            severity: "low",
+            tags: "a,b",
+            path: "/x",
+            method: "GET",
+        }
+    }
+
+    #[test]
+    fn evaluates_operators_and_types() {
+        let response = Response {
+            status: 200,
+            head: b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n".to_vec(),
+            body: b"hello world".to_vec(),
+            is_compressed: false,
+            content_type: "text/html".to_owned(),
+            duration: 0.5,
+        };
+        let target = Target {
+            address: "127.0.0.1:80".parse().unwrap(),
+            host: "127.0.0.1".to_owned(),
+            scheme: "http",
+            authority: "127.0.0.1".to_owned(),
+            base: "http://127.0.0.1".to_owned(),
+            server_name: "127.0.0.1".to_owned().try_into().unwrap(),
+            tls: None,
+            failures: Default::default(),
+            failures_in_a_row: Default::default(),
+        };
+        let vars = vars(&response, &target);
+        let yes = |text: &str| eval_bool(&parse(text).unwrap(), &vars);
+        assert!(yes("contains(body, 'world')"));
+        assert!(!yes("contains(body, 'World')"));
+        assert!(yes("status_code == 200 && content_type == 'text/html'"));
+        assert!(yes("status_code >= 200 && status_code < 300"));
+        assert!(yes("1 + 2 * 3 == 7"));
+        assert!(yes("'a' + 'b' == 'ab'"));
+        assert!(yes("!(status_code == 404)"));
+        assert!(yes("duration > 0.4"));
+        assert!(yes("port == 80 && scheme == 'http' && host == '127.0.0.1'"));
+        assert!(yes(
+            "path == '/x' && method == 'GET' && template_id == 'id'"
+        ));
+        // A missing variable or a wrong type is false, not an error.
+        assert!(!yes("no_such_variable == 'x'"));
+        assert!(!yes("body"));
+        assert!(!yes("status_code == '200'"));
+        assert!(!yes("1 / 0 == 1"));
+        assert!(!yes("contains(body)"));
+        // `&&` and `||` stop at the first answer that decides it.
+        assert!(yes("true || no_such_variable == 'x'"));
+        assert!(!yes("false && no_such_variable == 'x'"));
     }
 }
