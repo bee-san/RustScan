@@ -399,7 +399,10 @@ fn same(left: &Value, right: &Value) -> bool {
 
 /// If RustScan knows the function.
 pub(super) fn has_function(name: &str) -> bool {
-    matches!(name, "contains" | "contains_all" | "contains_any")
+    matches!(
+        name,
+        "contains" | "contains_all" | "contains_any" | "to_lower" | "tolower"
+    )
 }
 
 fn call(name: &str, args: &[Value]) -> Result<Value, String> {
@@ -429,7 +432,15 @@ fn call(name: &str, args: &[Value]) -> Result<Value, String> {
                 found.any(|found| found)
             }))
         }
+        "to_lower" | "tolower" => Ok(Value::Str(one_string(name, args)?.to_lowercase())),
         _ => Err(format!("the dsl function {name}")),
+    }
+}
+
+fn one_string<'a>(name: &str, args: &'a [Value]) -> Result<&'a str, String> {
+    match args {
+        [Value::Str(text)] => Ok(text),
+        _ => Err(format!("{name} takes a string")),
     }
 }
 
@@ -553,6 +564,9 @@ mod tests {
         assert!(!yes("contains_any(body, 'nope', 'nada')"));
         assert!(!yes("contains_all(body)"));
         assert!(!yes("contains_any(body)"));
+        assert!(yes("to_lower('AbC') == 'abc'"));
+        assert!(yes("tolower('HELLO') == 'hello'"));
+        assert!(!yes("to_lower(body)"));
         // `&&` and `||` stop at the first answer that decides it.
         assert!(yes("true || no_such_variable == 'x'"));
         assert!(!yes("false && no_such_variable == 'x'"));
