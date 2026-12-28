@@ -5,6 +5,7 @@ use super::regex::compile_one;
 use super::{Response, Target};
 use ::regex::bytes::Regex;
 use once_cell::sync::Lazy;
+use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::sync::Mutex;
 
@@ -410,7 +411,14 @@ fn same(left: &Value, right: &Value) -> bool {
 pub(super) fn has_function(name: &str) -> bool {
     matches!(
         name,
-        "contains" | "contains_all" | "contains_any" | "to_lower" | "tolower" | "regex"
+        "contains"
+            | "contains_all"
+            | "contains_any"
+            | "to_lower"
+            | "tolower"
+            | "regex"
+            | "len"
+            | "compare_versions"
     )
 }
 
@@ -446,8 +454,78 @@ fn call(name: &str, args: &[Value]) -> Result<Value, String> {
             let (pattern, text) = two_strings(name, args)?;
             Ok(Value::Bool(regex_matches(pattern, text)))
         }
+        "len" => Ok(Value::Num(one_string(name, args)?.len() as f64)),
+        "compare_versions" => {
+            let Some(Value::Str(version)) = args.first() else {
+                return Err(format!("{name} takes a version"));
+            };
+            if args.len() < 2 {
+                return Err(format!("{name} takes a version and a constraint"));
+            }
+            let mut all = true;
+            for constraint in &args[1..] {
+                let Value::Str(constraint) = constraint else {
+                    return Err(format!("{name} takes strings"));
+                };
+                all &= version_matches(version, constraint)?;
+            }
+            Ok(Value::Bool(all))
+        }
         _ => Err(format!("the dsl function {name}")),
     }
+}
+
+/// If `version` meets a constraint such as `>= 1.2.0` or `1.2.3`.
+fn version_matches(version: &str, constraint: &str) -> Result<bool, String> {
+    let constraint = constraint.trim();
+    let (op, wanted) = if let Some(rest) = constraint.strip_prefix(">=") {
+        (">=", rest)
+    } else if let Some(rest) = constraint.strip_prefix("<=") {
+        ("<=", rest)
+    } else if let Some(rest) = constraint.strip_prefix("==") {
+        ("==", rest)
+    } else if let Some(rest) = constraint.strip_prefix("!=") {
+        ("!=", rest)
+    } else if let Some(rest) = constraint.strip_prefix('>') {
+        (">", rest)
+    } else if let Some(rest) = constraint.strip_prefix('<') {
+        ("<", rest)
+    } else if let Some(rest) = constraint.strip_prefix('=') {
+        ("==", rest)
+    } else {
+        ("==", constraint)
+    };
+    let order = compare_parts(&version_parts(version), &version_parts(wanted));
+    Ok(match op {
+        ">=" => order != Ordering::Less,
+        "<=" => order != Ordering::Greater,
+        ">" => order == Ordering::Greater,
+        "<" => order == Ordering::Less,
+        "==" => order == Ordering::Equal,
+        _ => order != Ordering::Equal,
+    })
+}
+
+/// The numbers in a version: `1.2.3-beta` is `[1, 2, 3]`.
+fn version_parts(text: &str) -> Vec<u64> {
+    text.trim()
+        .trim_start_matches(['v', 'V'])
+        .split(|c: char| !c.is_ascii_digit())
+        .filter(|part| !part.is_empty())
+        .map(|part| part.parse().unwrap_or(u64::MAX))
+        .collect()
+}
+
+/// Compares versions part by part; a missing part is zero.
+fn compare_parts(a: &[u64], b: &[u64]) -> Ordering {
+    for i in 0..a.len().max(b.len()) {
+        let x = a.get(i).copied().unwrap_or(0);
+        let y = b.get(i).copied().unwrap_or(0);
+        if x != y {
+            return x.cmp(&y);
+        }
+    }
+    Ordering::Equal
 }
 
 fn regex_matches(pattern: &str, text: &str) -> bool {
@@ -598,6 +676,16 @@ mod tests {
         assert!(yes("regex('(?i)WORLD$', body)"));
         assert!(!yes("regex('(', body)"));
         assert!(!yes("regex('^hello')"));
+        assert!(yes("len('abc') == 3"));
+        assert!(yes("len(body) == 11"));
+        assert!(yes("compare_versions('1.2.3', '>= 1.2.0')"));
+        assert!(yes("compare_versions('1.2.3', '>= 1.2.0', '< 2.0')"));
+        assert!(!yes("compare_versions('1.2.3', '>= 2.0')"));
+        assert!(yes("compare_versions('8.0.318', '8.0.318')"));
+        assert!(yes("compare_versions('1.2', '== 1.2.0')"));
+        assert!(!yes("compare_versions('1.2.3', '!= 1.2.3')"));
+        assert!(yes("compare_versions('v1.2.3-beta', '>= 1.2.3')"));
+        assert!(!yes("compare_versions('1.2.3')"));
         // `&&` and `||` stop at the first answer that decides it.
         assert!(yes("true || no_such_variable == 'x'"));
         assert!(!yes("false && no_such_variable == 'x'"));
