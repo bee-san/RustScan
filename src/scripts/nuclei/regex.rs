@@ -20,6 +20,16 @@ pub(super) fn compile_rust(patterns: impl Iterator<Item = String>) -> Result<Vec
         .map_err(|_| UNREADABLE.to_owned())
 }
 
+/// One pattern for the `regex` DSL function, with a limit on its size.
+pub(super) fn compile_one(pattern: &str) -> Option<Regex> {
+    let pattern = from_go_regex(pattern)?;
+    RegexBuilder::new(&pattern)
+        .unicode(false)
+        .size_limit(1 << 20)
+        .build()
+        .ok()
+}
+
 const UNREADABLE: &str = "a regex that Rust can't read";
 
 /// Escapes what is an ordinary character in Go's regexes, but not in Rust's:

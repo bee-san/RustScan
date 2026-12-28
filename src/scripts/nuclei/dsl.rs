@@ -1,13 +1,22 @@
 //! nuclei's expression language for `dsl` matchers and extractors: a subset of
 //! govaluate. Parsing is bounded in length, tokens and nesting depth.
 
+use super::regex::compile_one;
 use super::{Response, Target};
+use ::regex::bytes::Regex;
+use once_cell::sync::Lazy;
+use std::collections::HashMap;
+use std::sync::Mutex;
 
 /// An expression longer than this is skipped.
 const MAX_EXPR: usize = 8 * 1024;
 const MAX_TOKENS: usize = 4096;
 const MAX_DEPTH: usize = 64;
 const BAD: &str = "a dsl expression";
+/// Patterns kept for `regex`; the cache is cleared when it is full.
+const MAX_PATTERNS: usize = 256;
+
+static PATTERNS: Lazy<Mutex<HashMap<String, Option<Regex>>>> = Lazy::new(Default::default);
 
 /// What an expression works out to.
 #[derive(Debug, Clone, PartialEq)]
@@ -401,7 +410,7 @@ fn same(left: &Value, right: &Value) -> bool {
 pub(super) fn has_function(name: &str) -> bool {
     matches!(
         name,
-        "contains" | "contains_all" | "contains_any" | "to_lower" | "tolower"
+        "contains" | "contains_all" | "contains_any" | "to_lower" | "tolower" | "regex"
     )
 }
 
@@ -433,8 +442,25 @@ fn call(name: &str, args: &[Value]) -> Result<Value, String> {
             }))
         }
         "to_lower" | "tolower" => Ok(Value::Str(one_string(name, args)?.to_lowercase())),
+        "regex" => {
+            let (pattern, text) = two_strings(name, args)?;
+            Ok(Value::Bool(regex_matches(pattern, text)))
+        }
         _ => Err(format!("the dsl function {name}")),
     }
+}
+
+fn regex_matches(pattern: &str, text: &str) -> bool {
+    let mut cache = PATTERNS.lock().unwrap_or_else(|error| error.into_inner());
+    if cache.len() >= MAX_PATTERNS {
+        cache.clear();
+    }
+    let compiled = cache
+        .entry(pattern.to_owned())
+        .or_insert_with(|| compile_one(pattern));
+    compiled
+        .as_ref()
+        .is_some_and(|regex| regex.is_match(text.as_bytes()))
 }
 
 fn one_string<'a>(name: &str, args: &'a [Value]) -> Result<&'a str, String> {
@@ -567,6 +593,11 @@ mod tests {
         assert!(yes("to_lower('AbC') == 'abc'"));
         assert!(yes("tolower('HELLO') == 'hello'"));
         assert!(!yes("to_lower(body)"));
+        assert!(yes("regex('^hello', body)"));
+        assert!(!yes("regex('^world', body)"));
+        assert!(yes("regex('(?i)WORLD$', body)"));
+        assert!(!yes("regex('(', body)"));
+        assert!(!yes("regex('^hello')"));
         // `&&` and `||` stop at the first answer that decides it.
         assert!(yes("true || no_such_variable == 'x'"));
         assert!(!yes("false && no_such_variable == 'x'"));
