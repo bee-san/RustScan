@@ -399,7 +399,7 @@ fn same(left: &Value, right: &Value) -> bool {
 
 /// If RustScan knows the function.
 pub(super) fn has_function(name: &str) -> bool {
-    matches!(name, "contains")
+    matches!(name, "contains" | "contains_all" | "contains_any")
 }
 
 fn call(name: &str, args: &[Value]) -> Result<Value, String> {
@@ -407,6 +407,27 @@ fn call(name: &str, args: &[Value]) -> Result<Value, String> {
         "contains" => {
             let (text, part) = two_strings(name, args)?;
             Ok(Value::Bool(text.contains(part)))
+        }
+        "contains_all" | "contains_any" => {
+            let Some(Value::Str(text)) = args.first() else {
+                return Err(format!("{name} takes a string"));
+            };
+            let parts = args[1..]
+                .iter()
+                .map(|arg| match arg {
+                    Value::Str(part) => Ok(part.as_str()),
+                    _ => Err(format!("{name} takes strings")),
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            if parts.is_empty() {
+                return Err(format!("{name} takes a string and more"));
+            }
+            let mut found = parts.iter().map(|part| text.contains(part));
+            Ok(Value::Bool(if name == "contains_all" {
+                found.all(|found| found)
+            } else {
+                found.any(|found| found)
+            }))
         }
         _ => Err(format!("the dsl function {name}")),
     }
@@ -526,6 +547,12 @@ mod tests {
         assert!(!yes("status_code == '200'"));
         assert!(!yes("1 / 0 == 1"));
         assert!(!yes("contains(body)"));
+        assert!(yes("contains_all(body, 'hello', 'world')"));
+        assert!(!yes("contains_all(body, 'hello', 'nope')"));
+        assert!(yes("contains_any(body, 'nope', 'world')"));
+        assert!(!yes("contains_any(body, 'nope', 'nada')"));
+        assert!(!yes("contains_all(body)"));
+        assert!(!yes("contains_any(body)"));
         // `&&` and `||` stop at the first answer that decides it.
         assert!(yes("true || no_such_variable == 'x'"));
         assert!(!yes("false && no_such_variable == 'x'"));
