@@ -1,6 +1,6 @@
 <div align="center" markdown="1">
 
-➡️ [Discord][discord] | [Installation Guide][toc-install] | [Usage Guide][usage-guide] ⬅️
+➡️ [Discord][discord] | [Installation Guide][toc-install] | [Usage Guide][usage-guide] | [简体中文](README.zh-CN.md) ⬅️
 
 <img src="pictures/rustscan.png" height=400px width=400px>
 
