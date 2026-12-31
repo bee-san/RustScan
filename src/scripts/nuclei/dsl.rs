@@ -911,6 +911,8 @@ mod tests {
         assert!(!yes("regex('^world', body)"));
         assert!(yes("regex('(?i)WORLD$', body)"));
         assert!(!yes("regex('(', body)"));
+        // Rust would read this pattern in another way than Go.
+        assert!(!yes("regex('[a[b]', body)"));
         assert!(!yes("regex('^hello')"));
         assert!(yes("len('abc') == 3"));
         assert!(yes("len(body) == 11"));
