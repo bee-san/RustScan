@@ -86,7 +86,7 @@ pub struct Targets {
     /// The host names the user gave, by the address they resolved to. If
     /// several names have the same address, this is the first of them.
     pub hostnames: HashMap<IpAddr, String>,
-    /// Why some of the targets were left out.
+    /// Why some of the targets were left out, or some exclusions not used.
     pub warnings: Vec<String>,
     /// See [`Targets::labels`]. Only has the addresses of host names.
     labels: HashMap<IpAddr, Vec<String>>,
@@ -272,7 +272,17 @@ fn parse_targets_with_resolver(
         }
     }
 
-    let excluded_cidrs = parse_excluded_networks_with_resolver(&input.exclude_addresses, &resolver);
+    let mut excluded_cidrs = Vec::new();
+    for address in input.exclude_addresses.iter().flatten() {
+        let networks = parse_single_excluded_address(address, &resolver);
+        // An empty entry, as after a comma at the end, names no host.
+        if networks.is_empty() && !address.trim().is_empty() {
+            targets.warnings.push(format!(
+                "Excluded host {address:?} could not be resolved, so it is not excluded."
+            ));
+        }
+        excluded_cidrs.extend(networks);
+    }
 
     targets.label_addresses();
 
@@ -415,25 +425,24 @@ pub fn parse_excluded_networks(
     exclude_addresses: &Option<Vec<String>>,
     resolver: &Resolver,
 ) -> Vec<IpCidr> {
-    parse_excluded_networks_with_resolver(exclude_addresses, &|| resolver)
-}
-
-fn parse_excluded_networks_with_resolver<'a>(
-    exclude_addresses: &Option<Vec<String>>,
-    resolver: &impl Fn() -> &'a Resolver,
-) -> Vec<IpCidr> {
     exclude_addresses
         .iter()
         .flatten()
-        .flat_map(|addr| parse_single_excluded_address(addr, resolver))
+        .flat_map(|addr| parse_single_excluded_address(addr, &|| resolver))
         .collect()
 }
 
 /// Parses a single address into an IpCidr, handling CIDR notation, IP addresses, and hostnames.
+/// Spaces around it are ignored, as in `192.168.0.1, 192.168.0.2`.
 fn parse_single_excluded_address<'a>(
     addr: &str,
     resolver: &impl Fn() -> &'a Resolver,
 ) -> Vec<IpCidr> {
+    let addr = addr.trim();
+    if addr.is_empty() {
+        return Vec::new();
+    }
+
     if let Ok(ip) = IpAddr::from_str(addr) {
         return vec![IpCidr::new_host(ip)];
     }
@@ -896,6 +905,53 @@ mod tests {
                 "2001:db8::1".parse::<IpAddr>().unwrap(),
             ]
         );
+    }
+
+    #[test]
+    fn spaces_around_exclusions_are_ignored() {
+        // `-x "192.168.0.1, 192.168.0.4/31,"` is split at the commas only.
+        let opts = Opts {
+            addresses: vec!["192.168.0.0/29".to_owned()],
+            exclude_addresses: Some(
+                ["192.168.0.1", " 192.168.0.4/31", "\t192.168.0.7 ", " ", ""]
+                    .map(str::to_owned)
+                    .to_vec(),
+            ),
+            ..Default::default()
+        };
+
+        let targets = parse_targets_with_resolver(&opts, None, || {
+            panic!("addresses with spaces must not be looked up as host names")
+        });
+
+        let expected = ["192.168.0.0", "192.168.0.2", "192.168.0.3", "192.168.0.6"];
+        assert_eq!(targets.ips, expected.map(ip));
+        assert!(targets.warnings.is_empty(), "{:?}", targets.warnings);
+    }
+
+    #[test]
+    fn exclusions_that_cannot_be_resolved_are_a_warning() {
+        let wrong = ["192.168.0.0/33", "192.168.0.1-2"];
+        let mut exclusions = wrong.map(str::to_owned).to_vec();
+        exclusions.push("192.168.0.3".to_owned());
+        let opts = Opts {
+            addresses: vec!["192.168.0.0/30".to_owned()],
+            exclude_addresses: Some(exclusions),
+            ..Default::default()
+        };
+
+        // Without name servers, nothing is sent.
+        let targets =
+            parse_targets_with_resolver(&opts, None, || Resolver::with_name_servers(&[]).unwrap());
+
+        // The exclusion that can be read still counts.
+        let expected = ["192.168.0.0", "192.168.0.1", "192.168.0.2"];
+        assert_eq!(targets.ips, expected.map(ip));
+        assert_eq!(targets.warnings.len(), 2, "{:?}", targets.warnings);
+        for (warning, address) in targets.warnings.iter().zip(wrong) {
+            assert!(warning.contains(address), "{}", warning);
+            assert!(warning.contains("not excluded"), "{}", warning);
+        }
     }
 
     #[test]

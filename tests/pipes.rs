@@ -116,6 +116,30 @@ fn bad_lines_are_reported_and_skipped() {
 }
 
 #[test]
+fn bad_exclusions_are_reported_on_stderr() {
+    let (_listener, port) = listen();
+
+    for (option, expected) in [
+        ("--host-port", format!("127.0.0.1:{port}\n")),
+        ("--greppable", format!("127.0.0.1 -> [{port}]\n")),
+    ] {
+        let targets = ["-a", "127.0.0.1,127.0.0.2", "-p", &port];
+        let excluded = ["-x", "not..a host, 127.0.0.2"];
+        let output = end(rustscan(&[option])
+            .args(targets)
+            .args(excluded)
+            .spawn()
+            .unwrap());
+
+        assert_eq!(output.status.code(), Some(0));
+        assert_eq!(String::from_utf8_lossy(&output.stdout), expected);
+        let warnings = stderr(&output);
+        assert_eq!(warnings.lines().count(), 1, "{warnings}");
+        assert!(warnings.contains("not..a host"), "{}", warnings);
+    }
+}
+
+#[test]
 fn an_empty_list_is_an_error() {
     for (targets, arguments) in [
         ("", &["--host-port", "-a", "-"][..]),

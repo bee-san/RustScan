@@ -158,8 +158,10 @@ fn main() {
     let lines = read_stdin_targets(&mut opts).unwrap_or_else(|e| exit_with_error(&e));
     let targets = parse_targets_with_stdin(&opts, lines.as_deref());
     // `--greppable` hides these, but a list from another program is not
-    // something that the user has seen.
-    let to_stderr = only_ports || (opts.greppable && lines.is_some());
+    // something that the user has seen, and nobody should find out later that
+    // an excluded host was scanned.
+    let to_stderr =
+        only_ports || (opts.greppable && (lines.is_some() || opts.exclude_addresses.is_some()));
     for message in &targets.warnings {
         if to_stderr {
             eprintln!("warning: {message}");
