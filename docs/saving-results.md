@@ -38,13 +38,41 @@ ip,hostnames,port,protocol,state,time
 | `hostnames` | The names that you gave for this address. Empty if you gave only the address. In CSV, there is a space between two names. RustScan does not look up names for addresses. |
 | `port` | The number of the port. |
 | `protocol` | `tcp`, or `udp` with `--udp`. |
-| `state` | `open`, or `closed` with `--closed`. |
+| `state` | `open`, or `closed` with `--closed`. In a host record (below): `up` or `skipped`. |
 | `time` | When the port answered, in UTC. |
 
 New versions of RustScan may add fields to the JSON objects, and columns to the
 end of the CSV lines. Ports without an answer are not in the results.
 
 In a file, the ports are sorted by address and number.
+
+### Hosts without ports
+
+A host has no port to report in two cases: host discovery skipped it, or it
+answered host discovery and nothing was open. Both are in the results when host
+discovery ran (`--host-discovery`, see [Finding the hosts that are up
+first](host-discovery.md)), so that nobody thinks a skipped host was scanned.
+Their record has no `port` and no `protocol`:
+
+```json
+{"ip":"192.0.2.7","hostnames":["web.example"],"state":"skipped","time":"2026-12-31T22:31:00.000Z"}
+{"ip":"192.0.2.8","hostnames":[],"state":"up","time":"2026-12-31T22:31:00.000Z"}
+```
+
+In CSV the two cells are empty, in the same columns:
+
+```csv
+192.0.2.7,web.example,,,skipped,2026-12-31T22:31:00.000Z
+192.0.2.8,,,,up,2026-12-31T22:31:00.000Z
+```
+
+`up` is a host that was scanned and had no open port. `skipped` is a host that
+the probes could not prove to be up: it was not scanned.
+
+In XML they are hosts with a `<status>`: `state="up"` with `reason="host-discovery"`
+(and an empty `<ports/>`), or `state="down"` with `reason="no-response"` and no
+`<ports>` at all. The counts in `<hosts>` are `up` and `down`, and `summary`
+says how many were skipped.
 
 ### XML
 
@@ -56,8 +84,9 @@ in Nmap's files. What is different:
   insists on `nmap` there will not read the file.
 - There are no services, versions or operating systems, because RustScan doesn't
   look for them.
-- Hosts without any result are left out. The text in `summary` says how many
-  addresses were scanned.
+- Hosts without any result are left out, unless host discovery ran: then
+  `--host-discovery`'s skipped hosts are `state="down"` and hosts that answered
+  with no open ports are `state="up"`, as described above.
 - The format has no place for the time of a port. `endtime` of a host is the time
   of its last answer.
 - `startstr` and `timestr` are in UTC.
@@ -115,6 +144,10 @@ Nmap and other scripts don't run then, and warnings go to stderr. You can print 
 format and save the others in the same scan. For lines such as `192.0.2.7:443`, see
 [`--host-port`](pipes.md#ports-out).
 
+With `--host-discovery`, the records of the skipped hosts come first, right
+after the probes, and the records of hosts that answered with no open ports
+come at the end; each is one line like any other result.
+
 ## With other options
 
 | Option | With files | With `-` |
@@ -126,6 +159,7 @@ format and save the others in the same scan. For lines such as `192.0.2.7:443`, 
 | `--scripts`, `--nse`, arguments after `--` | Works. What the scripts say is not in the files. | Error, because no scripts run. |
 | `--scripts-output json` | Works. That JSON is about hosts and scripts, and did not change. | Error, because both print. |
 | `--tui` | Error, because the interactive mode doesn't write results. | Error. |
+| `--host-discovery` | Works. Skipped hosts are host records too. | Works. |
 
 If `-` is on the command line and the other option in the config file, or the other
 way round, the command line wins.

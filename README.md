@@ -55,6 +55,7 @@ Some antivirus programs flag RustScan as a "hacktool", "riskware" or "potentiall
 - The usuals you would expect. IPv6, CIDR, file input and more.
 - Automatically pipes ports into Nmap.
 - An MCP server, so an AI assistant can run scans. See [MCP server](docs/mcp.md).
+- Starts with the hosts that are up, so dead addresses cost nothing. See [Finding the hosts that are up first](docs/host-discovery.md).
 
 ## ‼️ Important Links
 
@@ -182,6 +183,21 @@ rustscan -a 127.0.0.1 -p 1-22,661-669,8888
 `-e` takes the same format and leaves those ports out. Ports go from 1 to 65535, and a port named twice is scanned once. `-r` accepts this format too, but can't be combined with `-p`.
 
 In the config file, write `range = "1-22,661-669,8888"`. `ports` (the list used by `--top`) and `exclude_ports` take the same text, or a list such as `[80, 443, "8000-8090"]`.
+
+## Finding the hosts that are up first
+
+On a big network most addresses are not switched on. `--host-discovery` probes
+each address first (ICMP echo where the system allows it, and TCP connections
+to `22`, `80` and `443`, or the ports you name with `--discovery-ports`) and
+scans only the hosts that answer. It is off by default: a host behind a firewall
+can look dead. `--list-hosts` only prints the hosts that answer.
+
+```console
+rustscan -a 10.0.0.0/16 --host-discovery
+```
+
+See [Finding the hosts that are up first](docs/host-discovery.md) for how it
+decides, the hosts it skipped, and when it does not help.
 
 ## Using RustScan with other programs
 

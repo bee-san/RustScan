@@ -55,18 +55,18 @@ pub(super) const TOO_MANY_FILES: &str =
 
 /// Detect descriptor exhaustion without allocating or interpreting OS messages.
 #[cfg(unix)]
-pub(super) fn is_descriptor_exhaustion(error: &io::Error) -> bool {
+pub(crate) fn is_descriptor_exhaustion(error: &io::Error) -> bool {
     matches!(error.raw_os_error(), Some(libc::EMFILE | libc::ENFILE))
 }
 
 #[cfg(windows)]
-pub(super) fn is_descriptor_exhaustion(error: &io::Error) -> bool {
+pub(crate) fn is_descriptor_exhaustion(error: &io::Error) -> bool {
     error.raw_os_error() == Some(windows_sys::Win32::Networking::WinSock::WSAEMFILE)
 }
 
 // Retain the previous fallback for targets without Unix or Winsock error codes.
 #[cfg(not(any(unix, windows)))]
-pub(super) fn is_descriptor_exhaustion(error: &io::Error) -> bool {
+pub(crate) fn is_descriptor_exhaustion(error: &io::Error) -> bool {
     error
         .to_string()
         .to_lowercase()

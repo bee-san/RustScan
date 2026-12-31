@@ -3,11 +3,17 @@
 
 use rustscan::address::Targets;
 use rustscan::detail;
+use rustscan::discovery::Discovery;
 use rustscan::input::{Opts, OutputFormat};
-use rustscan::output::{csv_header, csv_line, xml_document, PortResult, ResultFile, ScanInfo};
+use rustscan::output::{
+    csv_header, csv_host_line, csv_line, xml_document, HostResult, HostState, PortResult,
+    ResultFile, ScanInfo,
+};
 use rustscan::scanner::{PortStatus, ProxyUrl, Scanner};
 use rustscan::tui::println_safe;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write;
+use std::net::IpAddr;
 use std::time::SystemTime;
 
 /// Where the results go.
@@ -41,18 +47,35 @@ impl Outputs {
         }))
     }
 
-    /// Call this right before the scan.
-    pub fn start<'t>(self, scanner: &Scanner, targets: &'t Targets) -> Report<'t> {
+    /// Call this right before the scan. `discovery` is there when host
+    /// discovery ran: its skipped hosts are results of their own, and the
+    /// hosts that answered get a record if no port of theirs is found.
+    pub fn start<'t>(
+        self,
+        scanner: &Scanner,
+        targets: &'t Targets,
+        discovery: Option<&Discovery>,
+    ) -> Report<'t> {
         if self.stdout == Some(OutputFormat::Csv) {
             println_safe(format_args!("{}", csv_header()));
         }
-        Report {
+        let mut report = Report {
             scan: ScanInfo::start(scanner, targets.ips.len(), self.command),
             stdout: self.stdout,
             files: self.files,
             targets,
             results: Vec::new(),
+            hosts: Vec::new(),
+            live: Vec::new(),
+            printed: HashSet::new(),
+        };
+        if let Some(discovery) = discovery {
+            report.live.clone_from(&discovery.live);
+            for ip in &discovery.skipped {
+                report.add_host(*ip, HostState::Skipped);
+            }
         }
+        report
     }
 }
 
@@ -63,12 +86,23 @@ pub struct Report<'t> {
     files: Vec<(OutputFormat, ResultFile)>,
     targets: &'t Targets,
     results: Vec<PortResult>,
+    /// A record for each host that host discovery skipped and, at the end,
+    /// for each host that answered it without an open port.
+    hosts: Vec<HostResult>,
+    /// The hosts that answered host discovery. Empty when it did not run.
+    live: Vec<IpAddr>,
+    /// The ports that were already taken, so that a port that host discovery
+    /// found open and then the scan found again is only reported once.
+    printed: HashSet<(IpAddr, u16)>,
 }
 
 impl Report<'_> {
     /// Takes the result of a port, and prints it if stdout is for that.
     pub fn add(&mut self, status: PortStatus) {
         let (PortStatus::Open(socket) | PortStatus::Closed(socket)) = status;
+        if !self.printed.insert((socket.ip(), socket.port())) {
+            return;
+        }
         let names = self.targets.names(socket.ip());
         let result = PortResult::now(status, self.scan.protocol(), names);
         match self.stdout {
@@ -80,10 +114,34 @@ impl Report<'_> {
         self.results.push(result);
     }
 
+    /// Adds a record for a host that has no port results, and prints it if
+    /// stdout is for that.
+    fn add_host(&mut self, ip: IpAddr, state: HostState) {
+        let names = self.targets.names(ip);
+        let record = HostResult::now(ip, state, names);
+        match self.stdout {
+            Some(OutputFormat::Json) => println_safe(format_args!("{}", record.json_line())),
+            Some(OutputFormat::Csv) => println_safe(format_args!("{}", csv_host_line(&record))),
+            Some(OutputFormat::Xml) | None => {}
+        }
+        self.hosts.push(record);
+    }
+
     /// Writes the files when the scan is complete. Returns whether that worked.
     pub fn finish(mut self, opts: &Opts) -> bool {
         self.scan.finished = SystemTime::now();
         self.results.sort_by_key(|result| (result.ip, result.port));
+
+        // A host that answered host discovery and has no result for any of
+        // its ports was scanned and has no open ports.
+        let with_results: BTreeSet<IpAddr> = self.results.iter().map(|result| result.ip).collect();
+        let live = std::mem::take(&mut self.live);
+        for ip in live {
+            if !with_results.contains(&ip) {
+                self.add_host(ip, HostState::Up);
+            }
+        }
+        self.hosts.sort_by_key(|host| host.ip);
 
         let mut is_saved = true;
         for (format, file) in &self.files {
@@ -106,20 +164,47 @@ impl Report<'_> {
         is_saved
     }
 
-    /// All results in one text.
+    /// All results in one text. Each host's ports are next to each other, by
+    /// number; a host without port results has a line or element of its own,
+    /// in address order.
     fn text(&self, format: OutputFormat) -> String {
+        if format == OutputFormat::Xml {
+            return xml_document(&self.scan, &self.results, &self.hosts);
+        }
         let mut text = String::new();
         let mut add = |line: String| {
             text.push_str(&line);
             text.push('\n');
         };
-        match format {
-            OutputFormat::Json => self.results.iter().for_each(|r| add(r.json_line())),
-            OutputFormat::Csv => {
-                add(csv_header());
-                self.results.iter().for_each(|r| add(csv_line(r)));
+        if format == OutputFormat::Csv {
+            add(csv_header());
+        }
+        let hosts: HashMap<IpAddr, &HostResult> =
+            self.hosts.iter().map(|host| (host.ip, host)).collect();
+        let mut ips: BTreeSet<IpAddr> = self.results.iter().map(|result| result.ip).collect();
+        ips.extend(hosts.keys());
+        let mut next = 0;
+        for ip in ips {
+            let mut found = false;
+            while next < self.results.len() && self.results[next].ip == ip {
+                let result = &self.results[next];
+                match format {
+                    OutputFormat::Json => add(result.json_line()),
+                    OutputFormat::Csv => add(csv_line(result)),
+                    OutputFormat::Xml => {}
+                }
+                next += 1;
+                found = true;
             }
-            OutputFormat::Xml => return xml_document(&self.scan, &self.results),
+            if !found {
+                if let Some(host) = hosts.get(&ip) {
+                    match format {
+                        OutputFormat::Json => add(host.json_line()),
+                        OutputFormat::Csv => add(csv_host_line(host)),
+                        OutputFormat::Xml => {}
+                    }
+                }
+            }
         }
         text
     }

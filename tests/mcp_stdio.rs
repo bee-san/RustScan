@@ -275,6 +275,61 @@ fn scan_finds_an_open_port_on_localhost() {
 }
 
 #[test]
+fn scan_with_host_discovery_scans_the_host_that_answers() {
+    let port = open_listener();
+    let mut client = initialized_client();
+
+    // On loopback every connection is answered at once: the probe finds the
+    // host up and the port open, and the scan finds the same port again.
+    let result = client.call_tool(
+        "scan",
+        json!({
+            "hosts": "127.0.0.1",
+            "ports": port.to_string(),
+            "host_discovery": true,
+            "discovery_ports": port.to_string(),
+            "timeout_ms": 1000,
+            "scan_timeout_secs": 30,
+        }),
+    );
+    assert_eq!(result["isError"], false, "{}", result);
+    let report = &result["structuredContent"];
+    assert_eq!(report["addresses"], json!(["127.0.0.1"]), "{}", result);
+    assert_eq!(report["skipped_hosts"], json!([]), "{}", result);
+    assert_eq!(report["options"]["host_discovery"], true, "{}", result);
+    assert_eq!(
+        report["options"]["discovery_ports"],
+        json!([port]),
+        "{}",
+        result
+    );
+    let hosts = report["hosts"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no hosts in {}", result));
+    assert_eq!(hosts.len(), 1, "{}", result);
+    assert_eq!(hosts[0]["open_ports"], json!([port]), "{}", result);
+    assert_text_matches(&result);
+
+    // Without host discovery, the answer says it did not run.
+    let result = client.call_tool(
+        "scan",
+        json!({ "hosts": "127.0.0.1", "ports": port.to_string() }),
+    );
+    assert_eq!(result["isError"], false, "{}", result);
+    let report = &result["structuredContent"];
+    assert_eq!(report["options"]["host_discovery"], false, "{}", result);
+    assert_eq!(report["skipped_hosts"], json!([]), "{}", result);
+    assert_eq!(
+        report["options"]["discovery_ports"],
+        json!([22, 80, 443]),
+        "{}",
+        result
+    );
+
+    assert_eq!(client.shut_down().code(), Some(0));
+}
+
+#[test]
 fn scan_reports_bad_arguments_as_tool_errors() {
     let mut client = initialized_client();
 
