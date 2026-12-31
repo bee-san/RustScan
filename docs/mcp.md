@@ -59,6 +59,8 @@ Arguments:
 | `udp` | `false` | Scan UDP ports instead of TCP. |
 | `scan_timeout_secs` | `30` | How long the port scan may take. |
 | `script_timeout_secs` | `30` | How long each script may run. |
+| `host_discovery` | `false` | Find out which hosts are up before scanning their ports, like `--host-discovery`. Skipped hosts are in `skipped_hosts`. |
+| `discovery_ports` | `22,80,443` | Ports that host discovery connects to. Needs `host_discovery`. |
 
 Limits:
 
@@ -73,7 +75,10 @@ The answer has:
   `hostname` (when the caller gave one), its `open_ports` in ascending order, and the `scripts`
   that ran on it.
 - `options`: the options the scan ran with, including the batch size it actually used.
-- `addresses`: the addresses that were scanned, in order.
+- `addresses`: the addresses that were scanned, in order. With `host_discovery` these are the
+  hosts that answered it.
+- `skipped_hosts`: with `host_discovery`, the addresses that it skipped because no probe proved
+  that they are up. They were not scanned. Empty otherwise.
 - `ports_per_host`: how many ports were tried on each address.
 - `warnings`: targets that could not be resolved, scripts that were skipped, and why.
 - `timed_out`: `true` when the port scan stopped at `scan_timeout_secs`. `hosts` then has the
@@ -165,4 +170,7 @@ Lists the scripts the scripting engine knows, without running any:
   `rustscan` binary. The server reads no config file: pass the options in the call.
 - The `scan` tool does not use `--nse`, `--proxy`, `--tui`, `--adaptive` or a SYN scan; it is a
   connect scan (or a UDP scan with `udp: true`).
+- `host_discovery` works as on the command line: ICMP echo where the system allows it, then TCP
+  connections to `discovery_ports`. A host behind a firewall that drops them is skipped, so it
+  is off unless the caller asks.
 - A scan of hosts you do not own may be logged by them.

@@ -17,7 +17,7 @@ mod csv;
 mod file;
 mod xml;
 
-pub use csv::{header as csv_header, line as csv_line};
+pub use csv::{header as csv_header, host_line as csv_host_line, line as csv_line};
 pub use file::ResultFile;
 pub use xml::document as xml_document;
 
@@ -94,11 +94,7 @@ impl PortResult {
         };
         Self {
             ip: socket.ip(),
-            // Formats without lists have a space between two names.
-            hostnames: names
-                .into_iter()
-                .map(|name| printable(name).replace(' ', "\u{fffd}"))
-                .collect(),
+            hostnames: host_names(names),
             port: socket.port(),
             protocol,
             state,
@@ -107,6 +103,76 @@ impl PortResult {
     }
 
     /// The result as one line of JSON, without the line break.
+    pub fn json_line(&self) -> String {
+        serde_json::to_string(self).expect("results have only text keys")
+    }
+}
+
+/// The names that the user gave, made safe for every format: without spaces
+/// (formats without lists have one between two names) and without anything
+/// that could control a terminal.
+fn host_names<'n>(names: impl IntoIterator<Item = &'n str>) -> Vec<String> {
+    names
+        .into_iter()
+        .map(|name| printable(name).replace(' ', "\u{fffd}"))
+        .collect()
+}
+
+/// A host as a whole, rather than one of its ports: a host that answered host
+/// discovery but had no open ports, or one that host discovery skipped.
+///
+/// These have no `port` and no `protocol`. In CSV, those two cells are empty.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
+pub struct HostResult {
+    /// The address that was probed.
+    pub ip: IpAddr,
+    /// The host names that the user gave for this address. Empty if there was
+    /// only the address.
+    pub hostnames: Vec<String>,
+    pub state: HostState,
+    /// When host discovery found the host, or gave up on it. In JSON and CSV,
+    /// in UTC with milliseconds, such as `2026-12-25T21:30:00.123Z`.
+    #[serde(serialize_with = "serialize_time")]
+    pub time: SystemTime,
+}
+
+/// What host discovery said about a host, for a [`HostResult`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+#[non_exhaustive]
+pub enum HostState {
+    /// A host discovery probe proved that the host is up. It was scanned and
+    /// no open port was found (no result for a port of this host is in the
+    /// output).
+    Up,
+    /// No host discovery probe answered, so the host was not scanned. A host
+    /// behind a firewall that drops the probes looks like this too.
+    Skipped,
+}
+
+impl HostState {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Up => "up",
+            Self::Skipped => "skipped",
+        }
+    }
+}
+
+impl HostResult {
+    /// The record for a host that just answered, or was just given up on.
+    /// `names` are the host names that the user gave for its address.
+    pub fn now<'n>(ip: IpAddr, state: HostState, names: impl IntoIterator<Item = &'n str>) -> Self {
+        Self {
+            ip,
+            hostnames: host_names(names),
+            state,
+            time: SystemTime::now(),
+        }
+    }
+
+    /// The record as one line of JSON, without the line break.
     pub fn json_line(&self) -> String {
         serde_json::to_string(self).expect("results have only text keys")
     }

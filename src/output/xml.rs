@@ -2,22 +2,31 @@
 //!
 //! The format is described at <https://nmap.org/book/nmap-dtd.html>.
 
-use super::{printable, timestamp, PortResult, PortState, ScanInfo};
+use super::{printable, timestamp, HostResult, HostState, PortResult, PortState, ScanInfo};
 use crate::scanner::ScanMethod;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{Result, Write};
+use std::net::IpAddr;
 use std::time::SystemTime;
 
 /// The version of Nmap's format that this follows.
 const FORMAT_VERSION: &str = "1.05";
 
 /// The whole document. All `results` of a host have to be next to each other.
-pub fn document(scan: &ScanInfo, results: &[PortResult]) -> String {
+/// `hosts` are the hosts without port results: the ones that host discovery
+/// skipped and the ones that answered it but had no open ports.
+pub fn document(scan: &ScanInfo, results: &[PortResult], hosts: &[HostResult]) -> String {
     let mut xml = String::new();
-    write_document(&mut xml, scan, results).expect("writing to a string does not fail");
+    write_document(&mut xml, scan, results, hosts).expect("writing to a string does not fail");
     xml
 }
 
-fn write_document(xml: &mut String, scan: &ScanInfo, results: &[PortResult]) -> Result {
+fn write_document(
+    xml: &mut String,
+    scan: &ScanInfo,
+    results: &[PortResult],
+    hosts: &[HostResult],
+) -> Result {
     let version = env!("CARGO_PKG_VERSION");
     let method = match scan.method {
         ScanMethod::Connect | ScanMethod::Proxy => "connect",
@@ -40,29 +49,56 @@ fn write_document(xml: &mut String, scan: &ScanInfo, results: &[PortResult]) -> 
         port_ranges(&scan.ports),
     )?;
 
-    let mut hosts = 0;
-    for host in results.chunk_by(|a, b| a.ip == b.ip) {
-        write_host(xml, scan, host)?;
-        hosts += 1;
+    // Every host of the results, then every host without results, each in
+    // address order. A host with results has no host record: its results say
+    // that it is up.
+    let mut with_results: BTreeMap<IpAddr, Vec<&PortResult>> = BTreeMap::new();
+    for result in results {
+        with_results.entry(result.ip).or_default().push(result);
+    }
+    let mut records: BTreeMap<IpAddr, &HostResult> = BTreeMap::new();
+    for host in hosts {
+        records.insert(host.ip, host);
+    }
+    let mut hosts_up = with_results.len();
+    let mut hosts_down = 0;
+    let ips: BTreeSet<IpAddr> = with_results.keys().chain(records.keys()).copied().collect();
+    for ip in &ips {
+        if let Some(ports) = with_results.get(ip) {
+            write_host(xml, scan, ports)?;
+        } else if let Some(host) = records.get(ip) {
+            write_host_without_ports(xml, scan, host)?;
+            match host.state {
+                HostState::Up => hosts_up += 1,
+                HostState::Skipped => hosts_down += 1,
+            }
+        }
     }
 
+    let skipped = if hosts_down == 0 {
+        String::new()
+    } else {
+        format!(", {hosts_down} skipped by host discovery")
+    };
     let elapsed = scan.finished.duration_since(scan.started);
     writeln!(
         xml,
         r#"<runstats>
-<finished time="{}" timestr="{}" elapsed="{:.2}" summary="{} addresses scanned, {hosts} with results" exit="success"/>
-<hosts up="{hosts}" down="0" total="{hosts}"/>
+<finished time="{}" timestr="{}" elapsed="{:.2}" summary="{} addresses scanned, {} with results{skipped}" exit="success"/>
+<hosts up="{hosts_up}" down="{hosts_down}" total="{}"/>
 </runstats>
 </nmaprun>"#,
         seconds(scan.finished),
         date(scan.finished),
         elapsed.unwrap_or_default().as_secs_f64(),
         scan.addresses,
+        with_results.len(),
+        hosts_up + hosts_down,
     )
 }
 
-/// Writes one host. `results` has at least one port of it.
-fn write_host(xml: &mut String, scan: &ScanInfo, results: &[PortResult]) -> Result {
+/// Writes one host that has port results. `results` has at least one port.
+fn write_host(xml: &mut String, scan: &ScanInfo, results: &[&PortResult]) -> Result {
     let ip = results[0].ip;
     let last_answer = results.iter().map(|result| result.time).max();
     writeln!(
@@ -91,6 +127,37 @@ fn write_host(xml: &mut String, scan: &ScanInfo, results: &[PortResult]) -> Resu
         )?;
     }
     writeln!(xml, "</ports>\n</host>")
+}
+
+/// Writes one host that has no port results: host discovery found it up, or
+/// skipped it. Nmap's format calls a host that no probe proved "down", and
+/// `reason` says how that was found out.
+fn write_host_without_ports(xml: &mut String, scan: &ScanInfo, host: &HostResult) -> Result {
+    let (state, reason) = match host.state {
+        HostState::Up => ("up", "host-discovery"),
+        HostState::Skipped => ("down", "no-response"),
+    };
+    writeln!(
+        xml,
+        r#"<host starttime="{}" endtime="{}">
+<status state="{state}" reason="{reason}" reason_ttl="0"/>
+<address addr="{}" addrtype="{}"/>
+<hostnames>"#,
+        seconds(scan.started),
+        seconds(host.time),
+        host.ip,
+        if host.ip.is_ipv4() { "ipv4" } else { "ipv6" },
+    )?;
+    for name in &host.hostnames {
+        writeln!(xml, r#"<hostname name="{}" type="user"/>"#, escape(name))?;
+    }
+    // A host that host discovery skipped was not scanned, so it has no
+    // `<ports>`; one that was scanned and had no open ports has an empty one.
+    if host.state == HostState::Up {
+        writeln!(xml, "</hostnames>\n<ports/>\n</host>")
+    } else {
+        writeln!(xml, "</hostnames>\n</host>")
+    }
 }
 
 /// How the scan knows the state of a port, in Nmap's words where it has some.
@@ -177,7 +244,7 @@ mod tests {
             },
             example("2001:db8::1", 443, &[]),
         ];
-        let xml = document(&scan(ScanMethod::Connect), &results);
+        let xml = document(&scan(ScanMethod::Connect), &results, &[]);
 
         let xml = Document::parse(&xml).unwrap();
         let values = |tag: &str, attribute: &str| -> Vec<String> {
@@ -209,10 +276,78 @@ mod tests {
 
     #[test]
     fn a_scan_without_results_is_a_document_too() {
-        let xml = document(&scan(ScanMethod::Udp), &[]);
+        let xml = document(&scan(ScanMethod::Udp), &[], &[]);
         let xml = Document::parse(&xml).unwrap();
         assert!(!xml.descendants().any(|node| node.has_tag_name("host")));
         assert!(xml.descendants().any(|node| node.has_tag_name("finished")));
+    }
+
+    #[test]
+    fn hosts_without_results_are_in_the_document() {
+        let results = [
+            example("192.0.2.1", 22, &["a.example"]),
+            example("192.0.2.1", 80, &["a.example"]),
+        ];
+        let record = |ip: &str, state, names: &[&str]| HostResult {
+            time: example_time(),
+            ..HostResult::now(ip.parse().unwrap(), state, names.iter().copied())
+        };
+        let hosts = [
+            record("192.0.2.7", HostState::Skipped, &["down.example"]),
+            record("192.0.2.3", HostState::Up, &[]),
+        ];
+        let xml = document(&scan(ScanMethod::Connect), &results, &hosts);
+
+        let xml = Document::parse(&xml).unwrap();
+        let hosts: Vec<roxmltree::Node> = xml
+            .descendants()
+            .filter(|node| node.has_tag_name("host"))
+            .collect();
+        let get = |parent: roxmltree::Node, tag: &str, attribute: &str| {
+            let node = parent.children().find(|node| node.has_tag_name(tag));
+            node.unwrap().attribute(attribute).unwrap().to_owned()
+        };
+        // In address order, mixed with the hosts that have results.
+        assert_eq!(
+            hosts
+                .iter()
+                .map(|host| get(*host, "address", "addr"))
+                .collect::<Vec<_>>(),
+            ["192.0.2.1", "192.0.2.3", "192.0.2.7"]
+        );
+        // A host with results is up because of its ports.
+        assert_eq!(get(hosts[0], "status", "state"), "up");
+        assert_eq!(get(hosts[0], "status", "reason"), "syn-ack");
+        // One that answered host discovery and had no open ports.
+        assert_eq!(get(hosts[1], "status", "state"), "up");
+        assert_eq!(get(hosts[1], "status", "reason"), "host-discovery");
+        assert!(hosts[1].children().any(|node| node.has_tag_name("ports")));
+        // One that host discovery skipped: Nmap's word for it is "down".
+        assert_eq!(get(hosts[2], "status", "state"), "down");
+        assert_eq!(get(hosts[2], "status", "reason"), "no-response");
+        assert!(!hosts[2].children().any(|node| node.has_tag_name("ports")));
+        let name = hosts[2]
+            .descendants()
+            .find(|node| node.has_tag_name("hostname"))
+            .unwrap();
+        assert_eq!(name.attribute("name"), Some("down.example"));
+
+        // "3 addresses" are in the scan, 1 of them had results.
+        let counts = xml
+            .descendants()
+            .find(|node| node.has_tag_name("hosts"))
+            .unwrap();
+        assert_eq!(counts.attribute("up"), Some("2"));
+        assert_eq!(counts.attribute("down"), Some("1"));
+        assert_eq!(counts.attribute("total"), Some("3"));
+        let finished = xml
+            .descendants()
+            .find(|node| node.has_tag_name("finished"))
+            .unwrap();
+        assert_eq!(
+            finished.attribute("summary"),
+            Some("3 addresses scanned, 1 with results, 1 skipped by host discovery")
+        );
     }
 
     #[test]

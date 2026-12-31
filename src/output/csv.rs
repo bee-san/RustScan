@@ -1,6 +1,6 @@
 //! Results as comma-separated values, as described in RFC 4180.
 
-use super::{format_time, PortResult};
+use super::{format_time, HostResult, PortResult};
 use std::borrow::Cow;
 
 type Column = (&'static str, fn(&PortResult) -> String);
@@ -25,6 +25,21 @@ pub fn header() -> String {
 /// The line for one result, without the line break.
 pub fn line(result: &PortResult) -> String {
     COLUMNS.map(|(_, value)| cell(&value(result))).join(",")
+}
+
+/// The line for a host as a whole, without the line break. A host has no port
+/// and no protocol, so those two cells are empty.
+pub fn host_line(host: &HostResult) -> String {
+    [
+        cell(&host.ip.to_string()),
+        // `HostResult::now` makes sure that no name has a space in it.
+        cell(&host.hostnames.join(" ")),
+        String::new(),
+        String::new(),
+        cell(host.state.name()),
+        cell(&format_time(host.time)),
+    ]
+    .join(",")
 }
 
 /// `text` as a cell, in quotes if it needs them.
@@ -71,6 +86,37 @@ mod tests {
         fields.sort();
         columns.sort_unstable();
         assert_eq!(fields, columns);
+    }
+
+    #[test]
+    fn a_host_line_has_a_cell_for_every_column() {
+        use super::super::tests::example_time;
+        use super::super::HostState;
+        let host = HostResult {
+            time: example_time(),
+            ..HostResult::now(
+                "192.0.2.7".parse().unwrap(),
+                HostState::Skipped,
+                ["web.example"].iter().copied(),
+            )
+        };
+        let line = host_line(&host);
+        assert_eq!(
+            line,
+            "192.0.2.7,web.example,,,skipped,2026-12-25T21:30:00.123Z"
+        );
+        assert_eq!(line.split(',').count(), header().split(',').count());
+
+        // Every field of a host record has a column of the same name.
+        let json = serde_json::to_value(&host).unwrap();
+        let columns_text = header();
+        let columns: Vec<&str> = columns_text.split(',').collect();
+        for key in json.as_object().unwrap().keys() {
+            assert!(columns.contains(&key.as_str()), "{} has no column", key);
+        }
+        for state in [HostState::Up, HostState::Skipped] {
+            assert_eq!(serde_json::to_value(state).unwrap(), state.name());
+        }
     }
 
     #[test]

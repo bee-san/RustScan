@@ -12,7 +12,8 @@ pub use host_tracker::HostScan;
 use host_tracker::HostTracker;
 
 mod errors;
-use errors::{diagnostic_error, is_descriptor_exhaustion, ScanErrors, TOO_MANY_FILES};
+pub(crate) use errors::is_descriptor_exhaustion;
+use errors::{diagnostic_error, ScanErrors, TOO_MANY_FILES};
 
 mod adaptive;
 mod timing;

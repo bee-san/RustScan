@@ -4,6 +4,7 @@
 //! from the ports, and the scripting engine for hosts with open ports.
 
 use std::convert::TryFrom;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
@@ -153,6 +154,13 @@ pub struct ScanParams {
     /// Seconds each script may run: 1 to 300, default 30.
     #[schemars(range(min = 1, max = MAX_SCRIPT_TIMEOUT_SECS))]
     pub script_timeout_secs: Option<u64>,
+    /// Find out which hosts are up before scanning their ports, and skip the hosts that do
+    /// not answer, like `--host-discovery`. Off by default: a host behind a firewall can look
+    /// dead. The skipped hosts are listed in `skipped_hosts`.
+    pub host_discovery: Option<bool>,
+    /// Ports that host discovery connects to, in the same format as `ports`, such as
+    /// `22,80,443`. Default `22,80,443`. Needs `host_discovery`.
+    pub discovery_ports: Option<String>,
 }
 
 impl ScanParams {
@@ -229,6 +237,22 @@ impl ScanParams {
             None => Vec::new(),
         };
 
+        let host_discovery = self.host_discovery.unwrap_or(false);
+        if self.discovery_ports.is_some() && !host_discovery {
+            return Err("`discovery_ports` needs `host_discovery`".to_owned());
+        }
+        let discovery_ports = match self
+            .discovery_ports
+            .as_deref()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+        {
+            Some(text) => {
+                parse_ports(text).map_err(|error| format!("`discovery_ports`: {error}"))?
+            }
+            None => rustscan::discovery::DEFAULT_PORTS.to_vec(),
+        };
+
         Ok(ScanRequest {
             hosts,
             ports,
@@ -244,6 +268,8 @@ impl ScanParams {
             udp: self.udp.unwrap_or(false),
             scan_timeout_secs,
             script_timeout_secs,
+            host_discovery,
+            discovery_ports,
         })
     }
 }
@@ -265,6 +291,8 @@ pub struct ScanRequest {
     pub udp: bool,
     pub scan_timeout_secs: u64,
     pub script_timeout_secs: u64,
+    pub host_discovery: bool,
+    pub discovery_ports: Vec<u16>,
 }
 
 impl ScanRequest {
@@ -304,6 +332,10 @@ pub struct ScanOptions {
     pub udp: bool,
     pub scan_timeout_secs: u64,
     pub script_timeout_secs: u64,
+    /// Whether host discovery ran before the scan.
+    pub host_discovery: bool,
+    /// The ports that host discovery probed.
+    pub discovery_ports: Vec<u16>,
 }
 
 /// What one run of a script did.
@@ -362,8 +394,13 @@ pub struct ScanReport {
     pub hosts: Vec<HostReport>,
     /// The options the scan ran with.
     pub options: ScanOptions,
-    /// The addresses that were scanned, in order.
+    /// The addresses that were scanned, in order. With `host_discovery` these
+    /// are the hosts that answered it.
     pub addresses: Vec<String>,
+    /// The addresses that host discovery skipped, because no probe proved
+    /// that they are up. They were not scanned. Empty when host discovery did
+    /// not run.
+    pub skipped_hosts: Vec<String>,
     /// How many ports were tried on each address.
     pub ports_per_host: usize,
     /// Targets that could not be resolved, scripts that were skipped, and other warnings.
@@ -432,10 +469,36 @@ pub fn run_scan(request: &ScanRequest) -> Result<ScanReport, String> {
 
     let selected = select_scripts(request, &mut warnings);
     let batch_size = effective_batch_size(request.batch_size);
+    let timeout = Duration::from_millis(u64::from(request.timeout_ms));
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .enable_time()
+        .build()
+        .map_err(|error| format!("could not start the scan: {error}"))?;
+
+    // Host discovery first, when asked for: only the hosts that answer it
+    // are scanned.
+    let mut skipped_hosts = Vec::new();
+    let mut probed_open: Vec<SocketAddr> = Vec::new();
+    let mut scan_ips = targets.ips.clone();
+    if request.host_discovery {
+        let found = runtime
+            .block_on(rustscan::discovery::discover(
+                &targets.ips,
+                &request.discovery_ports,
+                timeout,
+                batch_size,
+            ))
+            .map_err(|error| format!("host discovery: {error}"))?;
+        scan_ips = found.live;
+        skipped_hosts = found.skipped.iter().map(ToString::to_string).collect();
+        probed_open = found.open_ports;
+    }
+
     let scanner = Scanner::new(
-        &targets.ips,
+        &scan_ips,
         batch_size,
-        Duration::from_millis(u64::from(request.timeout_ms)),
+        timeout,
         request.tries,
         request.greppable,
         request.port_strategy(),
@@ -447,11 +510,6 @@ pub fn run_scan(request: &ScanRequest) -> Result<ScanReport, String> {
     // are in the answer even when the scan runs out of time.
     .with_host_group(1);
 
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_io()
-        .enable_time()
-        .build()
-        .map_err(|error| format!("could not start the scan: {error}"))?;
     let mut done: Vec<HostScan> = Vec::new();
     let mut on_host_done = |host: HostScan| done.push(host);
     let timed_out = runtime
@@ -484,6 +542,30 @@ pub fn run_scan(request: &ScanRequest) -> Result<ScanReport, String> {
             scripts,
         });
     }
+    // Open ports that host discovery probes found belong in the results too,
+    // when they are among the ports that are scanned.
+    let scanned_ports = request.port_strategy().order();
+    for socket in &probed_open {
+        if !scanned_ports.contains(&socket.port()) {
+            continue;
+        }
+        let ip = socket.ip().to_string();
+        match hosts.iter_mut().find(|host| host.ip == ip) {
+            Some(host) => {
+                if !host.open_ports.contains(&socket.port()) {
+                    host.open_ports.push(socket.port());
+                    host.open_ports.sort_unstable();
+                }
+            }
+            None => hosts.push(HostReport {
+                ip,
+                hostname: targets.hostnames.get(&socket.ip()).cloned(),
+                open_ports: vec![socket.port()],
+                scripts: Vec::new(),
+            }),
+        }
+    }
+    hosts.sort_by_key(|host| host.ip.parse::<IpAddr>().ok());
 
     Ok(ScanReport {
         hosts,
@@ -500,8 +582,11 @@ pub fn run_scan(request: &ScanRequest) -> Result<ScanReport, String> {
             udp: request.udp,
             scan_timeout_secs: request.scan_timeout_secs,
             script_timeout_secs: request.script_timeout_secs,
+            host_discovery: request.host_discovery,
+            discovery_ports: request.discovery_ports.clone(),
         },
-        addresses: targets.ips.iter().map(ToString::to_string).collect(),
+        addresses: scan_ips.iter().map(ToString::to_string).collect(),
+        skipped_hosts,
         ports_per_host: request.port_count,
         warnings,
         timed_out,
@@ -601,6 +686,40 @@ mod tests {
         assert!(!request.udp);
         assert_eq!(request.scan_timeout_secs, 30);
         assert_eq!(request.script_timeout_secs, 30);
+        assert!(!request.host_discovery);
+        assert_eq!(request.discovery_ports, [22, 80, 443]);
+    }
+
+    #[test]
+    fn host_discovery_takes_its_own_ports() {
+        let request = params(json!({
+            "hosts": "127.0.0.1",
+            "host_discovery": true,
+            "discovery_ports": "8080, 8443"
+        }))
+        .into_request()
+        .unwrap();
+        assert!(request.host_discovery);
+        assert_eq!(request.discovery_ports, [8080, 8443]);
+
+        // The ports come only with host discovery, as on the command line.
+        let error = params(json!({ "hosts": "127.0.0.1", "discovery_ports": "8080" }))
+            .into_request()
+            .unwrap_err();
+        assert!(
+            error.contains("`discovery_ports` needs `host_discovery`"),
+            "{}",
+            error
+        );
+
+        let error = params(json!({
+            "hosts": "127.0.0.1",
+            "host_discovery": true,
+            "discovery_ports": "http"
+        }))
+        .into_request()
+        .unwrap_err();
+        assert!(error.contains("`discovery_ports`"), "{}", error);
     }
 
     #[test]
@@ -804,8 +923,11 @@ mod tests {
                 udp: false,
                 scan_timeout_secs: 30,
                 script_timeout_secs: 30,
+                host_discovery: false,
+                discovery_ports: rustscan::discovery::DEFAULT_PORTS.to_vec(),
             },
             addresses: vec!["127.0.0.1".to_owned()],
+            skipped_hosts: Vec::new(),
             ports_per_host: 1,
             warnings: Vec::new(),
             timed_out: false,
@@ -819,7 +941,10 @@ mod tests {
         assert_eq!(value["hosts"][0].get("scripts"), None);
         assert_eq!(value["options"]["scan_order"], "serial");
         assert_eq!(value["options"]["scripts"], "none");
+        assert_eq!(value["options"]["host_discovery"], false);
+        assert_eq!(value["options"]["discovery_ports"], json!([22, 80, 443]));
         assert_eq!(value["addresses"], json!(["127.0.0.1"]));
+        assert_eq!(value["skipped_hosts"], json!([]));
         assert_eq!(value["timed_out"], false);
     }
 }

@@ -3,6 +3,7 @@
 #![allow(clippy::doc_markdown, clippy::if_not_else, clippy::non_ascii_literal)]
 
 use rustscan::benchmark::{Benchmark, NamedTimer};
+use rustscan::discovery::Discovery;
 use rustscan::input::{self, Config, Opts, ScanType, ScriptsOutput, ScriptsRequired};
 use rustscan::output::printable;
 use rustscan::port_strategy::PortStrategy;
@@ -73,10 +74,16 @@ fn main() {
         .and(opts.validate_tui())
         .and(opts.validate_stdin())
         .and(opts.validate_host_port())
-        .and(opts.validate_outputs());
+        .and(opts.validate_outputs())
+        .and(opts.validate_discovery())
+        .and(opts.validate_list_hosts());
     if let Err(message) = valid {
         eprintln!("error: {message}");
         std::process::exit(2);
+    }
+    // `--list-hosts` prints hosts for other programs, on stdout and nothing else.
+    if opts.list_hosts {
+        opts.greppable = true;
     }
 
     debug!("Main() `opts` arguments are {opts:?}");
@@ -159,7 +166,7 @@ fn main() {
     let targets = parse_targets_with_stdin(&opts, lines.as_deref());
     // `--greppable` hides these, but a list from another program is not
     // something that the user has seen.
-    let to_stderr = only_ports || (opts.greppable && lines.is_some());
+    let to_stderr = only_ports || opts.list_hosts || (opts.greppable && lines.is_some());
     for message in &targets.warnings {
         if to_stderr {
             eprintln!("warning: {message}");
@@ -181,17 +188,35 @@ fn main() {
         std::process::exit(1);
     }
 
+    // Host discovery: which hosts are up, before any port is scanned.
+    let discovery = if opts.discovers_hosts() {
+        let found = discover_hosts(&opts, ips).unwrap_or_else(|e| exit_with_error(&e));
+        if opts.list_hosts {
+            print_live_hosts(&targets, &found.live);
+            return;
+        }
+        Some(found)
+    } else {
+        None
+    };
+    // Without host discovery every address is scanned; with it, only the
+    // hosts that answered.
+    let scan_ips: Vec<IpAddr> = match &discovery {
+        Some(found) => found.live.clone(),
+        None => ips.clone(),
+    };
+
     // Hosts whose scripts can run at the same time. A single host has no scan
     // left to run next to its scripts.
-    let parallel_hosts = usize::from(opts.scripts_parallel).clamp(1, ips.len());
-    let scripts_during_scan = if run_scripts && ips.len() > 1 {
+    let parallel_hosts = usize::from(opts.scripts_parallel).clamp(1, scan_ips.len().max(1));
+    let scripts_during_scan = if run_scripts && scan_ips.len() > 1 {
         parallel_hosts
     } else {
         0
     };
     // To stderr, so that it also shows in greppable mode.
     let warn = |message| eprintln!("warning: {message}");
-    let (scanner, batch_size) = match set_up_scanner(&opts, ips, scripts_during_scan, warn) {
+    let (scanner, batch_size) = match set_up_scanner(&opts, &scan_ips, scripts_during_scan, warn) {
         Ok(scanner) => scanner,
         Err(e) => exit_with_error(&e),
     };
@@ -223,7 +248,24 @@ fn main() {
     };
 
     let mut host_port = opts.host_port.then(|| HostPortLines::new(&targets));
-    let mut report = outputs.map(|outputs| outputs.start(&scanner, &targets));
+    let mut report = outputs.map(|outputs| outputs.start(&scanner, &targets, discovery.as_ref()));
+    // Ports that a host discovery probe found open are results too, when they
+    // are among the ports that this scan scans.
+    let scan_ports = scanner.ports();
+    if let Some(found) = &discovery {
+        for socket in &found.open_ports {
+            if !scan_ports.contains(&socket.port()) {
+                continue;
+            }
+            let status = PortStatus::Open(*socket);
+            if let Some(lines) = &mut host_port {
+                lines.print(status);
+            }
+            if let Some(report) = &mut report {
+                report.add(status);
+            }
+        }
+    }
     let wants_events = host_port.is_some() || report.is_some();
     let mut on_event = |event| {
         if let ScanEvent::Scanned {
@@ -266,9 +308,26 @@ fn main() {
         };
         map.entry(socket.ip()).or_default().push(socket.port());
     }
+    // A port that host discovery found open belongs in the list too, also
+    // when the scan of the host ended before it got there.
+    if let Some(found) = &discovery {
+        for socket in &found.open_ports {
+            if !scan_ports.contains(&socket.port()) {
+                continue;
+            }
+            let ports = ports_per_ip.entry(socket.ip()).or_default();
+            if !ports.contains(&socket.port()) {
+                ports.push(socket.port());
+            }
+        }
+    }
 
-    if let Some(x) = no_open_ports_warning(ips, &ports_per_ip, &closed_ports_per_ip, batch_size) {
-        warn_about_scan(&opts, &x);
+    if !scan_ips.is_empty() {
+        if let Some(x) =
+            no_open_ports_warning(&scan_ips, &ports_per_ip, &closed_ports_per_ip, batch_size)
+        {
+            warn_about_scan(&opts, &x);
+        }
     }
 
     // Before the wait for the scripts, which can take long.
@@ -285,6 +344,10 @@ fn main() {
     if opts.closed && !json && !only_ports {
         println_safe(format_args!("closed ports:"));
         print_ports(&closed_ports_per_ip);
+    }
+
+    if let Some(found) = &discovery {
+        print_discovery_summary(&opts, ips.len(), found);
     }
 
     // To use the runtime benchmark, run the process as: RUST_LOG=info ./rustscan
@@ -315,6 +378,119 @@ fn warn_about_scan(opts: &Opts, message: &str) {
         warning!(message, opts.greppable, opts.accessible);
     }
 }
+
+/// Runs host discovery for `ips`: which hosts are up, and the open ports the
+/// probes found. The error is for the user: none of these mean a host is down.
+fn discover_hosts(opts: &Opts, ips: &[IpAddr]) -> Result<Discovery, String> {
+    let timeout = Duration::from_millis(opts.timeout.into());
+    let found = scan_runtime()
+        .map_err(|e| format!("could not start host discovery: {e}"))?
+        .block_on(rustscan::discovery::discover(
+            ips,
+            &opts.discovery_ports(),
+            timeout,
+            discovery_batch_size(opts),
+        ))
+        .map_err(|e| e.to_string())?;
+    debug!(
+        "Host discovery found {} of {} hosts up (ICMP: {}): {:?}",
+        found.live.len(),
+        ips.len(),
+        found.icmp,
+        found
+    );
+    Ok(found)
+}
+
+/// How many hosts host discovery probes at the same time: at most a batch of
+/// file descriptors, as the scan is.
+fn discovery_batch_size(opts: &Opts) -> usize {
+    #[cfg(unix)]
+    {
+        use rlimit::Resource;
+        use std::convert::TryInto;
+
+        let limit: usize = Resource::NOFILE.get().map_or(usize::MAX, |(soft, _)| {
+            soft.try_into().unwrap_or(usize::MAX)
+        });
+        // The same room that `effective_batch_size` leaves.
+        opts.batch_size.min(limit.saturating_sub(64)).max(1)
+    }
+    #[cfg(not(unix))]
+    {
+        opts.batch_size.max(1)
+    }
+}
+
+/// Prints the hosts that answered host discovery, for `--list-hosts`: the
+/// name that the user gave, or the address, one per line.
+fn print_live_hosts(targets: &Targets, live: &[IpAddr]) {
+    let mut printed = HashSet::new();
+    for ip in live {
+        for label in targets.labels(*ip).iter() {
+            let text = match label.parse::<IpAddr>() {
+                Ok(address) => address.to_string(),
+                Err(_) => printable(label),
+            };
+            if printed.insert(text.clone()) {
+                println_safe(format_args!("{text}"));
+            }
+        }
+    }
+}
+
+/// Says how many hosts host discovery skipped, and which ones, so that nobody
+/// thinks they were scanned. `--greppable` and the formats for other programs
+/// leave no room for a message on stdout: there it goes to stderr.
+fn print_discovery_summary(opts: &Opts, total: usize, discovery: &Discovery) {
+    let Some(message) = skipped_hosts_message(total, discovery) else {
+        let message = if total == 1 {
+            "Host discovery: the host answered.".to_owned()
+        } else {
+            format!("Host discovery: all {total} hosts answered.")
+        };
+        detail!(message, opts.greppable, opts.accessible);
+        return;
+    };
+    if opts.greppable {
+        eprintln!("warning: {message}");
+    } else {
+        warning!(message, false, opts.accessible);
+    }
+}
+
+/// The message about the hosts that host discovery skipped, or `None` when
+/// every host answered.
+fn skipped_hosts_message(total: usize, discovery: &Discovery) -> Option<String> {
+    if discovery.skipped.is_empty() {
+        return None;
+    }
+    let skipped: Vec<String> = discovery.skipped.iter().map(ToString::to_string).collect();
+    // A /16 has 65,000 addresses: name the first few, and count the rest. The
+    // output formats have a record for each of them.
+    let named = if skipped.len() > SKIPPED_HOSTS_NAMED {
+        format!(
+            "{} and {} more",
+            skipped[..SKIPPED_HOSTS_NAMED].join(", "),
+            skipped.len() - SKIPPED_HOSTS_NAMED
+        )
+    } else {
+        skipped.join(", ")
+    };
+    let (hosts, they) = if total == 1 {
+        ("host", "it was")
+    } else {
+        ("hosts", "they were")
+    };
+    Some(format!(
+        "{} of {total} {hosts} did not answer the host discovery probes, so {they} not \
+         scanned: {named}",
+        skipped.len()
+    ))
+}
+
+/// How many of the skipped hosts the message at the end names.
+const SKIPPED_HOSTS_NAMED: usize = 10;
 
 /// Reads the list of targets from stdin if the user asked for it with `-a -`,
 /// or named no targets and piped something into RustScan. Adds the target `-`
@@ -736,6 +912,64 @@ mod tests {
 
         let warning = warning.expect("one hint for the single host");
         assert!(warning.contains("for 192.0.2.1."));
+    }
+
+    #[test]
+    fn the_hosts_that_were_skipped_are_named_with_the_count() {
+        let skipped: Vec<IpAddr> =
+            vec!["192.0.2.9".parse().unwrap(), "192.0.2.10".parse().unwrap()];
+        let found = super::Discovery {
+            live: vec!["192.0.2.1".parse().unwrap()],
+            skipped,
+            open_ports: Vec::new(),
+            icmp: true,
+        };
+        let message =
+            super::skipped_hosts_message(3, &found).expect("a message when hosts were skipped");
+        assert!(message.contains("2 of 3 hosts"), "{}", message);
+        assert!(message.contains("192.0.2.9, 192.0.2.10"), "{}", message);
+        assert!(message.contains("not scanned"), "{}", message);
+
+        let all_up = super::Discovery {
+            live: vec!["192.0.2.1".parse().unwrap()],
+            skipped: Vec::new(),
+            open_ports: Vec::new(),
+            icmp: false,
+        };
+        assert_eq!(super::skipped_hosts_message(1, &all_up), None);
+    }
+
+    #[test]
+    fn one_host_is_one_host() {
+        let found = super::Discovery {
+            live: Vec::new(),
+            skipped: vec!["192.0.2.7".parse().unwrap()],
+            open_ports: Vec::new(),
+            icmp: false,
+        };
+        let message = super::skipped_hosts_message(1, &found).unwrap();
+        assert_eq!(
+            message,
+            "1 of 1 host did not answer the host discovery probes, so it was not scanned: 192.0.2.7"
+        );
+    }
+
+    #[test]
+    fn a_long_list_of_skipped_hosts_is_counted_out() {
+        let skipped: Vec<IpAddr> = (1..=12)
+            .map(|last| IpAddr::from([192, 0, 2, last]))
+            .collect();
+        let found = super::Discovery {
+            live: Vec::new(),
+            skipped,
+            open_ports: Vec::new(),
+            icmp: false,
+        };
+        let message = super::skipped_hosts_message(12, &found).unwrap();
+        assert!(message.contains("12 of 12 hosts"), "{}", message);
+        assert!(message.contains("192.0.2.10"), "{}", message);
+        assert!(message.contains("and 2 more"), "{}", message);
+        assert!(!message.contains("192.0.2.11"), "{}", message);
     }
 
     #[test]

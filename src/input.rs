@@ -401,6 +401,40 @@ pub struct Opts {
     #[arg(long, conflicts_with_all = ["udp", "proxy"])]
     pub adaptive: bool,
 
+    /// Find out which hosts are up first, and scan only those: the hosts that
+    /// do not answer are skipped. Off by default, because a host with a
+    /// firewall can look dead. Without root, the probes connect to the ports
+    /// in --discovery-ports; an open port or a refused connection proves that
+    /// the host is up. On Linux, ICMP echo is used as well when this process
+    /// may open an ICMP socket. See docs/host-discovery.md.
+    #[arg(long)]
+    pub host_discovery: bool,
+
+    /// Ports that --host-discovery probes, in the same format as --ports.
+    /// Default: 22,80,443.
+    #[arg(long, value_name = "PORTS", value_parser = parse_ports)]
+    pub discovery_ports: Option<PortList>,
+
+    /// Only list the hosts that answer the --host-discovery probes, one per
+    /// line, and don't scan their ports. --host-discovery is not needed with
+    /// it. A target that you gave by name is printed with that name.
+    #[arg(
+        long,
+        conflicts_with_all = [
+            "host_port",
+            "closed",
+            "tui",
+            "scripts_output",
+            "nse",
+            "nuclei",
+            "output_json",
+            "output_csv",
+            "output_xml",
+            "command"
+        ]
+    )]
+    pub list_hosts: bool,
+
     /// The order of scanning to be performed. The "serial" option will
     /// scan ports in ascending order while the "random" option will scan
     /// ports randomly.
@@ -566,7 +600,8 @@ impl Opts {
         // `-p 22 -p 80-90` adds up, like repeated options always have.
         let mut command = Self::command()
             .mut_arg("ports", |arg| arg.action(ArgAction::Append))
-            .mut_arg("exclude_ports", |arg| arg.action(ArgAction::Append));
+            .mut_arg("exclude_ports", |arg| arg.action(ArgAction::Append))
+            .mut_arg("discovery_ports", |arg| arg.action(ArgAction::Append));
         let mut matches = command.try_get_matches_from_mut(args)?;
 
         // clap fills in default values, so the parsed struct alone cannot
@@ -581,12 +616,14 @@ impl Opts {
 
         let ports = remove_port_lists(&mut matches, "ports");
         let exclude_ports = remove_port_lists(&mut matches, "exclude_ports");
+        let discovery_ports = remove_port_lists(&mut matches, "discovery_ports");
 
         let mut opts =
             Self::from_arg_matches_mut(&mut matches).map_err(|e| e.format(&mut command))?;
         opts.cli_args = cli_args;
         opts.ports = ports;
         opts.exclude_ports = exclude_ports;
+        opts.discovery_ports = discovery_ports;
 
         if opts.ports.is_none() && opts.range.is_none() {
             opts.range = Some(PortRanges(vec![(LOWEST_PORT_NUMBER, TOP_PORT_NUMBER)]));
@@ -697,6 +734,93 @@ impl Opts {
             Some(option) if self.host_port => Err(format!(
                 "--host-port only prints open ports and can't be used with {option}. \
                  Remove one of them from the command line or the config file."
+            )),
+            _ => Ok(()),
+        }
+    }
+
+    /// Whether host discovery runs before the scan: `--host-discovery`, or
+    /// `--list-hosts`, which only does the discovery.
+    pub fn discovers_hosts(&self) -> bool {
+        self.host_discovery || self.list_hosts
+    }
+
+    /// The ports that host discovery probes.
+    pub fn discovery_ports(&self) -> Vec<u16> {
+        self.discovery_ports
+            .clone()
+            .unwrap_or_else(|| crate::discovery::DEFAULT_PORTS.to_vec())
+    }
+
+    /// Checks that the other options work with `--host-discovery`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a proxy or the interactive mode, which can't be
+    /// used with it, or for `--discovery-ports` without it.
+    pub fn validate_discovery(&self) -> Result<(), String> {
+        if !self.discovers_hosts() {
+            // Like the other options that belong to a feature: on the command
+            // line it has to come with --host-discovery, in the config file
+            // it is left alone.
+            if self.cli_args.contains("discovery_ports") {
+                return Err(
+                    "--discovery-ports needs --host-discovery (or --list-hosts). \
+                     Remove --discovery-ports, or add --host-discovery."
+                        .to_owned(),
+                );
+            }
+            return Ok(());
+        }
+        if self.proxy.is_some() {
+            return Err(
+                "--host-discovery can't be used with --proxy: the probes go straight to \
+                 the targets, not through the proxy. Remove one of them."
+                    .to_owned(),
+            );
+        }
+        if self.is_interactive() {
+            return Err(
+                "--tui doesn't do host discovery. Remove --tui, or scan without \
+                 --host-discovery and --list-hosts."
+                    .to_owned(),
+            );
+        }
+        if self.discovery_ports.as_ref().is_some_and(Vec::is_empty) {
+            return Err("--discovery-ports needs at least one port.".to_owned());
+        }
+        Ok(())
+    }
+
+    /// Checks that `--list-hosts` does not ask for anything only a port scan
+    /// would do.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error that names the other option.
+    pub fn validate_list_hosts(&self) -> Result<(), String> {
+        if !self.list_hosts {
+            return Ok(());
+        }
+        let output = self.outputs().next().map(|(format, _)| format.option());
+        let conflicts = [
+            (self.host_port, Some("--host-port")),
+            (self.closed, Some("--closed")),
+            (self.nse.is_some(), Some("--nse")),
+            (self.nuclei.is_some(), Some("--nuclei")),
+            (self.is_interactive(), Some("--tui")),
+            (
+                self.scripts_output == ScriptsOutput::Json,
+                Some("--scripts-output json"),
+            ),
+            (!self.command.is_empty(), Some("arguments after --")),
+            (output.is_some(), output),
+        ];
+        match conflicts.iter().find(|(is_given, _)| *is_given) {
+            Some((_, Some(option))) => Err(format!(
+                "--list-hosts only lists the hosts that answer and scans no ports, so it \
+                 can't be used with {option}. Remove one of them from the command line or \
+                 the config file."
             )),
             _ => Ok(()),
         }
@@ -834,13 +958,16 @@ impl Opts {
     }
 
     /// Whether scripts or Nmap run on hosts with open ports. Greppable mode,
-    /// `--host-port` and results on stdout only list the ports.
+    /// `--host-port`, `--list-hosts` and results on stdout only list the ports.
     pub fn runs_scripts(&self) -> bool {
         let is_selected = matches!(
             self.scripts,
             ScriptsRequired::Default | ScriptsRequired::Custom
         );
-        !self.greppable && !self.prints_only_ports() && (is_selected || self.nse.is_some())
+        !self.greppable
+            && !self.prints_only_ports()
+            && !self.list_hosts
+            && (is_selected || self.nse.is_some())
     }
 
     /// Reads the command line arguments into an Opts struct and merge
@@ -957,7 +1084,9 @@ impl Opts {
             closed,
             interval,
             scan_type,
-            adaptive
+            adaptive,
+            host_discovery,
+            list_hosts
         );
     }
 
@@ -987,7 +1116,8 @@ impl Opts {
             output_xml,
             host_group,
             stop_after,
-            proxy
+            proxy,
+            discovery_ports
         );
     }
 
@@ -1116,6 +1246,9 @@ impl Default for Opts {
             proxy: None,
             scan_type: ScanType::Connect,
             adaptive: false,
+            host_discovery: false,
+            discovery_ports: None,
+            list_hosts: false,
             cli_args: HashSet::new(),
         }
     }
@@ -1165,6 +1298,10 @@ pub struct Config {
     proxy: Option<ProxyUrl>,
     scan_type: Option<ScanType>,
     adaptive: Option<bool>,
+    host_discovery: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_ports")]
+    discovery_ports: Option<Vec<u16>>,
+    list_hosts: Option<bool>,
 }
 
 #[cfg(not(tarpaulin_include))]
@@ -1197,6 +1334,9 @@ impl Config {
     /// proxy = "socks5://127.0.0.1:1080"
     /// scan_type = "connect"
     /// adaptive = true
+    /// host_discovery = true
+    /// discovery_ports = "22,80,443"
+    /// list_hosts = false
     ///
     /// output_json = "scan.jsonl"
     /// output_csv = "scan.csv"
@@ -1329,6 +1469,9 @@ mod tests {
                 proxy: None,
                 scan_type: None,
                 adaptive: None,
+                host_discovery: None,
+                discovery_ports: None,
+                list_hosts: None,
             }
         }
     }
@@ -2368,5 +2511,193 @@ mod tests {
 
         assert_eq!(opts.ports, None);
         assert_eq!(opts.range, Some(PortRanges(vec![(1, 100)])));
+    }
+
+    #[test]
+    fn host_discovery_is_off_by_default() {
+        let opts = merged(&[], "");
+        assert!(!opts.host_discovery && !opts.discovers_hosts());
+        assert_eq!(opts.discovery_ports(), vec![22, 80, 443]);
+
+        let opts = merged(&["--host-discovery"], "");
+        assert!(opts.host_discovery && opts.discovers_hosts());
+        assert_eq!(opts.discovery_ports(), vec![22, 80, 443]);
+
+        let opts = merged(&["--host-discovery", "--discovery-ports", "8080"], "");
+        assert_eq!(opts.discovery_ports(), vec![8080]);
+
+        // Like -p, the ports add up when given twice.
+        let opts = merged(
+            &[
+                "--host-discovery",
+                "--discovery-ports",
+                "8080",
+                "--discovery-ports",
+                "443,22",
+            ],
+            "",
+        );
+        assert_eq!(opts.discovery_ports(), vec![8080, 443, 22]);
+        assert!(Opts::try_read_from([
+            "rustscan",
+            "-a",
+            "127.0.0.1",
+            "--host-discovery",
+            "--discovery-ports",
+            "http"
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn host_discovery_options_can_be_set_in_the_config_file() {
+        let config = "host_discovery = true\ndiscovery_ports = [8080, \"8443-8444\"]";
+        let opts = merged(&[], config);
+        assert!(opts.host_discovery);
+        assert_eq!(opts.discovery_ports(), vec![8080, 8443, 8444]);
+
+        // The command line wins.
+        let opts = merged(&["--discovery-ports", "1-2"], config);
+        assert_eq!(opts.discovery_ports(), vec![1, 2]);
+
+        // `list_hosts` works from the config file too.
+        let opts = merged(&[], "list_hosts = true");
+        assert!(opts.list_hosts && opts.discovers_hosts());
+        assert!(opts.validate_discovery().is_ok());
+    }
+
+    #[test]
+    fn host_discovery_ports_need_host_discovery() {
+        let opts = merged(&["--discovery-ports", "8080"], "");
+        assert!(!opts.host_discovery);
+        let error = opts.validate_discovery().unwrap_err();
+        assert!(error.contains("--discovery-ports"), "{}", error);
+        assert!(error.contains("--host-discovery"), "{}", error);
+
+        // In the config file alone it is not used, and doesn't stop a scan.
+        let opts = merged(&[], "discovery_ports = [8080]");
+        assert_eq!(opts.validate_discovery(), Ok(()));
+
+        for args in [
+            &["--host-discovery", "--discovery-ports", "8080"][..],
+            &["--list-hosts", "--discovery-ports", "8080"],
+            &["--host-discovery", "--discovery-ports", "1-10,22"],
+        ] {
+            assert_eq!(merged(args, "").validate_discovery(), Ok(()), "{:?}", args);
+        }
+        let error = merged(&[], "host_discovery = true\ndiscovery_ports = []")
+            .validate_discovery()
+            .unwrap_err();
+        assert!(error.contains("at least one port"), "{}", error);
+    }
+
+    #[test]
+    fn host_discovery_refuses_a_proxy_and_the_interactive_mode() {
+        let opts = merged(&["--host-discovery", "--proxy", "socks5://127.0.0.1"], "");
+        let error = opts.validate_discovery().unwrap_err();
+        assert!(error.contains("--proxy"), "{}", error);
+
+        let error = merged(&["--host-discovery", "--tui"], "")
+            .validate_discovery()
+            .unwrap_err();
+        assert!(error.contains("--tui"), "{}", error);
+
+        // --accessible turns the interactive mode off, and discovery runs.
+        assert_eq!(
+            merged(&["--host-discovery", "--tui", "--accessible"], "").validate_discovery(),
+            Ok(())
+        );
+        // The other options work with it.
+        for args in [
+            &["--host-discovery"][..],
+            &["--host-discovery", "--udp"],
+            &["--host-discovery", "--scan-type", "syn"],
+            &["--host-discovery", "--adaptive"],
+            &["--host-discovery", "-g"],
+            &["--host-discovery", "--scripts", "none"],
+            &["--host-discovery", "--nse", "vuln"],
+            &["--host-discovery", "--closed"],
+            &["--host-discovery", "--host-port"],
+            &["--host-discovery", "--output-json", "-"],
+        ] {
+            assert_eq!(merged(args, "").validate_discovery(), Ok(()), "{:?}", args);
+        }
+        // Also from the config file.
+        assert!(
+            merged(&[], "host_discovery = true\nproxy = 'socks5://127.0.0.1'")
+                .validate_discovery()
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn list_hosts_leaves_out_everything_a_scan_would_do() {
+        for other in [
+            &["--host-port"][..],
+            &["--closed"],
+            &["--tui"],
+            &["--scripts-output", "json"],
+            &["--nse", "vuln"],
+            &["--nuclei", "templates"],
+            &["--output-json", "a"],
+            &["--output-csv", "-"],
+            &["--output-xml", "a"],
+            &["--", "-A"],
+        ] {
+            let args = [&["rustscan", "--list-hosts"], other].concat();
+            assert!(Opts::try_read_from(args).is_err(), "{:?}", other);
+        }
+        for ok in [
+            &[][..],
+            &["--host-discovery"],
+            &["-g"],
+            &["--scripts", "none"],
+            &["--udp"],
+            &["--adaptive"],
+        ] {
+            let args = [&["--list-hosts"][..], ok].concat();
+            let opts = merged(&args, "");
+            assert_eq!(opts.validate_list_hosts(), Ok(()), "{:?}", ok);
+            assert!(!opts.runs_scripts());
+        }
+
+        // From the config file the other options are an error of ours.
+        for other in [
+            "output_json = 'a'",
+            "output_csv = '-'",
+            "nse = 'vuln'",
+            "closed = true",
+            "host_port = true",
+            "command = ['-A']",
+        ] {
+            let opts = merged(&[], &format!("list_hosts = true\n{other}"));
+            let error = opts.validate_list_hosts().unwrap_err();
+            assert!(error.contains("--list-hosts"), "{}", other);
+        }
+        // A list of targets that come from stdin is fine.
+        let opts = merged(&["-a", "-"], "list_hosts = true");
+        assert_eq!(opts.validate_list_hosts(), Ok(()));
+        assert!(opts.validate_stdin().is_ok());
+    }
+
+    #[test]
+    fn the_help_says_what_host_discovery_is_for() {
+        let help = Opts::command().render_long_help().to_string();
+        assert!(help.contains("--host-discovery"), "{}", help);
+        assert!(help.contains("--discovery-ports"), "{}", help);
+        assert!(help.contains("--list-hosts"), "{}", help);
+        assert!(help.contains("Off by default"), "{}", help);
+        assert!(help.contains("firewall"), "{}", help);
+        assert!(help.contains("docs/host-discovery.md"), "{}", help);
+        assert!(help.contains("22,80,443"), "{}", help);
+        // No short flags were taken for them.
+        for short in ["-d ", "-i ", "-l "] {
+            assert!(
+                !help.contains(short),
+                "{:?} is a short flag now: {}",
+                short,
+                help
+            );
+        }
     }
 }

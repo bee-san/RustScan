@@ -57,6 +57,8 @@ pub mod input;
 
 pub mod scanner;
 
+pub mod discovery;
+
 pub mod port_strategy;
 
 pub mod benchmark;
