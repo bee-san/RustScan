@@ -597,6 +597,8 @@ mod tests {
         assert!(!yes("regex('^world', body)"));
         assert!(yes("regex('(?i)WORLD$', body)"));
         assert!(!yes("regex('(', body)"));
+        // Rust would read this pattern in another way than Go.
+        assert!(!yes("regex('[a[b]', body)"));
         assert!(!yes("regex('^hello')"));
         // `&&` and `||` stop at the first answer that decides it.
         assert!(yes("true || no_such_variable == 'x'"));
