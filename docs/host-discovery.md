@@ -171,6 +171,10 @@ skipped hosts in `skipped_hosts`.
 - On systems other than Linux there are no ICMP probes: only the TCP probes
   decide, so a host that answers ICMP but refuses or drops every probe port is
   skipped.
+- On Windows a refused connection is reported later than on other systems
+  (about two seconds in practice), so with the default `--timeout` a host whose
+  probe ports are all closed looks dead there: raise `--timeout` (for example
+  `--timeout 3000`) or name a port that is likely open with `--discovery-ports`.
 - A host whose ports are all filtered by a firewall looks dead, unless it
   answers ICMP and the probes may use it.
 - The probes are sent before the scan starts, all at once, each batch of them

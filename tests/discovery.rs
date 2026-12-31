@@ -78,10 +78,17 @@ fn the_same_ports_are_found_with_host_discovery() {
     // proves that the host is up.
     let (_, closed) = listen(1);
     let ports = list(&[&open[..], &closed].concat());
+    // A port with a listener proves the host is up on every system; a refused
+    // connection can take longer than the timeout on Windows.
+    let probe = open[0].to_string();
     let arguments = ["-a", "127.0.0.1", "-p", &ports, "-g", "--scripts", "none"];
 
     let plain = run(&arguments);
-    let discovered = run(&[&arguments[..], &["--host-discovery"]].concat());
+    let discovered = run(&[
+        &arguments[..],
+        &["--host-discovery", "--discovery-ports", &probe],
+    ]
+    .concat());
 
     assert_eq!(plain.status.code(), Some(0), "{}", text(&plain.stderr));
     assert_eq!(
@@ -146,8 +153,12 @@ fn a_probe_port_that_is_open_is_reported_once() {
 
 #[test]
 fn a_host_without_open_ports_has_a_line_of_its_own() {
-    // Nothing listens on this port, so the host answers and has no results.
+    // The probe port has a listener, so the host is proved up on every
+    // system. The port that is scanned has nothing listening: the host is up
+    // and has no open port to report.
+    let (_listeners, probe) = listen(1);
     let (_, closed) = listen(1);
+    let probe = probe[0].to_string();
     let port = closed[0].to_string();
     let base = [
         "-a",
@@ -155,6 +166,8 @@ fn a_host_without_open_ports_has_a_line_of_its_own() {
         "-p",
         &port,
         "--host-discovery",
+        "--discovery-ports",
+        &probe,
         "--scripts",
         "none",
     ];
@@ -204,6 +217,7 @@ fn the_formats_and_the_text_say_the_same_about_ports() {
     let folder = Folder::new("formats");
     let (_listeners, open) = listen(2);
     let ports = list(&open);
+    let probe = open[0].to_string();
     let [json, csv, xml] = ["a.jsonl", "a.csv", "a.xml"].map(|name| folder.file(name));
     let output = run(&[
         "-a",
@@ -211,6 +225,8 @@ fn the_formats_and_the_text_say_the_same_about_ports() {
         "-p",
         &ports,
         "--host-discovery",
+        "--discovery-ports",
+        &probe,
         "--scripts",
         "none",
         "--output-json",
@@ -255,31 +271,35 @@ fn the_formats_and_the_text_say_the_same_about_ports() {
 
 #[test]
 fn list_hosts_prints_only_the_hosts() {
-    let output = run(&["--list-hosts", "-a", "127.0.0.1"]);
+    let (_listeners, open) = listen(1);
+    let port = open[0].to_string();
+    let discovery = ["--discovery-ports", &port];
+
+    let output = run(&[&["--list-hosts", "-a", "127.0.0.1"][..], &discovery].concat());
     assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
     assert_eq!(text(&output.stdout), "127.0.0.1\n");
     assert_eq!(text(&output.stderr), "");
 
     // A target given by name is printed with that name.
-    let output = run(&["--list-hosts", "-a", "localhost"]);
+    let output = run(&[&["--list-hosts", "-a", "localhost"][..], &discovery].concat());
     assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
     assert_eq!(text(&output.stdout), "localhost\n");
 
     // Nothing is scanned, even though a port is named.
-    let (_listeners, open) = listen(1);
-    let port = open[0].to_string();
-    let output = run(&["--list-hosts", "-a", "127.0.0.1", "-p", &port]);
+    let output = run(&[
+        &["--list-hosts", "-a", "127.0.0.1", "-p", &port][..],
+        &discovery,
+    ]
+    .concat());
     assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
     assert_eq!(text(&output.stdout), "127.0.0.1\n");
 
-    // The probes can be chosen here too.
+    // --host-discovery is not needed with it.
     let output = run(&[
-        "--list-hosts",
-        "--discovery-ports",
-        &port,
-        "-a",
-        "127.0.0.1",
-    ]);
+        &["--list-hosts", "--host-discovery", "-a", "127.0.0.1"][..],
+        &discovery,
+    ]
+    .concat());
     assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
     assert_eq!(text(&output.stdout), "127.0.0.1\n");
 }
