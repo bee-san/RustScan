@@ -1,15 +1,16 @@
 //! Go's regexes, as Rust reads them.
 
 use ::regex::bytes::{Regex, RegexBuilder};
-use itertools::Itertools;
 
 pub(super) fn compile(patterns: &[String]) -> Result<Vec<Regex>, String> {
     // It would match everything, so nuclei refuses it.
     if patterns.iter().any(String::is_empty) {
         return Err("a valid HTTP template".to_owned());
     }
-    let patterns: Option<Vec<_>> = patterns.iter().map(|p| from_go_regex(p)).collect();
-    compile_rust(patterns.ok_or(UNREADABLE)?.into_iter())
+    if patterns.iter().any(|pattern| reads_differently(pattern)) {
+        return Err(READS_DIFFERENTLY.to_owned());
+    }
+    compile_rust(patterns.iter().cloned())
 }
 
 /// Without Unicode, `\d`, `\w`, `\s` and `\b` are about ASCII, as in Go.
@@ -20,51 +21,100 @@ pub(super) fn compile_rust(patterns: impl Iterator<Item = String>) -> Result<Vec
         .map_err(|_| UNREADABLE.to_owned())
 }
 
+const READS_DIFFERENTLY: &str = "a regex that Rust reads in another way";
 const UNREADABLE: &str = "a regex that Rust can't read";
 
-/// Escapes what is an ordinary character in Go's regexes, but not in Rust's:
-/// `\<` and `\>`, and `[`, `&` and `~` in a class. There is no result for what
-/// Rust would accept with another meaning: `--` in a class, which subtracts, and
-/// `\x80` to `\xff`, which are bytes and not characters.
-fn from_go_regex(pattern: &str) -> Option<String> {
-    let mut out = String::new();
-    let mut in_class = false;
+/// True when Go and Rust both read the pattern without an error, but with
+/// different meanings: `\<` and `\>`, `\x80` to `\xff`, and in a character
+/// class `[` (but not `[:name:]`), `&&`, `~~` and `--`.
+fn reads_differently(pattern: &str) -> bool {
     let mut chars = pattern.chars().peekable();
+    let mut in_class = false;
     while let Some(c) = chars.next() {
-        match c {
-            '\\' => match chars.next() {
-                Some(c @ ('<' | '>')) => out.push(c),
+        if c == '\\' {
+            match chars.next() {
+                Some('<' | '>') => return true,
                 Some('x') if matches!(chars.peek(), Some('8' | '9' | 'a'..='f' | 'A'..='F')) => {
-                    return None
+                    return true
                 }
-                c => {
-                    out.push('\\');
-                    out.extend(c);
-                }
-            },
-            '[' if in_class && chars.peek() == Some(&':') => {
-                out.push('[');
-                out.extend(chars.by_ref().peeking_take_while(|c| *c != ']'));
-                out.extend(chars.next());
+                _ => {}
             }
-            '[' if !in_class => {
-                in_class = true;
-                out.push('[');
-                out.extend(chars.next_if_eq(&'^'));
-                if chars.next_if_eq(&']').is_some() {
-                    out.push_str("\\]");
-                }
-            }
-            '-' if in_class && chars.peek() == Some(&'-') => return None,
-            '[' | '&' | '~' if in_class => {
-                out.push('\\');
-                out.push(c);
-            }
-            _ => {
-                in_class &= c != ']';
-                out.push(c);
-            }
+        } else if c == '[' && !in_class {
+            in_class = true;
+            chars.next_if_eq(&'^');
+            chars.next_if_eq(&']');
+        } else if c == '[' && chars.peek() != Some(&':') {
+            return true;
+        } else if c == '[' {
+            chars.find(|&c| c == ']');
+        } else if c == ']' {
+            in_class = false;
+        } else if in_class && matches!(c, '&' | '~' | '-') && chars.peek() == Some(&c) {
+            return true;
         }
     }
-    Some(out)
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::reads_differently;
+
+    #[test]
+    fn patterns_rust_reads_in_another_way_are_known() {
+        let different = [
+            r"\<",
+            r"\>",
+            r"a\<b",
+            r"\x80",
+            r"\x9F",
+            r"\xa0",
+            r"\xff",
+            r"[\x80]",
+            r"[\w--.]1",
+            r"[\w&&\d]1",
+            r"[\w~~\d]1",
+            r"[a[b]",
+            r"[[]",
+            r"[]&~[]1",
+            r"[a&&b]",
+            r"[a~~b]",
+            r"[a--b]",
+        ];
+        for pattern in different {
+            assert!(reads_differently(pattern), "{:?}", pattern);
+        }
+    }
+
+    #[test]
+    fn patterns_rust_reads_the_same_are_left_alone() {
+        let same = [
+            "",
+            "abc",
+            r"(?i)ABC",
+            r"\d+\w\s\b",
+            r"a<b>c",
+            r"a&&b",
+            r"a~~b",
+            r"a--b",
+            r"\x7f",
+            r"\x{ff}",
+            r"\\<",
+            r"v[]a]1",
+            r"[a&~b]",
+            r"[\-]",
+            r"[a\&b]",
+            r"[a-z]",
+            r"[^\]]",
+            r"[[:alpha:]]",
+            r"[[:^alpha:]]",
+            r"[]]",
+            r"a]b",
+            r"a[b]c",
+            r"[a[:digit:]]",
+        ];
+        for pattern in same {
+            assert!(!reads_differently(pattern), "{:?}", pattern);
+        }
+    }
 }
