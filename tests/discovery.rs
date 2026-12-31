@@ -6,7 +6,7 @@
 use roxmltree::Document;
 use serde_json::Value;
 use std::fs;
-use std::net::{Ipv4Addr, TcpListener};
+use std::net::{Ipv4Addr, Ipv6Addr, TcpListener};
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 
@@ -41,6 +41,18 @@ fn listen(count: usize) -> (Vec<TcpListener>, Vec<u16>) {
         .collect();
     ports.sort_unstable();
     (listeners, ports)
+}
+
+/// Opens a port that answers on 127.0.0.1 and, where there is IPv6, on ::1
+/// too: whichever address `localhost` resolves to reaches a listener.
+fn listen_on_localhost() -> (Vec<TcpListener>, u16) {
+    let v4 = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = v4.local_addr().unwrap().port();
+    let mut listeners = vec![v4];
+    if let Ok(v6) = TcpListener::bind((Ipv6Addr::LOCALHOST, port)) {
+        listeners.push(v6);
+    }
+    (listeners, port)
 }
 
 fn list(ports: &[u16]) -> String {
@@ -271,8 +283,8 @@ fn the_formats_and_the_text_say_the_same_about_ports() {
 
 #[test]
 fn list_hosts_prints_only_the_hosts() {
-    let (_listeners, open) = listen(1);
-    let port = open[0].to_string();
+    let (_listeners, open) = listen_on_localhost();
+    let port = open.to_string();
     let discovery = ["--discovery-ports", &port];
 
     let output = run(&[&["--list-hosts", "-a", "127.0.0.1"][..], &discovery].concat());
