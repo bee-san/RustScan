@@ -30,7 +30,7 @@ tokio = { version = "1.53.3", features = ["rt", "net", "time", "io-util"] }
 futures = { version = "0.3", default-features = false, features = ["std"] }
 log = "0.4.32"
 env_logger = "0.11.10"
-anstream = "=1.0.0"
+anstream = "=1.0.1"
 dirs = "7.0.0"
 gcd = "2.0.1"
 rand = "0.10.1"
