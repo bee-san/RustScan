@@ -91,7 +91,7 @@ socket2 = { version = "0.6", features = ["all"] }
 
 [target.'cfg(windows)'.dependencies]
 hickory-resolver = { version = "0.26.4", default-features = false, features = ["system-config"] }
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Networking_WinSock", "Win32_Storage_FileSystem"] }
+windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Networking_WinSock", "Win32_Storage_FileSystem"] }
 
 [dev-dependencies]
 parameterized = "2.0.0"
