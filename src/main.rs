@@ -825,6 +825,55 @@ fn port_words(ports: &[u16]) -> String {
     }
 }
 
+/// Builds the scanner for a scan that runs on its own, as `--tui` does in
+/// its scan thread. The command line builds its scanners with
+/// [`build_scanner`], because it needs the same proxy and batch size for the
+/// hosts behind a CDN.
+///
+/// # Errors
+///
+/// Returns an error if the proxy can't be used.
+#[cfg(feature = "tui")]
+fn set_up_scanner(
+    opts: &Opts,
+    ips: &[IpAddr],
+    scripts_during_scan: usize,
+    warn: impl FnOnce(String),
+) -> Result<(Scanner, usize), String> {
+    let syn_scan = can_syn_scan(opts, ips, warn);
+    // The open file limit does not matter to a SYN scan, which sends every
+    // probe over the same socket.
+    let batch_size = if syn_scan {
+        opts.batch_size
+    } else {
+        effective_batch_size(opts, scripts_during_scan)
+    };
+    debug!("Effective batch size: {batch_size}");
+    let proxy = match &opts.proxy {
+        Some(url) => {
+            let wait = Duration::from_millis(opts.timeout.into());
+            Some(
+                scan_runtime()
+                    .and_then(|runtime| runtime.block_on(url.find(wait)))
+                    .map_err(|e| format!("could not use the proxy at {url}: {e}"))?,
+            )
+        }
+        None => None,
+    };
+    let strategy = PortStrategy::pick(&opts.range, opts.ports.clone(), opts.scan_order);
+    let scanner = build_scanner(
+        opts,
+        ips,
+        strategy,
+        batch_size,
+        syn_scan,
+        proxy,
+        opts.stop_after,
+        scripts_during_scan,
+    );
+    Ok((scanner, batch_size))
+}
+
 /// Whether to run a SYN scan: the user asked for one and the system allows it.
 /// Calls `warn` when it has to fall back to a connect scan.
 fn can_syn_scan(opts: &Opts, ips: &[IpAddr], warn: impl FnOnce(String)) -> bool {

@@ -1080,7 +1080,8 @@ mod tests {
         .unwrap_err();
         assert!(
             error.contains("`cdn_ranges` needs `cdn_http_only`"),
-            "{error}"
+            "{}",
+            error
         );
     }
 }
