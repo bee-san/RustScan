@@ -75,7 +75,9 @@ ports you named is 80 or 443, nothing is scanned on the addresses behind a CDN
 and the warning at the end says so.
 
 `--stop-after` counts over both groups: the other addresses are scanned first,
-and the CDN addresses only while the count has not been reached.
+and the CDN addresses only while the count has not been reached. When the count
+is reached in the first group, the CDN addresses are not scanned at all; they
+still get their record, which says which CDN they are behind.
 
 ## Saying which hosts were cut down
 
@@ -197,7 +199,7 @@ and AWS's file is for identifying and allowing traffic from its services.
 | `--list-hosts` | Error: it scans nothing, so there is nothing to cut down. |
 | `--greppable`, `--host-port`, the output formats | Work. The warning goes to stderr; the formats have the records described above. |
 | `--scripts`, `--nse`, `--nuclei`, `--closed` | Work, on the ports that were scanned. |
-| `--stop-after`, `--interval`, `--tries`, `--timeout`, `--batch-size` | Work. The two groups are scanned one after the other. |
+| `--stop-after`, `--interval`, `--tries`, `--timeout`, `--batch-size` | Work. The two groups are scanned one after the other; `--stop-after` ends the first group's scan, and skips the second when it is reached. |
 | `--tui` | Error: the interactive mode has nowhere to say which hosts were cut down. `--accessible` turns it off, and then it works. |
 
 `rustscan-mcp` has `cdn_http_only` and `cdn_ranges` (the ranges as text, not a
