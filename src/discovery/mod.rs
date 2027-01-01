@@ -52,6 +52,20 @@ fn probe_ports(ports: &[u16]) -> Vec<u16> {
     seen
 }
 
+pub fn open_port_is_scanned(
+    socket: SocketAddr,
+    scan_ports: &[u16],
+    cdn_hosts: &[IpAddr],
+    cdn_ports: &[u16],
+) -> bool {
+    let ports = if cdn_hosts.contains(&socket.ip()) {
+        cdn_ports
+    } else {
+        scan_ports
+    };
+    ports.contains(&socket.port())
+}
+
 /// What the probes found out about the targets.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Discovery {
@@ -401,6 +415,47 @@ mod tests {
         );
         assert!(probe_ports(&[]).is_empty());
         assert_eq!(probe_ports(&DEFAULT_PORTS), DEFAULT_PORTS.to_vec());
+    }
+
+    #[test]
+    fn open_ports_from_discovery_are_reported_only_when_the_host_scans_them() {
+        let normal: IpAddr = "192.0.2.1".parse().unwrap();
+        let cdn: IpAddr = "203.0.113.5".parse().unwrap();
+        let scan_ports = [22, 80, 443];
+        let cdn_ports = [80];
+        let cdn_hosts = [cdn];
+        let socket = |ip: IpAddr, port: u16| SocketAddr::new(ip, port);
+
+        assert!(open_port_is_scanned(
+            socket(normal, 22),
+            &scan_ports,
+            &cdn_hosts,
+            &cdn_ports
+        ));
+        assert!(!open_port_is_scanned(
+            socket(normal, 8080),
+            &scan_ports,
+            &cdn_hosts,
+            &cdn_ports
+        ));
+        assert!(open_port_is_scanned(
+            socket(cdn, 80),
+            &scan_ports,
+            &cdn_hosts,
+            &cdn_ports
+        ));
+        assert!(!open_port_is_scanned(
+            socket(cdn, 443),
+            &scan_ports,
+            &cdn_hosts,
+            &cdn_ports
+        ));
+        assert!(!open_port_is_scanned(
+            socket(cdn, 80),
+            &scan_ports,
+            &cdn_hosts,
+            &[]
+        ));
     }
 
     #[test]

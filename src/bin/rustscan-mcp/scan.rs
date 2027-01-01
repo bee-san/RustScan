@@ -582,7 +582,7 @@ pub fn run_scan(request: &ScanRequest) -> Result<ScanReport, String> {
     };
     let mut scanners = vec![scanner(&normal_ips, request.port_strategy())];
     if !cdn_ips.is_empty() && !narrow.is_empty() {
-        let strategy = PortStrategy::pick(&None, Some(narrow), ScanOrder::Serial);
+        let strategy = PortStrategy::pick(&None, Some(narrow.clone()), ScanOrder::Serial);
         scanners.push(scanner(&cdn_ips, strategy));
     }
 
@@ -629,8 +629,10 @@ pub fn run_scan(request: &ScanRequest) -> Result<ScanReport, String> {
     }
     // Open ports that host discovery probes found belong in the results too,
     // when they are among the ports that are scanned.
+    let cdn_hosts: Vec<IpAddr> = cdn_limited.iter().map(|host| host.ip).collect();
     for socket in &probed_open {
-        if !scanned_ports.contains(&socket.port()) {
+        if !rustscan::discovery::open_port_is_scanned(*socket, &scanned_ports, &cdn_hosts, &narrow)
+        {
             continue;
         }
         let ip = socket.ip().to_string();
