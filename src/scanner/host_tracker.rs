@@ -13,6 +13,10 @@ pub struct HostScan {
     pub open_ports: Vec<u16>,
     /// In ascending order. Always empty unless the scanner reports closed ports.
     pub closed_ports: Vec<u16>,
+    /// True when the host reached the open-port limit of
+    /// [`Scanner::with_max_open_ports_per_host`](crate::scanner::Scanner::with_max_open_ports_per_host):
+    /// the rest of its ports were not scanned.
+    pub stopped: bool,
 }
 
 /// Collects the results of each host and hands them over once every port of
@@ -52,6 +56,7 @@ impl<'c> HostTracker<'c> {
                 ip,
                 open_ports: Vec::new(),
                 closed_ports: Vec::new(),
+                stopped: false,
             });
             match status {
                 PortStatus::Open(socket) => host.open_ports.push(socket.port()),
@@ -66,6 +71,16 @@ impl<'c> HostTracker<'c> {
         }
         self.scanned.remove(&ip);
         if let Some(host) = self.found.remove(&ip) {
+            self.hand_over(host);
+        }
+    }
+
+    /// Hands over a host that reached the open-port limit, without waiting
+    /// for the ports that will not be scanned any more.
+    pub(super) fn stop_host(&mut self, ip: IpAddr) {
+        self.scanned.remove(&ip);
+        if let Some(mut host) = self.found.remove(&ip) {
+            host.stopped = true;
             self.hand_over(host);
         }
     }
@@ -141,18 +156,51 @@ mod tests {
                     ip: hosts[0],
                     open_ports: vec![80, 443],
                     closed_ports: vec![],
+                    stopped: false,
                 },
                 HostScan {
                     ip: hosts[1],
                     open_ports: vec![22],
                     closed_ports: vec![80],
+                    stopped: false,
                 },
                 HostScan {
                     ip: hosts[2],
                     open_ports: vec![80],
                     closed_ports: vec![],
+                    stopped: false,
                 },
             ]
         );
+    }
+
+    #[test]
+    fn a_stopped_host_is_handed_over_at_once() {
+        let hosts: Vec<IpAddr> = (1..=2).map(|i| IpAddr::from([192, 0, 2, i])).collect();
+        let open = |ip, port| Ok(PortStatus::Open(SocketAddr::new(ip, port)));
+        let done = std::sync::Mutex::new(Vec::new());
+        let mut on_host_done = |host| done.lock().unwrap().push(host);
+        let mut tracker = HostTracker::new(5, &mut on_host_done);
+
+        tracker.record(hosts[0], &open(hosts[0], 80));
+        tracker.record(hosts[0], &open(hosts[0], 443));
+        tracker.record(hosts[1], &open(hosts[1], 22));
+        assert!(done.lock().unwrap().is_empty());
+
+        // The host reached its limit after two of its five ports.
+        tracker.stop_host(hosts[0]);
+        assert_eq!(
+            *done.lock().unwrap(),
+            [HostScan {
+                ip: hosts[0],
+                open_ports: vec![80, 443],
+                closed_ports: vec![],
+                stopped: true,
+            }]
+        );
+
+        // Nothing that arrives for it after that is reported again.
+        tracker.record(hosts[0], &open(hosts[0], 8080));
+        assert_eq!(done.lock().unwrap().len(), 1);
     }
 }

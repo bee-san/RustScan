@@ -477,6 +477,7 @@ mod tests {
             hostname: hostname.map(ToOwned::to_owned),
             open_ports: vec![22, 80, 443],
             closed_ports: None,
+            stopped: false,
         }
     }
 
@@ -572,6 +573,7 @@ mod tests {
             hostname: None,
             open_ports: vec![80],
             closed_ports: None,
+            stopped: false,
         };
         assert_eq!(lines(&script, &host), ["nmap -vvv -p 80 -6 2001:db8::1 -A"]);
     }

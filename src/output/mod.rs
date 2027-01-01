@@ -17,7 +17,7 @@ mod csv;
 mod file;
 mod xml;
 
-pub use csv::{header as csv_header, host_line as csv_host_line, line as csv_line};
+pub use csv::{header as csv_header, host_line as csv_host_line, line as csv_line, ExtraColumns};
 pub use file::ResultFile;
 pub use xml::document as xml_document;
 
@@ -119,8 +119,9 @@ fn host_names<'n>(names: impl IntoIterator<Item = &'n str>) -> Vec<String> {
 }
 
 /// A host as a whole, rather than one of its ports: a host that answered host
-/// discovery but had no open ports, one that host discovery skipped, or one
-/// that is behind a CDN or WAF and was only scanned on ports 80 and 443.
+/// discovery but had no open ports, one that host discovery skipped, one that
+/// is behind a CDN or WAF and was only scanned on ports 80 and 443, or one
+/// that was stopped after too many open ports.
 ///
 /// These have no `port` and no `protocol`. In CSV, those two cells are empty.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -136,6 +137,11 @@ pub struct HostResult {
     /// [`HostState::Limited`]. Left out of the JSON when there is none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cdn: Option<String>,
+    /// How many open ports were found when the scan of this host was stopped,
+    /// for a host whose state is [`HostState::Stopped`]. Left out of the JSON
+    /// when there is none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stopped_after: Option<usize>,
     /// When host discovery found the host, or gave up on it. In JSON and CSV,
     /// in UTC with milliseconds, such as `2026-12-25T21:30:00.123Z`.
     #[serde(serialize_with = "serialize_time")]
@@ -157,6 +163,11 @@ pub enum HostState {
     /// The host is behind a CDN or WAF: only ports 80 and 443 (of the ports
     /// the user named) were scanned on it. Its `cdn` says which one.
     Limited,
+    /// The host was stopped after `max_open_ports_per_host` open ports were
+    /// found on it: the rest of its ports were not scanned. A firewall that
+    /// answers on every port looks like this. Its `stopped_after` says how
+    /// many open ports were found.
+    Stopped,
 }
 
 impl HostState {
@@ -165,6 +176,7 @@ impl HostState {
             Self::Up => "up",
             Self::Skipped => "skipped",
             Self::Limited => "limited",
+            Self::Stopped => "stopped",
         }
     }
 }
@@ -178,6 +190,7 @@ impl HostResult {
             hostnames: host_names(names),
             state,
             cdn: None,
+            stopped_after: None,
             time: SystemTime::now(),
         }
     }
@@ -186,6 +199,14 @@ impl HostResult {
     #[must_use]
     pub fn behind(mut self, cdn: &str) -> Self {
         self.cdn = Some(printable(cdn));
+        self
+    }
+
+    /// Adds the number of open ports that were found when the scan of the
+    /// host was stopped.
+    #[must_use]
+    pub fn stopped_after(mut self, open_ports: usize) -> Self {
+        self.stopped_after = Some(open_ports);
         self
     }
 

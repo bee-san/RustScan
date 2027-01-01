@@ -1,19 +1,20 @@
 //! The connect scan with adaptive timing, see [`Timing`].
 
 use super::errors::{diagnostic_error, is_descriptor_exhaustion, TOO_MANY_FILES};
+use super::in_flight::InFlight;
 use super::timing::{Probe, Timing};
 use super::{
-    refuse_own_connection, shutdown_both, timed_out, PortStatus, ScanResults, Scanner,
+    refuse_own_connection, shutdown_both, timed_out, Next, PortStatus, ScanResults, Scanner,
     WORK_PER_TURN,
 };
 
 use futures::stream::{FuturesUnordered, StreamExt};
 use log::debug;
-use std::collections::VecDeque;
-use std::future::poll_fn;
+use std::collections::{HashMap, VecDeque};
+use std::future::{poll_fn, Future};
 use std::io;
-use std::net::SocketAddr;
-use std::pin::pin;
+use std::net::{IpAddr, SocketAddr};
+use std::pin::{pin, Pin};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::task::Poll;
 use std::time::Duration;
@@ -44,6 +45,9 @@ impl Scanner {
         results: &mut ScanResults<'_>,
     ) {
         let mut attempts = FuturesUnordered::new();
+        // The probe of each port that is in flight, for `timing` when a host
+        // is stopped before its ports could be judged.
+        let mut probes: HashMap<SocketAddr, Probe> = HashMap::new();
         // Ports between two tries, and when the next one can start.
         let mut paused: VecDeque<(Instant, Port)> = VecDeque::new();
         // Ports whose next try can start.
@@ -67,16 +71,24 @@ impl Scanner {
             let has_room = attempts.len() < lock(timing).batch_size();
             let mut next = None;
             if has_room && (ready.is_empty() || lock(timing).wants_new_ports()) {
-                next = sockets.next().map(|socket| Port {
-                    socket,
-                    probe: lock(timing).start(),
-                });
+                // A host that reached its open-port limit is not scanned any
+                // more.
+                next = sockets
+                    .find(|socket| !results.is_stopped(socket.ip()))
+                    .map(|socket| Port {
+                        socket,
+                        probe: lock(timing).start(),
+                    });
             }
             if has_room && next.is_none() {
                 next = ready.pop_front();
             }
+            if let Some(port) = next {
+                probes.insert(port.socket, port.probe);
+            }
             let started = next.is_some();
-            attempts.extend(next.map(|port| attempt(port, timing)));
+            attempts
+                .extend(next.map(|port| InFlight::new(port.socket.ip(), attempt(port, timing))));
 
             // Poll once without waiting; this starts the new connection.
             let mut finished = match poll_fn(|cx| Poll::Ready(attempts.poll_next_unpin(cx))).await {
@@ -100,13 +112,26 @@ impl Scanner {
                 work = 0;
             }
 
-            if let Some(attempt) = finished {
+            // `None` is a try that was dropped: its host reached the limit.
+            if let Some(Some((_, attempt))) = finished {
+                probes.remove(&attempt.port.socket);
                 let next = next_try(&mut lock(timing), &attempt, attempts.len());
                 if let Some((pause, probe)) = next {
                     let socket = attempt.port.socket;
                     paused.push_back((Instant::now() + pause, Port { socket, probe }));
-                } else if self.record_attempt(attempt, results) {
-                    return;
+                } else {
+                    match self.record_attempt(attempt, results) {
+                        Next::CarryOn => {}
+                        Next::StopHost(ip) => stop_host(
+                            ip,
+                            &mut attempts,
+                            &mut paused,
+                            &mut ready,
+                            &mut probes,
+                            timing,
+                        ),
+                        Next::StopScan => return,
+                    }
                 }
             }
 
@@ -117,8 +142,8 @@ impl Scanner {
         }
     }
 
-    /// Returns whether the scan can stop.
-    fn record_attempt(&self, attempt: Attempt, results: &mut ScanResults<'_>) -> bool {
+    /// Returns what the scan does next once the attempt is recorded.
+    fn record_attempt(&self, attempt: Attempt, results: &mut ScanResults<'_>) -> Next {
         let socket = attempt.port.socket;
         let result = match attempt.result {
             Ok(()) => {
@@ -136,6 +161,47 @@ impl Scanner {
         };
         results.record(socket.ip(), result)
     }
+}
+
+/// Drops everything that is still to be tried on `ip`, for a host that
+/// reached its open-port limit: the connections in flight and the tries that
+/// are waiting for their next one. `timing` hears of them, so that the round
+/// they were part of can end.
+fn stop_host<T: Future>(
+    ip: IpAddr,
+    attempts: &mut FuturesUnordered<InFlight<T>>,
+    paused: &mut VecDeque<(Instant, Port)>,
+    ready: &mut VecDeque<Port>,
+    probes: &mut HashMap<SocketAddr, Probe>,
+    timing: &Mutex<Timing>,
+) {
+    let mut timing = lock(timing);
+    for scan in Pin::new(attempts).iter_pin_mut() {
+        if scan.ip() == ip {
+            scan.cancel();
+        }
+    }
+    probes.retain(|socket, probe| {
+        let is_ours = socket.ip() == ip;
+        if is_ours {
+            timing.cancelled(probe);
+        }
+        !is_ours
+    });
+    paused.retain(|(_, port)| {
+        let is_ours = port.socket.ip() == ip;
+        if is_ours {
+            timing.cancelled(&port.probe);
+        }
+        !is_ours
+    });
+    ready.retain(|port| {
+        let is_ours = port.socket.ip() == ip;
+        if is_ours {
+            timing.cancelled(&port.probe);
+        }
+        !is_ours
+    });
 }
 
 /// Tells `timing` how a try ended. Returns the next try if there is one, and

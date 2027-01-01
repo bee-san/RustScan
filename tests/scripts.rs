@@ -8,7 +8,7 @@ use serde_json::Value;
 use std::convert::TryInto;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{Ipv4Addr, TcpListener, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, ToSocketAddrs};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
@@ -212,6 +212,72 @@ fn scripts_only_run_if_their_port_is_open() {
     let hosts = scripts.run_json(&["-a", "127.0.0.1", "-p", &port]);
 
     assert_eq!(hosts[0]["scripts"], serde_json::json!([]));
+}
+
+/// A host stopped at the open-port limit gets no scripts: its ports are
+/// probably made up by a firewall.
+#[test]
+fn no_script_runs_on_a_host_stopped_at_the_open_port_limit() {
+    // 127.0.0.1 answers on three ports, a second loopback address on the
+    // first of them.
+    let Some(other) = second_host() else {
+        return;
+    };
+    let local: Vec<TcpListener> = (0..3)
+        .map(|_| TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap())
+        .collect();
+    let ports: Vec<u16> = local
+        .iter()
+        .map(|listener| listener.local_addr().unwrap().port())
+        .collect();
+    let other_ip: IpAddr = other.parse().unwrap();
+    let _other = TcpListener::bind(SocketAddr::new(other_ip, ports[0])).unwrap();
+    let port_list: Vec<String> = ports.iter().map(u16::to_string).collect();
+    let addresses = format!("127.0.0.1,{other}");
+    let scripts = Scripts::new("limit").add("a", "", "{{ip}} {{open_port_count}}", PRINT_ARGUMENTS);
+
+    let hosts = scripts.run_json(&[
+        "-a",
+        addresses.as_str(),
+        "-p",
+        &port_list.join(","),
+        "--max-open-ports-per-host",
+        "2",
+    ]);
+
+    let host = |ip: &str| {
+        hosts
+            .iter()
+            .find(|host| host["ip"] == ip)
+            .unwrap_or_else(|| panic!("no host {} in {:?}", ip, hosts))
+    };
+    // 127.0.0.1 reached the limit: it is marked as stopped, and no script ran
+    // on it.
+    let stopped = host("127.0.0.1");
+    assert_eq!(stopped["stopped"], true);
+    assert_eq!(stopped["open_ports"].as_array().unwrap().len(), 2);
+    assert_eq!(stopped["scripts"], serde_json::json!([]));
+    // The other host has one open port, below the limit: its script ran.
+    let normal = host(&other);
+    assert_eq!(normal.get("stopped"), None);
+    assert_eq!(normal["open_ports"], serde_json::json!([ports[0]]));
+    assert_eq!(
+        only_stdout(std::slice::from_ref(normal)),
+        format!("ran with {} 1", other)
+    );
+}
+
+/// A loopback address other than 127.0.0.1 that this machine answers on:
+/// 127.0.0.2 where the whole of 127.0.0.0/8 is loopback (Linux), ::1
+/// elsewhere. `None` on a machine that has neither.
+fn second_host() -> Option<String> {
+    if TcpListener::bind((Ipv4Addr::new(127, 0, 0, 2), 0)).is_ok() {
+        return Some("127.0.0.2".to_owned());
+    }
+    if TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).is_ok() {
+        return Some("::1".to_owned());
+    }
+    None
 }
 
 #[test]

@@ -141,3 +141,67 @@ fn finds_open_and_closed_ports_over_ipv4() {
 fn finds_open_and_closed_ports_over_ipv6() {
     compare("::1");
 }
+
+/// A firewall that answers on every port is stopped at the limit with SYN
+/// probes too, and the other hosts go on.
+#[test]
+#[ignore = "needs root or CAP_NET_RAW"]
+fn a_host_that_answers_every_port_is_stopped_at_the_limit() {
+    let ips: [IpAddr; 2] = [[127, 0, 0, 1].into(), [127, 0, 0, 2].into()];
+    check_syn_scan(&ips).expect("run this test as root");
+    // Both hosts answer on the same twelve ports.
+    let listeners: Vec<TcpListener> = (0..12)
+        .map(|_| TcpListener::bind(("0.0.0.0", 0)).unwrap())
+        .collect();
+    let ports: Vec<u16> = listeners
+        .iter()
+        .map(|listener| listener.local_addr().unwrap().port())
+        .collect();
+    let scanner = |limit: Option<usize>| {
+        let scanner = Scanner::new(
+            &ips,
+            500,
+            Duration::from_millis(1500),
+            1,
+            true,
+            PortStrategy::Manual(ports.clone()),
+            true,
+            vec![],
+            false,
+        )
+        .with_syn_scan()
+        .with_host_group(1);
+        match limit {
+            Some(count) => scanner.with_max_open_ports_per_host(
+                std::num::NonZeroUsize::new(count).expect("a limit is at least 1"),
+            ),
+            None => scanner,
+        }
+    };
+
+    let run = |scanner: &Scanner| {
+        let mut hosts = Vec::new();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(scanner.run_with_hosts(&mut |host| hosts.push(host)));
+        hosts
+    };
+
+    // With the limit each host stops at five open ports.
+    let hosts = run(&scanner(Some(5)));
+    assert_eq!(hosts.len(), 2, "{:?}", hosts);
+    for host in &hosts {
+        assert!(host.stopped, "{:?}", host);
+        assert_eq!(host.open_ports.len(), 5, "{:?}", host);
+    }
+
+    // Without it every port is found on both hosts.
+    let hosts = run(&scanner(None));
+    assert_eq!(hosts.len(), 2, "{:?}", hosts);
+    for host in &hosts {
+        assert!(!host.stopped, "{:?}", host);
+        assert_eq!(host.open_ports.len(), 12, "{:?}", host);
+    }
+}

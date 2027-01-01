@@ -607,6 +607,16 @@ pub struct Opts {
     #[arg(long, value_name = "COUNT")]
     pub stop_after: Option<NonZeroUsize>,
 
+    /// Stop scanning a host after this many of its ports were found open: no
+    /// more of its ports are started, the connections on their way to it are
+    /// dropped, and the other hosts go on. A host that answers on every port,
+    /// probably a firewall, gets here. Off by default; 100 is a good number
+    /// to try: a normal host has a few open ports, and a firewall that
+    /// answers on every port reaches it at once. No scripts or Nmap run on a
+    /// host that was stopped. See docs/open-port-limit.md.
+    #[arg(long, value_name = "COUNT")]
+    pub max_open_ports_per_host: Option<NonZeroUsize>,
+
     /// Connect through a SOCKS5 proxy. Examples: 'socks5://127.0.0.1:1080',
     /// 'socks5://user:password@proxy.example:1080'. Host names are still looked
     /// up by this computer. Scripts and Nmap don't use the proxy, so they are
@@ -899,6 +909,23 @@ impl Opts {
             return Err(
                 "--tui doesn't show which hosts are behind a CDN. Remove --tui, or scan \
                  without --cdn-http-only."
+                    .to_owned(),
+            );
+        }
+        Ok(())
+    }
+
+    /// Checks that the options fit `--max-open-ports-per-host`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for the interactive mode, which has no place to say
+    /// that a host was stopped.
+    pub fn validate_host_limit(&self) -> Result<(), String> {
+        if self.max_open_ports_per_host.is_some() && self.is_interactive() {
+            return Err(
+                "--tui doesn't show which hosts were stopped after too many open ports. \
+                 Remove --tui, or scan without --max-open-ports-per-host."
                     .to_owned(),
             );
         }
@@ -1237,6 +1264,7 @@ impl Opts {
             output_xml,
             host_group,
             stop_after,
+            max_open_ports_per_host,
             proxy,
             discovery_ports,
             cdn_ranges
@@ -1365,6 +1393,7 @@ impl Default for Opts {
             closed: false,
             interval: 0,
             stop_after: None,
+            max_open_ports_per_host: None,
             proxy: None,
             scan_type: ScanType::Connect,
             adaptive: false,
@@ -1420,6 +1449,7 @@ pub struct Config {
     closed: Option<bool>,
     interval: Option<u64>,
     stop_after: Option<NonZeroUsize>,
+    max_open_ports_per_host: Option<NonZeroUsize>,
     proxy: Option<ProxyUrl>,
     scan_type: Option<ScanType>,
     adaptive: Option<bool>,
@@ -1459,6 +1489,7 @@ impl Config {
     /// nse_path = "/home/you/nse"
     /// host_group = 16
     /// stop_after = 1
+    /// max_open_ports_per_host = 100
     /// proxy = "socks5://127.0.0.1:1080"
     /// scan_type = "connect"
     /// adaptive = true
@@ -1597,6 +1628,7 @@ mod tests {
                 closed: Some(false),
                 interval: None,
                 stop_after: None,
+                max_open_ports_per_host: None,
                 proxy: None,
                 scan_type: None,
                 adaptive: None,
@@ -2176,6 +2208,72 @@ mod tests {
             Opts::try_read_from(["rustscan", "-a", "127.0.0.1", "--stop-after", "1"]).unwrap();
         opts.merge(&config);
         assert_eq!(opts.stop_after, NonZeroUsize::new(1));
+    }
+
+    #[test]
+    fn parses_max_open_ports_per_host() {
+        let opts = Opts::try_read_from([
+            "rustscan",
+            "-a",
+            "127.0.0.1",
+            "--max-open-ports-per-host",
+            "100",
+        ])
+        .unwrap();
+        assert_eq!(opts.max_open_ports_per_host, NonZeroUsize::new(100));
+
+        // Off by default.
+        let opts = Opts::try_read_from(["rustscan", "-a", "127.0.0.1"]).unwrap();
+        assert_eq!(opts.max_open_ports_per_host, None);
+
+        for count in ["0", "-1", "many"] {
+            assert!(Opts::try_parse_from([
+                "rustscan",
+                "-a",
+                "127.0.0.1",
+                "--max-open-ports-per-host",
+                count,
+            ])
+            .is_err());
+        }
+    }
+
+    #[test]
+    fn max_open_ports_per_host_can_be_set_in_the_config_file() {
+        let config: Config = toml::from_str("max_open_ports_per_host = 50").unwrap();
+
+        let mut opts = Opts::try_read_from(["rustscan", "-a", "127.0.0.1"]).unwrap();
+        opts.merge(&config);
+        assert_eq!(opts.max_open_ports_per_host, NonZeroUsize::new(50));
+
+        // The command line wins.
+        let mut opts = Opts::try_read_from([
+            "rustscan",
+            "-a",
+            "127.0.0.1",
+            "--max-open-ports-per-host",
+            "10",
+        ])
+        .unwrap();
+        opts.merge(&config);
+        assert_eq!(opts.max_open_ports_per_host, NonZeroUsize::new(10));
+    }
+
+    #[test]
+    fn the_host_limit_is_refused_by_the_interactive_mode() {
+        let opts = merged(&["--max-open-ports-per-host", "10", "--tui"], "");
+        let error = opts.validate_host_limit().unwrap_err();
+        assert!(error.contains("--tui"), "{}", error);
+
+        // `--accessible` turns the interactive mode off, and then it works.
+        let opts = merged(
+            &["--max-open-ports-per-host", "10", "--tui", "--accessible"],
+            "",
+        );
+        assert!(opts.validate_host_limit().is_ok());
+
+        // Without the limit there is nothing to refuse.
+        assert!(merged(&["--tui"], "").validate_host_limit().is_ok());
     }
 
     /// Parses `args` after `rustscan -a 127.0.0.1` and merges `config`.

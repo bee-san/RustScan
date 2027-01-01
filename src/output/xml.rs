@@ -68,6 +68,10 @@ fn write_document(
         .iter()
         .filter(|host| host.state == HostState::Limited)
         .count();
+    let stopped = hosts
+        .iter()
+        .filter(|host| host.state == HostState::Stopped)
+        .count();
     let ips: BTreeSet<IpAddr> = with_results.keys().chain(records.keys()).copied().collect();
     for ip in &ips {
         if let Some(ports) = with_results.get(ip) {
@@ -75,7 +79,7 @@ fn write_document(
         } else if let Some(host) = records.get(ip) {
             write_host_without_ports(xml, scan, host)?;
             match host.state {
-                HostState::Up | HostState::Limited => hosts_up += 1,
+                HostState::Up | HostState::Limited | HostState::Stopped => hosts_up += 1,
                 HostState::Skipped => hosts_down += 1,
             }
         }
@@ -91,11 +95,20 @@ fn write_document(
     } else {
         format!(", {limited} cut down by a CDN")
     };
+    let stopped_early = if stopped == 0 {
+        String::new()
+    } else {
+        let open_ports = hosts
+            .iter()
+            .find_map(|host| host.stopped_after)
+            .unwrap_or_default();
+        format!(", {stopped} stopped after {open_ports} open ports")
+    };
     let elapsed = scan.finished.duration_since(scan.started);
     writeln!(
         xml,
         r#"<runstats>
-<finished time="{}" timestr="{}" elapsed="{:.2}" summary="{} addresses scanned, {} with results{skipped}{cut_down}" exit="success"/>
+<finished time="{}" timestr="{}" elapsed="{:.2}" summary="{} addresses scanned, {} with results{skipped}{cut_down}{stopped_early}" exit="success"/>
 <hosts up="{hosts_up}" down="{hosts_down}" total="{}"/>
 </runstats>
 </nmaprun>"#,
@@ -144,8 +157,12 @@ fn write_host(
         )?;
     }
     writeln!(xml, "</ports>")?;
-    if let Some(record) = record.filter(|record| record.state == HostState::Limited) {
-        write_cdn_script(xml, record)?;
+    if let Some(record) = record {
+        match record.state {
+            HostState::Limited => write_cdn_script(xml, record)?,
+            HostState::Stopped => write_stopped_script(xml, record)?,
+            HostState::Up | HostState::Skipped => {}
+        }
     }
     writeln!(xml, "</host>")
 }
@@ -159,6 +176,7 @@ fn write_host_without_ports(xml: &mut String, scan: &ScanInfo, host: &HostResult
         HostState::Up => ("up", "host-discovery"),
         HostState::Skipped => ("down", "no-response"),
         HostState::Limited => ("up", "cdn-limited"),
+        HostState::Stopped => ("up", "stopped-after-open-ports"),
     };
     writeln!(
         xml,
@@ -180,8 +198,10 @@ fn write_host_without_ports(xml: &mut String, scan: &ScanInfo, host: &HostResult
     if host.state != HostState::Skipped {
         writeln!(xml, "<ports/>")?;
     }
-    if host.state == HostState::Limited {
-        write_cdn_script(xml, host)?;
+    match host.state {
+        HostState::Limited => write_cdn_script(xml, host)?,
+        HostState::Stopped => write_stopped_script(xml, host)?,
+        HostState::Up | HostState::Skipped => {}
     }
     writeln!(xml, "</host>")
 }
@@ -194,6 +214,18 @@ fn write_cdn_script(xml: &mut String, host: &HostResult) -> Result {
             xml,
             r#"<hostscript><script id="cdn" output="{}"/></hostscript>"#,
             escape(cdn)
+        )?;
+    }
+    Ok(())
+}
+
+/// Says, where Nmap's format has what a host's scripts found, that the scan
+/// of this host was stopped after too many open ports.
+fn write_stopped_script(xml: &mut String, host: &HostResult) -> Result {
+    if let Some(open_ports) = host.stopped_after {
+        writeln!(
+            xml,
+            r#"<hostscript><script id="stopped" output="stopped after {open_ports} open ports, probably a firewall that answers on all ports"/></hostscript>"#
         )?;
     }
     Ok(())

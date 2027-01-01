@@ -89,6 +89,17 @@ pub struct Host {
     /// Only known with `--closed`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub closed_ports: Option<Vec<u16>>,
+    /// True when the scan stopped on this host after it reached the
+    /// open-port limit (`--max-open-ports-per-host`). Its ports are probably
+    /// made up by a firewall that answers on every port, so nothing runs on
+    /// it.
+    #[serde(skip_serializing_if = "is_false")]
+    pub stopped: bool,
+}
+
+/// Leaves out a `false` field of the JSON that scripts print.
+fn is_false(value: &bool) -> bool {
+    !value
 }
 
 /// The scripts to run, and what the user should know about the others.

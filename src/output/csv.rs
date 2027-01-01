@@ -17,36 +17,49 @@ const COLUMNS: [Column; 6] = [
     ("time", |result| format_time(result.time)),
 ];
 
-/// The name of the last column, which only `--cdn-http-only` adds.
-const CDN_COLUMN: &str = "cdn";
+/// The columns that an option adds at the end of the CSV.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ExtraColumns {
+    /// `cdn`, for `--cdn-http-only`.
+    pub cdn: bool,
+    /// `stopped_after`, for `--max-open-ports-per-host`.
+    pub stopped_after: bool,
+}
 
-/// The first line, without the line break. With `include_cdn`, which
-/// `--cdn-http-only` asks for, a last column `cdn` names the CDN or WAF of a
-/// host that was cut down to ports 80 and 443.
-pub fn header(include_cdn: bool) -> String {
+/// The name of the column that only `--cdn-http-only` adds.
+const CDN_COLUMN: &str = "cdn";
+/// The name of the column that only `--max-open-ports-per-host` adds.
+const STOPPED_AFTER_COLUMN: &str = "stopped_after";
+
+/// The first line, without the line break. `extra` are the columns that
+/// `--cdn-http-only` and `--max-open-ports-per-host` add at the end.
+pub fn header(extra: ExtraColumns) -> String {
     let mut names = COLUMNS.map(|(name, _)| name).join(",");
-    if include_cdn {
-        names.push(',');
-        names.push_str(CDN_COLUMN);
+    for (is_there, name) in [
+        (extra.cdn, CDN_COLUMN),
+        (extra.stopped_after, STOPPED_AFTER_COLUMN),
+    ] {
+        if is_there {
+            names.push(',');
+            names.push_str(name);
+        }
     }
     names
 }
 
 /// The line for one result, without the line break.
-pub fn line(result: &PortResult, include_cdn: bool) -> String {
+pub fn line(result: &PortResult, extra: ExtraColumns) -> String {
     let mut cells: Vec<String> = COLUMNS
         .iter()
         .map(|(_, value)| cell(&value(result)))
         .collect();
-    if include_cdn {
-        cells.push(String::new());
-    }
+    cells.resize(cells.len() + extra_count(extra), String::new());
     cells.join(",")
 }
 
 /// The line for a host as a whole, without the line break. A host has no port
 /// and no protocol, so those two cells are empty.
-pub fn host_line(host: &HostResult, include_cdn: bool) -> String {
+pub fn host_line(host: &HostResult, extra: ExtraColumns) -> String {
     let mut cells = vec![
         cell(&host.ip.to_string()),
         // `HostResult::now` makes sure that no name has a space in it.
@@ -56,10 +69,23 @@ pub fn host_line(host: &HostResult, include_cdn: bool) -> String {
         cell(host.state.name()),
         cell(&format_time(host.time)),
     ];
-    if include_cdn {
+    if extra.cdn {
         cells.push(cell(host.cdn.as_deref().unwrap_or_default()));
     }
+    if extra.stopped_after {
+        cells.push(cell(
+            &host
+                .stopped_after
+                .map(|count| count.to_string())
+                .unwrap_or_default(),
+        ));
+    }
     cells.join(",")
+}
+
+/// How many columns the options add at the end.
+fn extra_count(extra: ExtraColumns) -> usize {
+    usize::from(extra.cdn) + usize::from(extra.stopped_after)
 }
 
 /// `text` as a cell, in quotes if it needs them.
@@ -82,34 +108,68 @@ fn cell(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::example;
+    use super::super::tests::{example, example_time};
     use super::*;
+
+    /// Only the `cdn` column, as `--cdn-http-only` asks for.
+    const CDN: ExtraColumns = ExtraColumns {
+        cdn: true,
+        stopped_after: false,
+    };
+    /// Only the `stopped_after` column, as `--max-open-ports-per-host` asks
+    /// for.
+    const STOPPED: ExtraColumns = ExtraColumns {
+        cdn: false,
+        stopped_after: true,
+    };
+    /// Both columns, as both options together ask for.
+    const BOTH: ExtraColumns = ExtraColumns {
+        cdn: true,
+        stopped_after: true,
+    };
+    /// No extra column at all.
+    const NONE: ExtraColumns = ExtraColumns {
+        cdn: false,
+        stopped_after: false,
+    };
 
     #[test]
     fn lines_match_the_header() {
-        assert_eq!(header(false), "ip,hostnames,port,protocol,state,time");
-        assert_eq!(header(true), "ip,hostnames,port,protocol,state,time,cdn");
-        for include_cdn in [false, true] {
+        assert_eq!(header(NONE), "ip,hostnames,port,protocol,state,time");
+        assert_eq!(header(CDN), "ip,hostnames,port,protocol,state,time,cdn");
+        assert_eq!(
+            header(STOPPED),
+            "ip,hostnames,port,protocol,state,time,stopped_after"
+        );
+        assert_eq!(
+            header(BOTH),
+            "ip,hostnames,port,protocol,state,time,cdn,stopped_after"
+        );
+        for extra in [NONE, CDN, STOPPED, BOTH] {
             let row = line(
                 &example("192.0.2.1", 80, &["a.example", "b.example"]),
-                include_cdn,
+                extra,
             );
-            let expected = if include_cdn {
-                "192.0.2.1,a.example b.example,80,tcp,open,2026-12-25T21:30:00.123Z,"
-            } else {
-                "192.0.2.1,a.example b.example,80,tcp,open,2026-12-25T21:30:00.123Z"
-            };
+            let mut expected =
+                String::from("192.0.2.1,a.example b.example,80,tcp,open,2026-12-25T21:30:00.123Z");
+            for is_there in [extra.cdn, extra.stopped_after] {
+                if is_there {
+                    expected.push(',');
+                }
+            }
             assert_eq!(row, expected);
             assert_eq!(
                 row.split(',').count(),
-                header(include_cdn).split(',').count()
+                header(extra).split(',').count(),
+                "{extra:?}"
             );
 
-            let row = line(&example("2001:db8::1", 443, &[]), include_cdn);
-            let expected = if include_cdn {
-                "2001:db8::1,,443,tcp,open,2026-12-25T21:30:00.123Z,"
-            } else {
-                "2001:db8::1,,443,tcp,open,2026-12-25T21:30:00.123Z"
+            let row = line(&example("2001:db8::1", 443, &[]), extra);
+            let expected = match extra {
+                NONE => "2001:db8::1,,443,tcp,open,2026-12-25T21:30:00.123Z",
+                CDN => "2001:db8::1,,443,tcp,open,2026-12-25T21:30:00.123Z,",
+                STOPPED => "2001:db8::1,,443,tcp,open,2026-12-25T21:30:00.123Z,",
+                _ => "2001:db8::1,,443,tcp,open,2026-12-25T21:30:00.123Z,,",
             };
             assert_eq!(row, expected);
         }
@@ -127,7 +187,6 @@ mod tests {
 
     #[test]
     fn a_host_line_has_a_cell_for_every_column() {
-        use super::super::tests::example_time;
         use super::super::HostState;
         let host = HostResult {
             time: example_time(),
@@ -137,12 +196,12 @@ mod tests {
                 ["web.example"].iter().copied(),
             )
         };
-        let line = host_line(&host, false);
+        let line = host_line(&host, NONE);
         assert_eq!(
             line,
             "192.0.2.7,web.example,,,skipped,2026-12-25T21:30:00.123Z"
         );
-        assert_eq!(line.split(',').count(), header(false).split(',').count());
+        assert_eq!(line.split(',').count(), header(NONE).split(',').count());
 
         // A host that was cut down to ports 80 and 443 says which CDN or WAF
         // it is behind, in the last column.
@@ -155,26 +214,67 @@ mod tests {
             )
             .behind("test cdn")
         };
-        let line = host_line(&limited, true);
+        let line = host_line(&limited, CDN);
         assert_eq!(
             line,
             "192.0.2.8,cdn.example,,,limited,2026-12-25T21:30:00.123Z,test cdn"
         );
-        assert_eq!(line.split(',').count(), header(true).split(',').count());
+        assert_eq!(line.split(',').count(), header(CDN).split(',').count());
         // Without the option's column, the name has nowhere to go.
         assert_eq!(
-            host_line(&limited, false),
+            host_line(&limited, NONE),
             "192.0.2.8,cdn.example,,,limited,2026-12-25T21:30:00.123Z"
         );
 
+        // A host that was stopped after too many open ports says after how
+        // many, in the column of its own option.
+        let stopped = HostResult {
+            time: example_time(),
+            ..HostResult::now(
+                "192.0.2.9".parse().unwrap(),
+                HostState::Stopped,
+                [].iter().copied(),
+            )
+            .stopped_after(100)
+        };
+        assert_eq!(
+            host_line(&stopped, STOPPED),
+            "192.0.2.9,,,,stopped,2026-12-25T21:30:00.123Z,100"
+        );
+        assert_eq!(
+            host_line(&stopped, BOTH),
+            "192.0.2.9,,,,stopped,2026-12-25T21:30:00.123Z,,100"
+        );
+        // With both options, every host line still has a cell for each column.
+        for extra in [NONE, CDN, STOPPED, BOTH] {
+            for host in [&limited, &stopped, &host] {
+                assert_eq!(
+                    host_line(host, extra).split(',').count(),
+                    header(extra).split(',').count(),
+                    "{host:?} {extra:?}"
+                );
+            }
+        }
+
         // Every field of a host record has a column of the same name.
         let json = serde_json::to_value(&limited).unwrap();
-        let columns_text = header(true);
+        let columns_text = header(CDN);
         let columns: Vec<&str> = columns_text.split(',').collect();
         for key in json.as_object().unwrap().keys() {
             assert!(columns.contains(&key.as_str()), "{} has no column", key);
         }
-        for state in [HostState::Up, HostState::Skipped, HostState::Limited] {
+        let json = serde_json::to_value(&stopped).unwrap();
+        let columns_text = header(STOPPED);
+        let columns: Vec<&str> = columns_text.split(',').collect();
+        for key in json.as_object().unwrap().keys() {
+            assert!(columns.contains(&key.as_str()), "{} has no column", key);
+        }
+        for state in [
+            HostState::Up,
+            HostState::Skipped,
+            HostState::Limited,
+            HostState::Stopped,
+        ] {
             assert_eq!(serde_json::to_value(state).unwrap(), state.name());
         }
     }

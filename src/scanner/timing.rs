@@ -220,6 +220,13 @@ impl Timing {
     pub(super) fn out_of_files(&mut self, in_flight: usize) {
         self.batch.limit(in_flight - in_flight / 10);
     }
+
+    /// A port that was dropped before it could be judged, because its host
+    /// reached the open-port limit: its round counts it as done, without an
+    /// answer and without time.
+    pub(super) fn cancelled(&mut self, probe: &Probe) {
+        self.batch.finished(probe, Duration::ZERO, None);
+    }
 }
 
 /// What is known about a host that has answered.

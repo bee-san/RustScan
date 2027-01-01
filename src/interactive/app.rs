@@ -697,6 +697,7 @@ impl App {
                 hostname: host.name.clone(),
                 open_ports: host.open_ports.clone(),
                 closed_ports: None,
+                stopped: false,
             },
             scripts,
             timeout: (seconds > 0).then(|| Duration::from_secs(seconds)),
