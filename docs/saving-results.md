@@ -38,54 +38,69 @@ ip,hostnames,port,protocol,state,time
 | `hostnames` | The names that you gave for this address. Empty if you gave only the address. In CSV, there is a space between two names. RustScan does not look up names for addresses. |
 | `port` | The number of the port. |
 | `protocol` | `tcp`, or `udp` with `--udp`. |
-| `state` | `open`, or `closed` with `--closed`. In a host record (below): `up`, `skipped` or `limited`. |
+| `state` | `open`, or `closed` with `--closed`. In a host record (below): `up`, `skipped`, `limited` or `stopped`. |
 | `time` | When the port answered, in UTC. |
+| `stopped_after` | Only in the record of a host that was stopped (`--max-open-ports-per-host`): how many open ports were found on it when it stopped. |
 
 New versions of RustScan may add fields to the JSON objects, and columns to the
 end of the CSV lines. With `--cdn-http-only`, CSV has one more column at the
-end, `cdn` (see below); without it, the columns are the ones above. Ports without an answer are not in the results.
+end, `cdn` (see below); with `--max-open-ports-per-host`, one more at the end,
+`stopped_after` (see below); without them the columns are the ones above. Ports
+without an answer are not in the results.
 
 In a file, the ports are sorted by address and number.
 
 ### Hosts without ports
 
-A host has no port to report in three cases: host discovery skipped it, it
-answered host discovery and nothing was open, or it is behind a CDN and
-`--cdn-http-only` scanned only ports 80 and 443 on it. The first two are in the
+A host has no port to report in four cases: host discovery skipped it, it
+answered host discovery and nothing was open, it is behind a CDN and
+`--cdn-http-only` scanned only ports 80 and 443 on it, or it was stopped after
+the open-port limit of `--max-open-ports-per-host`. The first two are in the
 results when host discovery ran (`--host-discovery`, see [Finding the hosts
 that are up first](host-discovery.md)), so that nobody thinks a skipped host
-was scanned; the third is a record of its own, see [Only 80 and 443 on CDN
-addresses](cdn.md), which also has a record when ports were open on it. Their
-record has no `port` and no `protocol`:
+was scanned; the other two are records of their own, see [Only 80 and 443 on
+CDN addresses](cdn.md) and [Stop on a host that answers on every
+port](open-port-limit.md), which have a record also when ports were open on the
+host. Their record has no `port` and no `protocol`:
 
 ```json
 {"ip":"192.0.2.7","hostnames":["web.example"],"state":"skipped","time":"2026-12-31T22:31:00.000Z"}
 {"ip":"192.0.2.8","hostnames":[],"state":"up","time":"2026-12-31T22:31:00.000Z"}
 {"ip":"192.0.2.9","hostnames":[],"state":"limited","cdn":"cloudflare","time":"2026-12-31T22:31:00.000Z"}
+{"ip":"192.0.2.10","hostnames":[],"state":"stopped","stopped_after":100,"time":"2026-12-31T22:31:00.000Z"}
 ```
 
 In CSV the two cells are empty, in the same columns; with `--cdn-http-only` a
-last column `cdn` names the CDN or WAF and is empty for every other row:
+last column `cdn` names the CDN or WAF and is empty for every other row, and
+with `--max-open-ports-per-host` a last column `stopped_after` holds the count
+for a stopped host:
 
 ```csv
 192.0.2.7,web.example,,,skipped,2026-12-31T22:31:00.000Z
 192.0.2.8,,,,up,2026-12-31T22:31:00.000Z
 192.0.2.9,,,,limited,2026-12-31T22:31:00.000Z,cloudflare
+192.0.2.10,,,,stopped,2026-12-31T22:31:00.000Z,100
 ```
 
 `up` is a host that was scanned and had no open port. `skipped` is a host that
 the probes could not prove to be up: it was not scanned. `limited` is a host
 behind a CDN or WAF: only ports 80 and 443 (of the ports you named) were
-scanned on it, and `cdn` names which CDN or WAF. `cdn` is left out of the JSON
-when a host is not `limited`.
+scanned on it, and `cdn` names which CDN or WAF. `stopped` is a host that
+reached the open-port limit: `stopped_after` is how many open ports it had
+then, and its `open_ports` are the ones found before that. `cdn` is left out of
+the JSON when a host is not `limited`, and `stopped_after` when it is not
+`stopped`.
 
 In XML they are hosts with a `<status>`: `state="up"` with `reason="host-discovery"`
 (and an empty `<ports/>`), `state="down"` with `reason="no-response"` and no
 `<ports>` at all, or `state="up"` with `reason="cdn-limited"`, an empty
 `<ports/>` and a `<hostscript><script id="cdn" output="cloudflare"/></hostscript>`.
 A host behind a CDN that has open ports has the same `<hostscript>` in its host
-element. The counts in `<hosts>` are `up` and `down`, and `summary` says how
-many were skipped and how many were cut down by a CDN.
+element. A host stopped at the open-port limit has its ports and
+`<hostscript><script id="stopped" output="stopped after 100 open ports, probably
+a firewall that answers on all ports"/></hostscript>`. The counts in `<hosts>`
+are `up` and `down`, and `summary` says how many were skipped, how many were
+cut down by a CDN and how many were stopped at the open-port limit.
 
 ### XML
 
@@ -176,6 +191,7 @@ its ports follow; in a file, each host's record comes right after its ports.
 | `--tui` | Error, because the interactive mode doesn't write results. | Error. |
 | `--host-discovery` | Works. Skipped hosts are host records too. | Works. |
 | `--cdn-http-only` | Works. Hosts behind a CDN are host records too, and CSV has the `cdn` column. | Works. |
+| `--max-open-ports-per-host` | Works. Stopped hosts are host records too, and CSV has the `stopped_after` column. | Works. |
 
 If `-` is on the command line and the other option in the config file, or the other
 way round, the command line wins.

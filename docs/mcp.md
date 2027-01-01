@@ -63,6 +63,7 @@ Arguments:
 | `discovery_ports` | `22,80,443` | Ports that host discovery connects to. Needs `host_discovery`. |
 | `cdn_http_only` | `false` | Scan only ports 80 and 443 on addresses that belong to a CDN or WAF, like `--cdn-http-only`. The hosts it cut down are in `cdn_limited_hosts`. |
 | `cdn_ranges` | none | More address ranges for `cdn_http_only`, as lines of `<cidr> <name>`, the format of the file `--cdn-ranges` takes. The shipped ranges are used as well. Needs `cdn_http_only`. |
+| `max_open_ports_per_host` | none | Stop scanning a host after this many of its ports were found open, like `--max-open-ports-per-host`: no more of its ports are scanned, its connections in flight are dropped and no scripts run on it. The hosts it stopped are in `stopped_hosts`. |
 
 Limits:
 
@@ -70,6 +71,7 @@ Limits:
 - At most **65535 ports** (the whole port space).
 - `batch_size` from 1 to 65535, `timeout_ms` from 1 to 60000, `tries` from 1 to 10.
 - `scan_timeout_secs` from 1 to 120, `script_timeout_secs` from 1 to 300.
+- `max_open_ports_per_host` from 1 to 65535.
 
 The answer has:
 
@@ -84,6 +86,10 @@ The answer has:
 - `cdn_limited_hosts`: with `cdn_http_only`, the addresses that are behind a CDN or WAF, each
   with its `ip` and `cdn` (such as `cloudflare`, `fastly` or `cloudfront`). Only ports 80 and
   443 of the ports asked for were scanned on them. Empty otherwise.
+- `stopped_hosts`: with `max_open_ports_per_host`, the addresses that reached the limit, each
+  with its `ip` and its `open_ports`: how many open ports were found on it when the scan of it
+  stopped. No scripts ran on them, and their `open_ports` in `hosts` are only the ones found
+  before that. Empty otherwise.
 - `ports_per_host`: how many ports were tried on each address that is not in `cdn_limited_hosts`.
 - `warnings`: targets that could not be resolved, scripts that were skipped, and why.
 - `timed_out`: `true` when the port scan stopped at `scan_timeout_secs`. `hosts` then has the

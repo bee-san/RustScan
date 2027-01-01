@@ -458,6 +458,7 @@ mod tests {
             hostname: hostname.map(ToOwned::to_owned),
             open_ports: vec![80, 443],
             closed_ports: None,
+            stopped: false,
         }
     }
 

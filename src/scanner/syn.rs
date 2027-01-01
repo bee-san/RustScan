@@ -14,7 +14,7 @@ use super::errors::diagnostic_error;
 use super::packet_ring::PacketRing;
 use super::timing::{Probe, Timing, RESEND_AFTER};
 use super::{
-    timed_out, GroupedSocketIterator, PortStatus, ScanResults, Scanner, SocketIterator,
+    timed_out, GroupedSocketIterator, Next, PortStatus, ScanResults, Scanner, SocketIterator,
     WORK_PER_TURN,
 };
 
@@ -29,6 +29,7 @@ use std::convert::TryInto;
 use std::future::poll_fn;
 use std::hash::BuildHasher;
 use std::io;
+use std::iter::Peekable;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::task::Poll;
 use std::time::Duration;
@@ -155,18 +156,21 @@ impl Scanner {
                 };
                 in_flight -= usize::from(port.in_flight);
                 timing.answered(target.ip(), port.probe, port.try_started.elapsed());
-                if open {
+                let next = if open {
                     self.fmt_ports(target);
-                    if results.record(target.ip(), Ok(PortStatus::Open(target))) {
-                        return;
-                    }
+                    results.record(target.ip(), Ok(PortStatus::Open(target)))
                 } else if self.report_closed {
                     self.fmt_closed_port(target);
-                    results.record(target.ip(), Ok(PortStatus::Closed(target)));
+                    results.record(target.ip(), Ok(PortStatus::Closed(target)))
                 } else {
                     let refused = io::ErrorKind::ConnectionRefused.into();
                     let error = diagnostic_error(refused, target.ip(), debugging);
-                    results.record(target.ip(), Err(error));
+                    results.record(target.ip(), Err(error))
+                };
+                match next {
+                    Next::CarryOn => {}
+                    Next::StopHost(ip) => stop_host(ip, &mut waiting, &mut in_flight, timing),
+                    Next::StopScan => return,
                 }
             }
 
@@ -178,7 +182,14 @@ impl Scanner {
                 }
                 let mut new_target = None;
                 if retries.is_empty() || timing.wants_new_ports() {
-                    new_target = targets.next();
+                    // A host that reached its open-port limit is not probed
+                    // any more.
+                    for target in targets.by_ref() {
+                        if !results.is_stopped(target.ip()) {
+                            new_target = Some(target);
+                            break;
+                        }
+                    }
                 }
                 let target = if let Some(target) = new_target {
                     waiting.insert(target, Port::new(timing.start(), now));
@@ -260,10 +271,13 @@ impl Scanner {
                 } else {
                     waiting.remove(&target);
                     let error = diagnostic_error(error, target.ip(), debugging);
+                    // An open port is the only thing that stops a host or the
+                    // scan, and this is not one.
                     results.record(target.ip(), Err(error));
                 }
             }
 
+            skip_stopped(&mut targets, results);
             let more_to_start = in_flight < timing.batch_size()
                 && (!retries.is_empty() || targets.peek().is_some());
             match due.peek() {
@@ -279,6 +293,41 @@ impl Scanner {
                 _ => tokio::task::yield_now().await,
             }
         }
+    }
+}
+
+/// Drops the ports of `ip` that are waiting for an answer, for a host that
+/// reached its open-port limit. `timing` hears of them, so that the round
+/// they were part of can end.
+fn stop_host(
+    ip: IpAddr,
+    waiting: &mut HashMap<SocketAddr, Port>,
+    in_flight: &mut usize,
+    timing: &mut Timing,
+) {
+    waiting.retain(|target, port| {
+        let is_ours = target.ip() == ip;
+        if is_ours {
+            if port.in_flight {
+                *in_flight -= 1;
+            }
+            timing.cancelled(&port.probe);
+        }
+        !is_ours
+    });
+}
+
+/// Removes the targets of hosts that reached their open-port limit, so that
+/// the one at the front of `targets` is a target that will be probed.
+fn skip_stopped(
+    targets: &mut Peekable<impl Iterator<Item = SocketAddr>>,
+    results: &ScanResults<'_>,
+) {
+    while targets
+        .peek()
+        .is_some_and(|target| results.is_stopped(target.ip()))
+    {
+        targets.next();
     }
 }
 

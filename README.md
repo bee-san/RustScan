@@ -57,6 +57,7 @@ Some antivirus programs flag RustScan as a "hacktool", "riskware" or "potentiall
 - An MCP server, so an AI assistant can run scans. See [MCP server](docs/mcp.md).
 - Starts with the hosts that are up, so dead addresses cost nothing. See [Finding the hosts that are up first](docs/host-discovery.md).
 - Spots addresses that belong to a CDN or WAF and scans only ports 80 and 443 on them. See [Only 80 and 443 on CDN addresses](docs/cdn.md).
+- Stops scanning a host that answers on every port, so a firewall cannot fill the results. See [Stop on a host that answers on every port](docs/open-port-limit.md).
 
 ## ‼️ Important Links
 
@@ -75,6 +76,7 @@ Some antivirus programs flag RustScan as a "hacktool", "riskware" or "potentiall
 |                                          | :desktop_computer: [Interactive Mode](docs/interactive-mode.md) |                           |
 |                                          | :robot: [MCP Server](docs/mcp.md) |                           |
 |                                          | :shield: [CDN Addresses](docs/cdn.md) |                           |
+|                                          | :octagonal_sign: [Open-Port Limit](docs/open-port-limit.md) |                           |
 
 ## 🙋 Table of Contents
 
@@ -89,6 +91,7 @@ Some antivirus programs flag RustScan as a "hacktool", "riskware" or "potentiall
 - 🤖 [MCP Server](docs/mcp.md)
 - 🌐 [Scanning Through a Proxy](docs/proxies.md)
 - 🛡️ [Only 80 and 443 on CDN addresses](docs/cdn.md)
+- 🛑 [Stop on a host that answers on every port](docs/open-port-limit.md)
 - 🦜 [Discord][discord]
 - 🤸 [Usage][usage-1]
 

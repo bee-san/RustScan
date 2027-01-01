@@ -413,6 +413,92 @@ fn scan_with_cdn_http_only_cuts_down_the_hosts_in_the_ranges() {
 }
 
 #[test]
+fn scan_with_max_open_ports_per_host_stops_the_host() {
+    // Twelve listeners on loopback, more than the limit.
+    let ports: Vec<u16> = (0..12).map(|_| open_listener()).collect();
+    let ports = ports
+        .iter()
+        .map(u16::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    let mut client = initialized_client();
+
+    let result = client.call_tool(
+        "scan",
+        json!({
+            "hosts": "127.0.0.1",
+            "ports": ports,
+            "timeout_ms": 1000,
+            "scan_timeout_secs": 30,
+            "max_open_ports_per_host": 5,
+        }),
+    );
+    assert_eq!(result["isError"], false, "{}", result);
+    let report = &result["structuredContent"];
+    assert_eq!(
+        report["options"]["max_open_ports_per_host"], 5,
+        "{}",
+        result
+    );
+    assert_eq!(
+        report["stopped_hosts"],
+        json!([{ "ip": "127.0.0.1", "open_ports": 5 }]),
+        "{}",
+        result
+    );
+    let hosts = report["hosts"].as_array().expect("hosts is a list");
+    assert_eq!(hosts.len(), 1, "{}", result);
+    let found = hosts[0]["open_ports"].as_array().unwrap();
+    assert_eq!(found.len(), 5, "{}", result);
+    assert!(hosts[0].get("scripts").is_none(), "{}", result);
+    assert_text_matches(&result);
+
+    // Without the option all twelve ports are found, and nothing stopped.
+    let result = client.call_tool(
+        "scan",
+        json!({
+            "hosts": "127.0.0.1",
+            "ports": ports,
+            "timeout_ms": 1000,
+            "scan_timeout_secs": 30,
+        }),
+    );
+    assert_eq!(result["isError"], false, "{}", result);
+    let report = &result["structuredContent"];
+    assert_eq!(
+        report["options"]["max_open_ports_per_host"],
+        Value::Null,
+        "{}",
+        result
+    );
+    assert_eq!(report["stopped_hosts"], json!([]), "{}", result);
+    let hosts = report["hosts"].as_array().expect("hosts is a list");
+    assert_eq!(
+        hosts[0]["open_ports"].as_array().unwrap().len(),
+        12,
+        "{}",
+        result
+    );
+
+    // A count below one is a tool error.
+    let result = client.call_tool(
+        "scan",
+        json!({
+            "hosts": "127.0.0.1",
+            "ports": ports,
+            "timeout_ms": 1000,
+            "scan_timeout_secs": 30,
+            "max_open_ports_per_host": 0,
+        }),
+    );
+    assert_eq!(result["isError"], true, "{}", result);
+    let message = result["content"][0]["text"].as_str().unwrap();
+    assert!(message.contains("max_open_ports_per_host"), "{}", message);
+
+    assert_eq!(client.shut_down().code(), Some(0));
+}
+
+#[test]
 fn scan_reports_bad_arguments_as_tool_errors() {
     let mut client = initialized_client();
 

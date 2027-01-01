@@ -7,8 +7,8 @@ use rustscan::detail;
 use rustscan::discovery::Discovery;
 use rustscan::input::{Opts, OutputFormat};
 use rustscan::output::{
-    csv_header, csv_host_line, csv_line, xml_document, HostResult, HostState, PortResult,
-    ResultFile, ScanInfo,
+    csv_header, csv_host_line, csv_line, xml_document, ExtraColumns, HostResult, HostState,
+    PortResult, ResultFile, ScanInfo,
 };
 use rustscan::scanner::{PortStatus, ProxyUrl, Scanner};
 use rustscan::tui::println_safe;
@@ -22,8 +22,8 @@ pub struct Outputs {
     stdout: Option<OutputFormat>,
     files: Vec<(OutputFormat, ResultFile)>,
     command: String,
-    /// Whether the CSV gets the last column `cdn`, for `--cdn-http-only`.
-    include_cdn: bool,
+    /// The columns that an option adds to the CSV.
+    columns: ExtraColumns,
 }
 
 impl Outputs {
@@ -47,7 +47,10 @@ impl Outputs {
             stdout: opts.stdout_format(),
             files,
             command: command_line(arguments, opts.proxy.as_ref()),
-            include_cdn: opts.cdn_http_only,
+            columns: ExtraColumns {
+                cdn: opts.cdn_http_only,
+                stopped_after: opts.max_open_ports_per_host.is_some(),
+            },
         }))
     }
 
@@ -64,14 +67,14 @@ impl Outputs {
         cdn: Option<&Limited>,
     ) -> Report<'t> {
         if self.stdout == Some(OutputFormat::Csv) {
-            println_safe(format_args!("{}", csv_header(self.include_cdn)));
+            println_safe(format_args!("{}", csv_header(self.columns)));
         }
         let mut report = Report {
             scan: ScanInfo::start(scanner, targets.ips.len(), self.command),
             stdout: self.stdout,
             files: self.files,
             targets,
-            include_cdn: self.include_cdn,
+            columns: self.columns,
             results: Vec::new(),
             hosts: Vec::new(),
             live: Vec::new(),
@@ -80,12 +83,12 @@ impl Outputs {
         if let Some(discovery) = discovery {
             report.live.clone_from(&discovery.live);
             for ip in &discovery.skipped {
-                report.add_host(*ip, HostState::Skipped, None);
+                report.add_host(*ip, HostState::Skipped, None, None);
             }
         }
         if let Some(cdn) = cdn {
             for host in &cdn.hosts {
-                report.add_host(host.ip, HostState::Limited, Some(&host.cdn));
+                report.add_host(host.ip, HostState::Limited, Some(&host.cdn), None);
             }
         }
         report
@@ -98,10 +101,11 @@ pub struct Report<'t> {
     stdout: Option<OutputFormat>,
     files: Vec<(OutputFormat, ResultFile)>,
     targets: &'t Targets,
-    include_cdn: bool,
+    columns: ExtraColumns,
     results: Vec<PortResult>,
     /// A record for each host that host discovery skipped, for each host that
-    /// answered it without an open port, and for each host behind a CDN.
+    /// answered it without an open port, for each host behind a CDN, and for
+    /// each host that was stopped after too many open ports.
     hosts: Vec<HostResult>,
     /// The hosts that answered host discovery. Empty when it did not run.
     live: Vec<IpAddr>,
@@ -122,7 +126,7 @@ impl Report<'_> {
         match self.stdout {
             Some(OutputFormat::Json) => println_safe(format_args!("{}", result.json_line())),
             Some(OutputFormat::Csv) => {
-                println_safe(format_args!("{}", csv_line(&result, self.include_cdn)));
+                println_safe(format_args!("{}", csv_line(&result, self.columns)));
             }
             // This has the ports of each host together.
             Some(OutputFormat::Xml) | None => {}
@@ -130,19 +134,34 @@ impl Report<'_> {
         self.results.push(result);
     }
 
+    /// Adds the record of a host that was stopped after reaching the
+    /// open-port limit: `open_ports` were found on it.
+    pub fn host_stopped(&mut self, ip: IpAddr, open_ports: usize) {
+        self.add_host(ip, HostState::Stopped, None, Some(open_ports));
+    }
+
     /// Adds a record for a host as a whole: behind a CDN, skipped by host
-    /// discovery, or scanned without an open port. Prints it if stdout is for
-    /// that.
-    fn add_host(&mut self, ip: IpAddr, state: HostState, cdn: Option<&str>) {
+    /// discovery, stopped after too many open ports, or scanned without an
+    /// open port. Prints it if stdout is for that.
+    fn add_host(
+        &mut self,
+        ip: IpAddr,
+        state: HostState,
+        cdn: Option<&str>,
+        stopped_after: Option<usize>,
+    ) {
         let names = self.targets.names(ip);
         let mut record = HostResult::now(ip, state, names);
         if let Some(cdn) = cdn {
             record = record.behind(cdn);
         }
+        if let Some(open_ports) = stopped_after {
+            record = record.stopped_after(open_ports);
+        }
         match self.stdout {
             Some(OutputFormat::Json) => println_safe(format_args!("{}", record.json_line())),
             Some(OutputFormat::Csv) => {
-                println_safe(format_args!("{}", csv_host_line(&record, self.include_cdn)));
+                println_safe(format_args!("{}", csv_host_line(&record, self.columns)));
             }
             Some(OutputFormat::Xml) | None => {}
         }
@@ -162,7 +181,7 @@ impl Report<'_> {
         let live = std::mem::take(&mut self.live);
         for ip in live {
             if !with_results.contains(&ip) && !recorded.contains(&ip) {
-                self.add_host(ip, HostState::Up, None);
+                self.add_host(ip, HostState::Up, None, None);
             }
         }
         self.hosts.sort_by_key(|host| host.ip);
@@ -201,7 +220,7 @@ impl Report<'_> {
             text.push('\n');
         };
         if format == OutputFormat::Csv {
-            add(csv_header(self.include_cdn));
+            add(csv_header(self.columns));
         }
         let hosts: HashMap<IpAddr, &HostResult> =
             self.hosts.iter().map(|host| (host.ip, host)).collect();
@@ -213,7 +232,7 @@ impl Report<'_> {
                 let result = &self.results[next];
                 match format {
                     OutputFormat::Json => add(result.json_line()),
-                    OutputFormat::Csv => add(csv_line(result, self.include_cdn)),
+                    OutputFormat::Csv => add(csv_line(result, self.columns)),
                     OutputFormat::Xml => {}
                 }
                 next += 1;
@@ -221,7 +240,7 @@ impl Report<'_> {
             if let Some(host) = hosts.get(&ip) {
                 match format {
                     OutputFormat::Json => add(host.json_line()),
-                    OutputFormat::Csv => add(csv_host_line(host, self.include_cdn)),
+                    OutputFormat::Csv => add(csv_host_line(host, self.columns)),
                     OutputFormat::Xml => {}
                 }
             }

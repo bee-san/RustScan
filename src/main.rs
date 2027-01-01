@@ -82,7 +82,8 @@ fn main() {
         .and(opts.validate_discovery())
         .and(opts.validate_list_hosts())
         .and(opts.validate_cdn())
-        .and(opts.validate_list_cdn());
+        .and(opts.validate_list_cdn())
+        .and(opts.validate_host_limit());
     if let Err(message) = valid {
         eprintln!("error: {message}");
         std::process::exit(2);
@@ -318,6 +319,7 @@ fn main() {
                 hostname: targets.hostnames.get(&host.ip).cloned(),
                 open_ports: host.open_ports,
                 closed_ports: opts.closed.then_some(host.closed_ports),
+                stopped: host.stopped,
             });
         }
     };
@@ -342,13 +344,16 @@ fn main() {
             }
         }
     }
-    let wants_events = host_port.is_some() || report.is_some();
-    let mut on_event = |event| {
-        if let ScanEvent::Scanned {
+    // Hosts that were stopped at the open-port limit, for the message at the
+    // end. The events are also how they are counted.
+    let wants_events =
+        host_port.is_some() || report.is_some() || opts.max_open_ports_per_host.is_some();
+    let mut stopped_hosts: Vec<IpAddr> = Vec::new();
+    let mut on_event = |event| match event {
+        ScanEvent::Scanned {
             status: Some(status),
             ..
-        } = event
-        {
+        } => {
             if let Some(lines) = &mut host_port {
                 lines.print(status);
             }
@@ -356,6 +361,13 @@ fn main() {
                 report.add(status);
             }
         }
+        ScanEvent::HostStopped { ip, open_ports } => {
+            stopped_hosts.push(ip);
+            if let Some(report) = &mut report {
+                report.host_stopped(ip, open_ports);
+            }
+        }
+        _ => {}
     };
 
     let mut portscan_bench = NamedTimer::start("Portscan");
@@ -467,6 +479,7 @@ fn main() {
     if let Some(limited) = &cdn {
         print_cdn_summary(&opts, scan_ips.len(), limited);
     }
+    print_stopped_summary(&opts, scan_ips.len(), &stopped_hosts);
 
     // To use the runtime benchmark, run the process as: RUST_LOG=info ./rustscan
     script_bench.end();
@@ -610,6 +623,52 @@ fn skipped_hosts_message(total: usize, discovery: &Discovery) -> Option<String> 
 /// How many of the skipped hosts the message at the end names.
 const SKIPPED_HOSTS_NAMED: usize = 10;
 
+/// Says which hosts were stopped after they reached the open-port limit of
+/// `--max-open-ports-per-host`, and what they probably are. `--greppable`,
+/// `--host-port` and the formats for other programs leave no room for a
+/// message on stdout: there it goes to stderr. `total` is how many hosts were
+/// scanned.
+fn print_stopped_summary(opts: &Opts, total: usize, stopped: &[IpAddr]) {
+    let Some(limit) = opts.max_open_ports_per_host else {
+        return;
+    };
+    let Some(message) = stopped_message(total, stopped, limit) else {
+        let message = format!("Open-port limit: no host reached {limit} open ports.");
+        detail!(message, opts.greppable, opts.accessible);
+        return;
+    };
+    if opts.greppable {
+        eprintln!("warning: {message}");
+    } else {
+        warning!(message, false, opts.accessible);
+    }
+}
+
+/// The message about the hosts that were stopped at the open-port limit, or
+/// `None` when no host reached it.
+fn stopped_message(total: usize, stopped: &[IpAddr], limit: NonZeroUsize) -> Option<String> {
+    if stopped.is_empty() {
+        return None;
+    }
+    let named: Vec<String> = stopped.iter().map(ToString::to_string).collect();
+    let listed = if named.len() > SKIPPED_HOSTS_NAMED {
+        format!(
+            "{} and {} more",
+            named[..SKIPPED_HOSTS_NAMED].join(", "),
+            named.len() - SKIPPED_HOSTS_NAMED
+        )
+    } else {
+        named.join(", ")
+    };
+    let hosts = if total == 1 { "host" } else { "hosts" };
+    let was = if stopped.len() == 1 { "was" } else { "were" };
+    Some(format!(
+        "{} of {total} {hosts} {was} stopped after {limit} open ports, probably a firewall \
+         that answers on all ports: {listed}",
+        stopped.len()
+    ))
+}
+
 /// Reads the list of targets from stdin if the user asked for it with `-a -`,
 /// or named no targets and piped something into RustScan. Adds the target `-`
 /// in the second case.
@@ -694,6 +753,9 @@ fn build_scanner(
     )
     .with_host_group(host_group(opts, batch_size, scripts_during_scan))
     .with_open_port_output();
+    if let Some(count) = opts.max_open_ports_per_host {
+        scanner = scanner.with_max_open_ports_per_host(count);
+    }
     if opts.closed {
         scanner = scanner.with_closed_ports();
     }
@@ -1392,6 +1454,43 @@ mod tests {
         assert_eq!(port_words(&[80]), "port 80");
         assert_eq!(port_words(&[80, 443]), "ports 80 and 443");
         assert_eq!(port_words(&[80, 443, 8080]), "ports 80, 443 and 8080");
+    }
+
+    #[test]
+    fn the_hosts_that_were_stopped_at_the_open_port_limit_are_named() {
+        use super::stopped_message;
+        use std::num::NonZeroUsize;
+
+        let limit = NonZeroUsize::new(100).unwrap();
+        assert_eq!(stopped_message(3, &[], limit), None);
+
+        let one = hosts(1);
+        assert_eq!(
+            stopped_message(1, &one, limit).unwrap(),
+            "1 of 1 host was stopped after 100 open ports, probably a firewall that answers on \
+             all ports: 192.0.2.1"
+        );
+        assert_eq!(
+            stopped_message(3, &one, limit).unwrap(),
+            "1 of 3 hosts was stopped after 100 open ports, probably a firewall that answers on \
+             all ports: 192.0.2.1"
+        );
+        let two = hosts(2);
+        assert!(stopped_message(2, &two, limit)
+            .unwrap()
+            .starts_with("2 of 2 hosts were stopped after 100 open ports"));
+
+        // A long list is counted out, like the skipped hosts.
+        let many = hosts(12);
+        let message = stopped_message(20, &many, limit).unwrap();
+        assert!(
+            message.contains("12 of 20 hosts were stopped"),
+            "{}",
+            message
+        );
+        assert!(message.contains("192.0.2.10"), "{}", message);
+        assert!(message.contains("and 2 more"), "{}", message);
+        assert!(!message.contains("192.0.2.11"), "{}", message);
     }
 
     #[test]

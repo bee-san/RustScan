@@ -16,6 +16,8 @@ pub(crate) use errors::is_descriptor_exhaustion;
 use errors::{diagnostic_error, ScanErrors, TOO_MANY_FILES};
 
 mod adaptive;
+mod in_flight;
+use in_flight::InFlight;
 mod timing;
 use timing::Timing;
 
@@ -29,14 +31,14 @@ pub use syn::check_syn_scan;
 mod packet_ring;
 
 use colored::Colorize;
-use futures::future::FutureExt;
 use futures::stream::{FuturesUnordered, StreamExt};
 use itertools::iproduct;
 use std::collections::BTreeMap;
-use std::future::poll_fn;
+use std::future::{poll_fn, Future};
+use std::pin::Pin;
 use std::task::Poll;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr},
     num::{NonZeroU8, NonZeroUsize},
@@ -141,6 +143,7 @@ pub struct Scanner {
     interval: Duration,
     host_group: usize,
     stop_after: Option<NonZeroUsize>,
+    max_open_ports_per_host: Option<NonZeroUsize>,
     proxy: Option<Proxy>,
     syn: bool,
     adaptive: bool,
@@ -151,18 +154,77 @@ struct ScanResults<'c> {
     found_sockets: Vec<PortStatus>,
     open_ports: usize,
     stop_after: Option<NonZeroUsize>,
+    /// Only there with `Scanner::with_max_open_ports_per_host`.
+    host_limit: Option<HostLimit>,
     errors: ScanErrors,
     /// Only there if somebody wants to know when a host is done.
     hosts: Option<HostTracker<'c>>,
     on_event: Option<EventCallback<'c>>,
 }
 
+/// Open ports counted for each host, to stop a host at the limit the user
+/// asked for: a firewall that answers on every port looks like this.
+struct HostLimit {
+    limit: NonZeroUsize,
+    /// Open ports found so far, for the hosts that are still scanned.
+    open: HashMap<IpAddr, usize>,
+    /// The hosts that reached the limit and are not scanned any more.
+    stopped: HashSet<IpAddr>,
+}
+
+impl HostLimit {
+    fn new(limit: NonZeroUsize) -> Self {
+        Self {
+            limit,
+            open: HashMap::new(),
+            stopped: HashSet::new(),
+        }
+    }
+
+    fn is_stopped(&self, ip: IpAddr) -> bool {
+        self.stopped.contains(&ip)
+    }
+
+    /// Counts a port of `ip` that answered open. Returns how many open ports
+    /// the host has when it reaches the limit, which stops it.
+    fn record_open(&mut self, ip: IpAddr) -> Option<usize> {
+        let count = {
+            let count = self.open.entry(ip).or_insert(0);
+            *count += 1;
+            *count
+        };
+        if count < self.limit.get() {
+            return None;
+        }
+        self.open.remove(&ip);
+        self.stopped.insert(ip);
+        Some(count)
+    }
+}
+
+/// What the scan has to do after [`ScanResults::record`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Next {
+    /// Carry on: the port is just another result.
+    CarryOn,
+    /// The host reached the open-port limit: start no more of its ports and
+    /// drop the connections that are on their way to it.
+    StopHost(IpAddr),
+    /// `--stop-after` is reached: end the whole scan.
+    StopScan,
+}
+
 impl ScanResults<'_> {
-    fn new(stop_after: Option<NonZeroUsize>, errors: ScanErrors) -> Self {
+    fn new(
+        stop_after: Option<NonZeroUsize>,
+        max_open_ports_per_host: Option<NonZeroUsize>,
+        errors: ScanErrors,
+    ) -> Self {
         Self {
             found_sockets: Vec::new(),
             open_ports: 0,
             stop_after,
+            host_limit: max_open_ports_per_host.map(HostLimit::new),
             errors,
             hosts: None,
             on_event: None,
@@ -176,9 +238,22 @@ impl ScanResults<'_> {
         }
     }
 
-    /// Records the outcome of one socket. Returns whether the scan can stop
-    /// because it has found enough open ports.
-    fn record(&mut self, ip: IpAddr, result: io::Result<PortStatus>) -> bool {
+    /// Whether `ip` reached its open-port limit, so no more of its ports are
+    /// scanned and its results are ignored.
+    fn is_stopped(&self, ip: IpAddr) -> bool {
+        self.host_limit
+            .as_ref()
+            .is_some_and(|limit| limit.is_stopped(ip))
+    }
+
+    /// Records the outcome of one socket. Returns what the scan has to do
+    /// next: carry on, stop this host, or stop the whole scan.
+    fn record(&mut self, ip: IpAddr, result: io::Result<PortStatus>) -> Next {
+        // The ports of a host that was stopped are done, also the ones that
+        // were in flight: nothing is found on a host that lies.
+        if self.is_stopped(ip) {
+            return Next::CarryOn;
+        }
         if let Some(hosts) = &mut self.hosts {
             hosts.record(ip, &result);
         }
@@ -186,16 +261,38 @@ impl ScanResults<'_> {
             let status = result.as_ref().ok().copied();
             on_event(ScanEvent::Scanned { ip, status });
         }
+        let mut stopped_after = None;
         match result {
             Ok(status) => {
                 self.found_sockets.push(status);
-                self.open_ports += usize::from(matches!(status, PortStatus::Open(_)));
-                self.found_enough()
+                if matches!(status, PortStatus::Open(_)) {
+                    self.open_ports += 1;
+                    let limit = self.host_limit.as_mut();
+                    stopped_after = limit.and_then(|limit| limit.record_open(ip));
+                }
             }
             Err(error) => {
                 self.errors.record(error);
-                false
             }
+        }
+        if let Some(open_ports) = stopped_after {
+            if let Some(hosts) = &mut self.hosts {
+                hosts.stop_host(ip);
+            }
+            if let Some(on_event) = &mut self.on_event {
+                on_event(ScanEvent::HostStopped { ip, open_ports });
+            }
+            // `--stop-after` can be reached by the same port.
+            return if self.found_enough() {
+                Next::StopScan
+            } else {
+                Next::StopHost(ip)
+            };
+        }
+        if self.found_enough() {
+            Next::StopScan
+        } else {
+            Next::CarryOn
         }
     }
 
@@ -255,6 +352,11 @@ pub enum ScanEvent {
         ip: IpAddr,
         status: Option<PortStatus>,
     },
+    /// The host `ip` reached the open-port limit of
+    /// [`Scanner::with_max_open_ports_per_host`]. No more of its ports are
+    /// scanned, and `open_ports` of them were found. A host that answers on
+    /// every port gets here, probably because of a firewall.
+    HostStopped { ip: IpAddr, open_ports: usize },
 }
 
 type HostCallback<'c> = &'c mut (dyn FnMut(HostScan) + Send);
@@ -289,6 +391,7 @@ impl Scanner {
             interval: Duration::ZERO,
             host_group: 0,
             stop_after: None,
+            max_open_ports_per_host: None,
             proxy: None,
             syn: false,
             adaptive: false,
@@ -344,6 +447,20 @@ impl Scanner {
     #[must_use]
     pub fn with_stop_after(mut self, count: NonZeroUsize) -> Self {
         self.stop_after = Some(count);
+        self
+    }
+
+    /// Stops scanning a host once `count` of its ports were found open: no
+    /// more ports of that host are started, the connections on their way to
+    /// it are dropped, and the other hosts go on. The results of those
+    /// `count` ports are kept and no others for that host.
+    ///
+    /// A host that answers on every port, probably because of a firewall,
+    /// would otherwise be scanned to the end and fill the results. Closed
+    /// ports do not count.
+    #[must_use]
+    pub fn with_max_open_ports_per_host(mut self, count: NonZeroUsize) -> Self {
+        self.max_open_ports_per_host = Some(count);
         self
     }
 
@@ -482,7 +599,7 @@ impl Scanner {
     ) -> Vec<PortStatus> {
         let ports = self.ports();
         let errors = ScanErrors::new(log::log_enabled!(log::Level::Debug), self.ips.len() * 1000);
-        let mut results = ScanResults::new(self.stop_after, errors);
+        let mut results = ScanResults::new(self.stop_after, self.max_open_ports_per_host, errors);
         results.hosts = on_host_done.map(|callback| HostTracker::new(ports.len(), callback));
         results.on_event = on_event;
 
@@ -588,7 +705,10 @@ impl Scanner {
     /// ends, so their results come late, and if the poll outlasts the timeout
     /// their timers fire before their answers are seen.
     ///
-    /// Returns early once [`Self::with_stop_after`]'s count is reached.
+    /// Returns early once [`Self::with_stop_after`]'s count is reached, and
+    /// drops the connections to a host that reaches
+    /// [`Self::with_max_open_ports_per_host`]'s count, whose scans in flight
+    /// then answer `None`.
     async fn scan_sockets(
         &self,
         mut sockets: impl Iterator<Item = SocketAddr>,
@@ -602,24 +722,32 @@ impl Scanner {
             while work < WORK_PER_TURN {
                 let mut started = false;
                 if ftrs.len() < self.batch_size {
-                    if let Some(socket) = sockets.next() {
-                        // `map` keeps the future small, an `async` block would
-                        // hold the scan twice.
+                    // A host that reached its open-port limit is not scanned
+                    // any more.
+                    for socket in sockets.by_ref() {
+                        if results.is_stopped(socket.ip()) {
+                            continue;
+                        }
                         let ip = socket.ip();
                         let scan = self.scan_socket(socket, udp_payloads.clone());
-                        ftrs.push(scan.map(move |result| (ip, result)));
+                        ftrs.push(InFlight::new(ip, scan));
                         started = true;
                         work += 1;
+                        break;
                     }
                 }
 
                 // Poll once without waiting; this starts the new socket.
                 match poll_fn(|cx| Poll::Ready(ftrs.poll_next_unpin(cx))).await {
-                    Poll::Ready(Some((ip, result))) => {
-                        if results.record(ip, result) {
-                            return;
-                        }
+                    Poll::Ready(Some(outcome)) => {
                         work += 1;
+                        if let Some((ip, result)) = outcome {
+                            match results.record(ip, result) {
+                                Next::CarryOn => {}
+                                Next::StopHost(ip) => cancel_host(&mut ftrs, ip),
+                                Next::StopScan => return,
+                            }
+                        }
                     }
                     // Nothing in flight and nothing left to start.
                     Poll::Ready(None) => return,
@@ -635,9 +763,13 @@ impl Scanner {
                 // The batch is full (or complete) and every socket in it is
                 // waiting on the network.
                 match ftrs.next().await {
-                    Some((ip, result)) => {
-                        if results.record(ip, result) {
-                            return;
+                    Some(outcome) => {
+                        if let Some((ip, result)) = outcome {
+                            match results.record(ip, result) {
+                                Next::CarryOn => {}
+                                Next::StopHost(ip) => cancel_host(&mut ftrs, ip),
+                                Next::StopScan => return,
+                            }
                         }
                     }
                     None => return,
@@ -877,6 +1009,17 @@ impl Scanner {
     }
 }
 
+/// Drops the scans in flight to `ip`, for a host that reached its open-port
+/// limit. Each of them answers `None` on its next poll, and the connection it
+/// was opening goes with it.
+fn cancel_host<F: Future>(ftrs: &mut FuturesUnordered<InFlight<F>>, ip: IpAddr) {
+    for scan in Pin::new(ftrs).iter_pin_mut() {
+        if scan.ip() == ip {
+            scan.cancel();
+        }
+    }
+}
+
 /// Reports a connection that reached itself as refused.
 ///
 /// In a scan of this computer, the system can give a connection the scanned
@@ -1050,13 +1193,13 @@ mod tests {
     #[test]
     fn stop_after_counts_open_ports_only() {
         let socket = SocketAddr::from(([127, 0, 0, 1], 80));
-        let mut results = ScanResults::new(NonZeroUsize::new(2), ScanErrors::new(false, 0));
+        let mut results = ScanResults::new(NonZeroUsize::new(2), None, ScanErrors::new(false, 0));
         let mut record = |result| results.record(socket.ip(), result);
 
-        assert!(!record(Ok(PortStatus::Open(socket))));
-        assert!(!record(Ok(PortStatus::Closed(socket))));
-        assert!(!record(Err(timed_out())));
-        assert!(record(Ok(PortStatus::Open(socket))));
+        assert_eq!(record(Ok(PortStatus::Open(socket))), Next::CarryOn);
+        assert_eq!(record(Ok(PortStatus::Closed(socket))), Next::CarryOn);
+        assert_eq!(record(Err(timed_out())), Next::CarryOn);
+        assert_eq!(record(Ok(PortStatus::Open(socket))), Next::StopScan);
     }
 
     #[test]
@@ -1064,10 +1207,135 @@ mod tests {
         let socket = SocketAddr::from(([127, 0, 0, 1], 80));
 
         assert_eq!(test_scanner().stop_after, None);
-        let mut results = ScanResults::new(None, ScanErrors::new(false, 0));
+        assert_eq!(test_scanner().max_open_ports_per_host, None);
+        let mut results = ScanResults::new(None, None, ScanErrors::new(false, 0));
         for _ in 0..10 {
-            assert!(!results.record(socket.ip(), Ok(PortStatus::Open(socket))));
+            assert_eq!(
+                results.record(socket.ip(), Ok(PortStatus::Open(socket))),
+                Next::CarryOn
+            );
         }
+    }
+
+    #[test]
+    fn a_host_is_stopped_when_it_reaches_the_open_port_limit() {
+        let limit = NonZeroUsize::new(3);
+        let stopped: IpAddr = "192.0.2.1".parse().unwrap();
+        let other: IpAddr = "192.0.2.2".parse().unwrap();
+        let open = |ip, port| Ok(PortStatus::Open(SocketAddr::new(ip, port)));
+        let closed = |ip, port| Ok(PortStatus::Closed(SocketAddr::new(ip, port)));
+        let mut results = ScanResults::new(None, limit, ScanErrors::new(false, 0));
+
+        // Neither closed ports nor ports that gave no answer count.
+        assert_eq!(results.record(stopped, open(stopped, 1)), Next::CarryOn);
+        assert_eq!(results.record(stopped, closed(stopped, 2)), Next::CarryOn);
+        assert_eq!(results.record(stopped, Err(timed_out())), Next::CarryOn);
+        assert_eq!(results.record(stopped, open(stopped, 3)), Next::CarryOn);
+        assert_eq!(
+            results.record(stopped, open(stopped, 4)),
+            Next::StopHost(stopped)
+        );
+        assert!(results.is_stopped(stopped));
+        assert!(!results.is_stopped(other));
+
+        // The ports of the stopped host that arrive late are dropped: they
+        // neither count nor up the other host's count.
+        assert_eq!(results.record(stopped, open(stopped, 5)), Next::CarryOn);
+        assert_eq!(results.record(stopped, closed(stopped, 6)), Next::CarryOn);
+        // The other host goes on, with its own count.
+        for port in 1..=2 {
+            assert_eq!(results.record(other, open(other, port)), Next::CarryOn);
+        }
+        assert_eq!(results.record(other, open(other, 3)), Next::StopHost(other));
+
+        let found = results.finish();
+        let open_ports: Vec<_> = found
+            .iter()
+            .filter(|status| matches!(status, PortStatus::Open(socket) if socket.ip() == stopped))
+            .map(|status| match status {
+                PortStatus::Open(socket) => socket.port(),
+                PortStatus::Closed(_) => unreachable!(),
+            })
+            .collect();
+        assert_eq!(open_ports, [1, 3, 4]);
+        // The closed port of the stopped host stays: it was a real answer.
+        assert!(found.contains(&PortStatus::Closed(SocketAddr::new(stopped, 2))));
+        assert_eq!(found.len(), 7);
+    }
+
+    #[test]
+    fn the_limit_stops_only_that_host_in_the_events() {
+        let limit = NonZeroUsize::new(2);
+        let stopped: IpAddr = "192.0.2.1".parse().unwrap();
+        let other: IpAddr = "192.0.2.2".parse().unwrap();
+        let events = std::sync::Mutex::new(Vec::new());
+        let mut on_event = |event| events.lock().unwrap().push(event);
+        let mut results = ScanResults::new(None, limit, ScanErrors::new(false, 0));
+        results.on_event = Some(&mut on_event);
+        results.start(3);
+
+        for port in 1..=3 {
+            results.record(
+                stopped,
+                Ok(PortStatus::Open(SocketAddr::new(stopped, port))),
+            );
+        }
+        results.record(other, Ok(PortStatus::Open(SocketAddr::new(other, 1))));
+
+        assert_eq!(
+            *events.lock().unwrap(),
+            [
+                ScanEvent::Started { ports_per_host: 3 },
+                ScanEvent::Scanned {
+                    ip: stopped,
+                    status: Some(PortStatus::Open(SocketAddr::new(stopped, 1))),
+                },
+                ScanEvent::Scanned {
+                    ip: stopped,
+                    status: Some(PortStatus::Open(SocketAddr::new(stopped, 2))),
+                },
+                ScanEvent::HostStopped {
+                    ip: stopped,
+                    open_ports: 2,
+                },
+                // The port that came late is not an event at all.
+                ScanEvent::Scanned {
+                    ip: other,
+                    status: Some(PortStatus::Open(SocketAddr::new(other, 1))),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn stop_after_ends_the_scan_when_the_limit_stops_the_host_too() {
+        // Two open ports on the host with a limit of 2: both ends coincide.
+        let limit = NonZeroUsize::new(2);
+        let ip: IpAddr = "192.0.2.1".parse().unwrap();
+        let mut results = ScanResults::new(NonZeroUsize::new(2), limit, ScanErrors::new(false, 0));
+
+        assert_eq!(
+            results.record(ip, Ok(PortStatus::Open(SocketAddr::new(ip, 1)))),
+            Next::CarryOn
+        );
+        // `--stop-after` wins: the whole scan ends rather than just this host.
+        assert_eq!(
+            results.record(ip, Ok(PortStatus::Open(SocketAddr::new(ip, 2)))),
+            Next::StopScan
+        );
+        assert!(results.is_stopped(ip));
+    }
+
+    #[test]
+    fn the_limit_stops_a_host_at_once_with_a_limit_of_one() {
+        let limit = NonZeroUsize::new(1);
+        let ip: IpAddr = "192.0.2.1".parse().unwrap();
+        let mut results = ScanResults::new(None, limit, ScanErrors::new(false, 0));
+
+        assert_eq!(
+            results.record(ip, Ok(PortStatus::Open(SocketAddr::new(ip, 80)))),
+            Next::StopHost(ip)
+        );
     }
 
     #[test]
@@ -1076,7 +1344,7 @@ mod tests {
         let ip = socket.ip();
         let events = std::sync::Mutex::new(Vec::new());
         let mut on_event = |event| events.lock().unwrap().push(event);
-        let mut results = ScanResults::new(None, ScanErrors::new(false, 0));
+        let mut results = ScanResults::new(None, None, ScanErrors::new(false, 0));
         results.on_event = Some(&mut on_event);
 
         results.start(2);

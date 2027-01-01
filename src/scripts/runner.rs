@@ -196,6 +196,11 @@ fn commands_on<'s>(
     host: &Host,
 ) -> Vec<(&'s ScriptFile, anyhow::Result<ScriptCommand>)> {
     let mut runs = Vec::new();
+    // A host that was stopped at the open-port limit has ports a firewall
+    // probably made up: no script runs on it.
+    if host.stopped {
+        return runs;
+    }
     for script in scripts {
         match commands_for(script, host) {
             Ok(commands) => runs.extend(commands.into_iter().map(|command| (script, Ok(command)))),
@@ -207,7 +212,13 @@ fn commands_on<'s>(
 
 fn run_on_host(scripts: &[ScriptFile], host: &Host, options: &RunnerOptions) {
     let runs = commands_on(scripts, host);
-    let nuclei = || options.nuclei.as_ref().map(|nuclei| nuclei.run(host));
+    let nuclei = || {
+        options
+            .nuclei
+            .as_ref()
+            .filter(|_| !host.stopped)
+            .map(|nuclei| nuclei.run(host))
+    };
 
     if options.output == ScriptsOutput::Json {
         let mut scripts: Vec<_> = runs
@@ -225,6 +236,18 @@ fn run_on_host(scripts: &[ScriptFile], host: &Host, options: &RunnerOptions) {
         let json = serde_json::to_string(&HostReport { host, scripts })
             .expect("reports have only text keys");
         println_safe(format_args!("{json}"));
+        return;
+    }
+
+    if host.stopped {
+        detail!(
+            format!(
+                "No scripts run on {}: the scan stopped there after too many open ports.",
+                host.ip
+            ),
+            false,
+            options.accessible
+        );
         return;
     }
 
@@ -377,6 +400,7 @@ mod tests {
             hostname: Some("example.com".to_owned()),
             open_ports: vec![80, 443],
             closed_ports: None,
+            stopped: false,
         };
         let result = ScriptResult {
             script: "a.py".to_owned(),
@@ -418,6 +442,7 @@ mod tests {
             hostname: None,
             open_ports: vec![80],
             closed_ports: None,
+            stopped: false,
         };
         let stop = AtomicBool::new(false);
         let mut results = Vec::new();

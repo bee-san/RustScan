@@ -6,6 +6,7 @@
 use std::collections::HashSet;
 use std::convert::TryFrom;
 use std::net::{IpAddr, SocketAddr};
+use std::num::NonZeroUsize;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
@@ -38,6 +39,8 @@ pub const MAX_TRIES: u8 = 10;
 pub const MAX_HOSTS: usize = 256;
 /// Most ports a scan may cover: the whole port space.
 pub const MAX_PORTS: usize = 65_535;
+/// Largest `max_open_ports_per_host`.
+pub const MAX_OPEN_PORTS_PER_HOST: usize = 65_535;
 /// Default `scan_timeout_secs`.
 pub const DEFAULT_SCAN_TIMEOUT_SECS: u64 = 30;
 /// Largest `scan_timeout_secs`.
@@ -170,6 +173,13 @@ pub struct ScanParams {
     /// More address ranges for `cdn_http_only`, as lines of `<cidr> <name>`, the format of
     /// the file `--cdn-ranges` takes. The built-in ranges are used as well.
     pub cdn_ranges: Option<String>,
+    /// Stop scanning a host after this many of its ports were found open, like
+    /// `--max-open-ports-per-host`: no more of its ports are scanned and the connections on
+    /// their way to it are dropped. A host that answers on every port, probably a firewall,
+    /// gets here. Off by default. The hosts that were stopped are listed in `stopped_hosts`,
+    /// and no scripts run on them.
+    #[schemars(range(min = 1, max = MAX_OPEN_PORTS_PER_HOST))]
+    pub max_open_ports_per_host: Option<usize>,
 }
 
 impl ScanParams {
@@ -268,6 +278,15 @@ impl ScanParams {
         }
         let cdn_ranges = self.cdn_ranges.unwrap_or_default();
 
+        let max_open_ports_per_host = self.max_open_ports_per_host;
+        if let Some(count) = max_open_ports_per_host {
+            if !(1..=MAX_OPEN_PORTS_PER_HOST).contains(&count) {
+                return Err(format!(
+                    "`max_open_ports_per_host` must be between 1 and {MAX_OPEN_PORTS_PER_HOST}, got {count}"
+                ));
+            }
+        }
+
         Ok(ScanRequest {
             hosts,
             ports,
@@ -287,6 +306,7 @@ impl ScanParams {
             discovery_ports,
             cdn_http_only,
             cdn_ranges,
+            max_open_ports_per_host,
         })
     }
 }
@@ -312,6 +332,7 @@ pub struct ScanRequest {
     pub discovery_ports: Vec<u16>,
     pub cdn_http_only: bool,
     pub cdn_ranges: String,
+    pub max_open_ports_per_host: Option<usize>,
 }
 
 impl ScanRequest {
@@ -359,6 +380,8 @@ pub struct ScanOptions {
     pub cdn_http_only: bool,
     /// The extra address ranges that `cdn_http_only` used, as they were given.
     pub cdn_ranges: String,
+    /// The open-port limit per host, if one was given.
+    pub max_open_ports_per_host: Option<usize>,
 }
 
 /// What one run of a script did.
@@ -419,6 +442,16 @@ pub struct CdnHost {
     pub cdn: String,
 }
 
+/// A host that was stopped after reaching the open-port limit: it probably
+/// has a firewall that answers on every port, so its `open_ports` stop at
+/// the limit. No scripts run on it.
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct StoppedHost {
+    pub ip: String,
+    /// How many open ports were found when the scan of this host stopped.
+    pub open_ports: usize,
+}
+
 /// What the `scan` tool returns.
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct ScanReport {
@@ -437,6 +470,10 @@ pub struct ScanReport {
     /// ports 80 and 443 (of the ports you named) were scanned on them. Empty
     /// when `cdn_http_only` is false.
     pub cdn_limited_hosts: Vec<CdnHost>,
+    /// The addresses that were stopped after reaching `max_open_ports_per_host`
+    /// open ports: no more of their ports were scanned, and no scripts run on
+    /// them. Empty when `max_open_ports_per_host` is not set.
+    pub stopped_hosts: Vec<StoppedHost>,
     /// How many ports were tried on each address that is not in
     /// `cdn_limited_hosts`.
     pub ports_per_host: usize,
@@ -565,7 +602,7 @@ pub fn run_scan(request: &ScanRequest) -> Result<ScanReport, String> {
     };
 
     let scanner = |ips: &[IpAddr], strategy: PortStrategy| {
-        Scanner::new(
+        let mut scanner = Scanner::new(
             ips,
             batch_size,
             timeout,
@@ -578,7 +615,13 @@ pub fn run_scan(request: &ScanRequest) -> Result<ScanReport, String> {
         )
         // One host at a time, so that the hosts that finish before the time
         // limit are in the answer even when the scan runs out of time.
-        .with_host_group(1)
+        .with_host_group(1);
+        if let Some(count) = request.max_open_ports_per_host {
+            scanner = scanner.with_max_open_ports_per_host(
+                NonZeroUsize::new(count).expect("checked to be at least 1"),
+            );
+        }
+        scanner
     };
     let mut scanners = vec![scanner(&normal_ips, request.port_strategy())];
     if !cdn_ips.is_empty() && !narrow.is_empty() {
@@ -609,10 +652,18 @@ pub fn run_scan(request: &ScanRequest) -> Result<ScanReport, String> {
     done.sort_unstable_by_key(|host| host.ip);
 
     let mut hosts = Vec::new();
+    let mut stopped_hosts = Vec::new();
     for host in done {
+        if host.stopped {
+            stopped_hosts.push(StoppedHost {
+                ip: host.ip.to_string(),
+                open_ports: host.open_ports.len(),
+            });
+        }
         let hostname = targets.hostnames.get(&host.ip).cloned();
         let scripts = match &selected {
-            Some(selected) if !host.open_ports.is_empty() => run_host_scripts(
+            // A stopped host has ports a firewall probably made up.
+            Some(selected) if !host.open_ports.is_empty() && !host.stopped => run_host_scripts(
                 selected,
                 &host,
                 hostname.clone(),
@@ -627,6 +678,7 @@ pub fn run_scan(request: &ScanRequest) -> Result<ScanReport, String> {
             scripts,
         });
     }
+    stopped_hosts.sort_by_key(|host| host.ip.parse::<IpAddr>().ok());
     // Open ports that host discovery probes found belong in the results too,
     // when they are among the ports that are scanned.
     for socket in &probed_open {
@@ -670,6 +722,7 @@ pub fn run_scan(request: &ScanRequest) -> Result<ScanReport, String> {
             discovery_ports: request.discovery_ports.clone(),
             cdn_http_only: request.cdn_http_only,
             cdn_ranges: request.cdn_ranges.clone(),
+            max_open_ports_per_host: request.max_open_ports_per_host,
         },
         addresses: scan_ips.iter().map(ToString::to_string).collect(),
         skipped_hosts,
@@ -680,6 +733,7 @@ pub fn run_scan(request: &ScanRequest) -> Result<ScanReport, String> {
                 cdn: host.cdn.clone(),
             })
             .collect(),
+        stopped_hosts,
         ports_per_host: request.port_count,
         warnings,
         timed_out,
@@ -721,6 +775,7 @@ fn run_host_scripts(
         hostname,
         open_ports: host.open_ports.clone(),
         closed_ports: None,
+        stopped: host.stopped,
     };
     let stop = AtomicBool::new(false);
     let mut runs = Vec::new();
@@ -1020,12 +1075,17 @@ mod tests {
                 discovery_ports: rustscan::discovery::DEFAULT_PORTS.to_vec(),
                 cdn_http_only: false,
                 cdn_ranges: String::new(),
+                max_open_ports_per_host: None,
             },
             addresses: vec!["127.0.0.1".to_owned()],
             skipped_hosts: Vec::new(),
             cdn_limited_hosts: vec![CdnHost {
                 ip: "192.0.2.7".to_owned(),
                 cdn: "cloudflare".to_owned(),
+            }],
+            stopped_hosts: vec![StoppedHost {
+                ip: "192.0.2.9".to_owned(),
+                open_ports: 100,
             }],
             ports_per_host: 1,
             warnings: Vec::new(),
@@ -1048,6 +1108,10 @@ mod tests {
         assert_eq!(
             value["cdn_limited_hosts"],
             json!([{ "ip": "192.0.2.7", "cdn": "cloudflare" }])
+        );
+        assert_eq!(
+            value["stopped_hosts"],
+            json!([{ "ip": "192.0.2.9", "open_ports": 100 }])
         );
         assert_eq!(value["timed_out"], false);
     }
