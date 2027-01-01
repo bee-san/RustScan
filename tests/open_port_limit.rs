@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::convert::TryFrom;
 use std::fs;
-use std::net::{Ipv4Addr, TcpListener};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener};
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 
@@ -86,6 +86,47 @@ fn list(ports: &[u16]) -> String {
         .map(|port| port.to_string())
         .collect::<Vec<_>>()
         .join(",")
+}
+
+/// A loopback address other than 127.0.0.1 that this machine answers on:
+/// 127.0.0.2 where the whole of 127.0.0.0/8 is loopback (Linux), ::1
+/// elsewhere. `None` on a machine that has neither.
+fn second_host() -> Option<String> {
+    if TcpListener::bind((Ipv4Addr::new(127, 0, 0, 2), 0)).is_ok() {
+        return Some("127.0.0.2".to_owned());
+    }
+    if TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).is_ok() {
+        return Some("::1".to_owned());
+    }
+    None
+}
+
+/// Opens a port on `addr`, which must be an address `second_host` returned.
+fn bind_on(addr: &str, port: u16) -> TcpListener {
+    let ip: IpAddr = addr.parse().unwrap();
+    TcpListener::bind(SocketAddr::new(ip, port)).unwrap()
+}
+
+/// Five free loopback ports in a row, held open: the listeners and the ports
+/// in order.
+fn five_free_ports() -> (Vec<TcpListener>, Vec<u16>) {
+    for base in (20_000..60_000).step_by(97) {
+        let mut listeners = Vec::new();
+        for port in base..base + 5 {
+            match TcpListener::bind((Ipv4Addr::LOCALHOST, port)) {
+                Ok(listener) => listeners.push(listener),
+                Err(_) => break,
+            }
+        }
+        if listeners.len() == 5 {
+            let ports = listeners
+                .iter()
+                .map(|listener| listener.local_addr().unwrap().port())
+                .collect();
+            return (listeners, ports);
+        }
+    }
+    panic!("no five free ports in a row on loopback");
 }
 
 /// A configuration file, removed at the end of the test.
@@ -284,19 +325,21 @@ fn the_stopped_host_is_marked_in_csv_and_xml() {
 
 #[test]
 fn other_hosts_are_scanned_to_the_end() {
-    // 127.0.0.1 answers on all twelve ports; 127.0.0.2 on three of them.
+    let Some(other) = second_host() else {
+        return;
+    };
+    // 127.0.0.1 answers on all twelve ports; the other host on three of them.
     let (_first, ports) = listen(Ipv4Addr::LOCALHOST, 12);
-    let other_ip = Ipv4Addr::new(127, 0, 0, 2);
-    let other_listeners: Vec<TcpListener> = ports[..3]
-        .iter()
-        .map(|port| TcpListener::bind((other_ip, *port)).unwrap())
-        .collect();
     let other_ports: BTreeSet<u16> = ports[..3].iter().copied().collect();
-    let _ = other_listeners;
+    let _other: Vec<TcpListener> = ports[..3]
+        .iter()
+        .map(|port| bind_on(&other, *port))
+        .collect();
     let ports = list(&ports);
+    let addresses = format!("127.0.0.1,{other}");
     let base = [
         "-a",
-        "127.0.0.1,127.0.0.2",
+        addresses.as_str(),
         "-p",
         &ports,
         "--scripts",
@@ -320,7 +363,7 @@ fn other_hosts_are_scanned_to_the_end() {
             text(&output.stdout)
         );
         // The normal host has every one of its three ports.
-        let found: BTreeSet<u16> = open_ports_of(&rows, "127.0.0.2").into_iter().collect();
+        let found: BTreeSet<u16> = open_ports_of(&rows, &other).into_iter().collect();
         assert_eq!(found, other_ports, "{}", text(&output.stdout));
         // Only 127.0.0.1 has a record, as only it was stopped.
         let records = host_rows(&rows);
@@ -341,24 +384,26 @@ fn closed_ports_do_not_count_towards_the_limit() {
     if cfg!(windows) {
         return;
     }
-    // Five ports answer, and five others are closed: taken and let go again.
-    let (_listeners, mut open) = listen(Ipv4Addr::LOCALHOST, 5);
+    // Five ports in a row. The 2nd, 4th and 5th answer; the 1st and 3rd are
+    // closed: taken and let go again. Ports are scanned in port order.
+    let (listeners, ports) = five_free_ports();
+    let mut open_listeners = Vec::new();
     let mut closed = Vec::new();
-    for _ in 0..5 {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        closed.push(listener.local_addr().unwrap().port());
-        drop(listener);
+    for (index, listener) in listeners.into_iter().enumerate() {
+        if [1, 3, 4].contains(&index) {
+            open_listeners.push(listener);
+        } else {
+            closed.push(ports[index]);
+            drop(listener);
+        }
     }
-    let mut all: Vec<u16> = open.iter().chain(closed.iter()).copied().collect();
-    all.sort_unstable();
-    let ports = list(&all);
-    open.sort_unstable();
+    let open: Vec<u16> = vec![ports[1], ports[3], ports[4]];
 
     let output = run(&[
         "-a",
         "127.0.0.1",
         "-p",
-        &ports,
+        &list(&ports),
         "--scripts",
         "none",
         "--closed",
@@ -370,30 +415,18 @@ fn closed_ports_do_not_count_towards_the_limit() {
     assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
     let rows = json_rows(&output.stdout);
 
-    // Ports are scanned in port order: the scan stops at the third open port,
-    // so the closed ports above it are never scanned.
-    let third = open[2];
-    let mut expected_closed: Vec<u16> = closed
-        .iter()
-        .copied()
-        .filter(|port| *port < third)
-        .collect();
-    expected_closed.sort_unstable();
-    let reported_closed: Vec<u16> = port_rows(&rows)
+    // The two closed ports are reported, and neither counted towards the
+    // limit: the host stops at its third open port, the last one.
+    let mut reported_closed: Vec<u16> = port_rows(&rows)
         .into_iter()
         .filter(|row| row["state"] == "closed")
         .map(|row| u16::try_from(row["port"].as_u64().unwrap()).unwrap())
         .collect();
-    assert!(
-        rows.iter().any(|row| row["state"] == "closed"),
-        "{}",
-        text(&output.stdout)
-    );
-    assert_eq!(reported_closed, expected_closed, "{}", text(&output.stdout));
-
+    reported_closed.sort_unstable();
+    assert_eq!(reported_closed, closed, "{}", text(&output.stdout));
     assert_eq!(
-        open_ports_of(&rows, "127.0.0.1").len(),
-        3,
+        open_ports_of(&rows, "127.0.0.1"),
+        open,
         "{}",
         text(&output.stdout)
     );
@@ -401,6 +434,7 @@ fn closed_ports_do_not_count_towards_the_limit() {
     assert_eq!(records.len(), 1, "{:?}", records);
     assert_eq!(records[0]["state"], "stopped");
     assert_eq!(records[0]["stopped_after"], 3);
+    drop(open_listeners);
 }
 
 #[test]
@@ -440,14 +474,17 @@ fn stop_after_ends_the_whole_scan_first() {
 
     // The other way round: a second host answers on the same ports. Each host
     // stops at its own limit and the scan goes on to the other one.
-    let other_ip = Ipv4Addr::new(127, 0, 0, 2);
+    let Some(other) = second_host() else {
+        return;
+    };
     let _other: Vec<TcpListener> = ports
         .split(',')
-        .map(|port| TcpListener::bind((other_ip, port.parse::<u16>().unwrap())).unwrap())
+        .map(|port| bind_on(&other, port.parse::<u16>().unwrap()))
         .collect();
+    let addresses = format!("127.0.0.1,{other}");
     let output = run(&[
         "-a",
-        "127.0.0.1,127.0.0.2",
+        addresses.as_str(),
         "-p",
         &ports,
         "--scripts",
@@ -468,7 +505,7 @@ fn stop_after_ends_the_whole_scan_first() {
         text(&output.stdout)
     );
     assert_eq!(
-        open_ports_of(&rows, "127.0.0.2").len(),
+        open_ports_of(&rows, &other).len(),
         3,
         "{}",
         text(&output.stdout)
@@ -485,7 +522,7 @@ fn stop_after_ends_the_whole_scan_first() {
     // scan ends at that count and neither host reaches its limit.
     let output = run(&[
         "-a",
-        "127.0.0.1,127.0.0.2",
+        addresses.as_str(),
         "-p",
         &ports,
         "--scripts",
@@ -499,7 +536,7 @@ fn stop_after_ends_the_whole_scan_first() {
     ]);
     assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
     let rows = json_rows(&output.stdout);
-    let found = open_ports_of(&rows, "127.0.0.1").len() + open_ports_of(&rows, "127.0.0.2").len();
+    let found = open_ports_of(&rows, "127.0.0.1").len() + open_ports_of(&rows, &other).len();
     assert_eq!(found, 3, "{}", text(&output.stdout));
     assert!(host_rows(&rows).is_empty(), "{:?}", host_rows(&rows));
 }
