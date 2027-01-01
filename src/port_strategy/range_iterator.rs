@@ -2,23 +2,19 @@ use gcd::Gcd;
 use rand::RngExt;
 use std::convert::TryInto;
 
-/// Yields ports produced from a collection of (possibly overlapping)
-/// inclusive `u16` ranges in two modes:
+/// Yields ports in a random order from a collection of (possibly overlapping)
+/// inclusive `u16` ranges.
 ///
-/// **Randomized** — created by `RangeIterator::new_random`:
-///    - The algorithm generates a permutation of indices `0..N-1` using the
-///      additive congruential step `x_{i+1} = (x_i + step) % N`.
+/// The algorithm generates a permutation of indices `0..N-1` using the
+/// additive congruential step `x_{i+1} = (x_i + step) % N`:
 ///    - `step` is chosen so `gcd(step, N) == 1` to ensure the sequence is a
 ///      full-length cycle (visits each index exactly once).
 ///    - `x_0` (the seed stored as `normalized_first_pick`) is chosen uniformly
 ///      in `0..N`.
 ///
-///      For more information: <https://en.wikipedia.org/wiki/Linear_congruential_generator>
+/// For more information: <https://en.wikipedia.org/wiki/Linear_congruential_generator>
 ///
-/// **Serial** — `RangeIterator::new_serial`:
-///     Iterates the input ranges in the **original input order** and yields
-///     each port the first time it is encountered. Duplicate ports (from
-///     overlapping ranges) are skipped using a 65_536-entry "seen" table.
+/// Serial order is [`PortRanges::ports`](crate::input::PortRanges::ports).
 pub struct RangeIterator {
     active: bool,
     total: u32,
@@ -27,9 +23,6 @@ pub struct RangeIterator {
     step: u32,
     ranges: Vec<(u32, u32)>,
     prefix: Vec<u32>,
-    serial_itr: Option<Box<dyn Iterator<Item = u16>>>,
-    /// `seen[port]` is true once `port` has been yielded (serial mode only).
-    serial_seen: Option<Vec<bool>>,
 }
 
 impl RangeIterator {
@@ -94,36 +87,6 @@ impl RangeIterator {
             step,
             ranges: merged,
             prefix,
-            serial_itr: None,
-            serial_seen: None,
-        }
-    }
-
-    /// Construct a serial iterator that yields ports in original input order,
-    /// skipping duplicates. The deduplication is done on the fly with a seen-table.
-    ///
-    /// Preconditions:
-    /// - `input` must contain at least one `(u16,u16)` and each pair must satisfy `start <= end`.
-    pub fn new_serial(input: &[(u16, u16)]) -> Self {
-        // Build a serial iterator that yields ports in *input order* (start..=end).
-        // We keep the merged ranges/prefix empty here (they are not needed for serial mode).
-        let input = input.to_vec();
-        let serial_itr = input.into_iter().flat_map(|(start, end)| start..=end);
-
-        let serial_itr_boxed: Box<dyn Iterator<Item = u16>> = Box::new(serial_itr);
-        // One entry per possible port (0..=65535).
-        let seen = vec![false; usize::from(u16::MAX) + 1];
-
-        Self {
-            active: true,
-            total: 0,
-            normalized_first_pick: 0,
-            normalized_pick: 0,
-            step: 0,
-            ranges: Vec::new(),
-            prefix: Vec::new(),
-            serial_itr: Some(serial_itr_boxed),
-            serial_seen: Some(seen),
         }
     }
 }
@@ -146,23 +109,6 @@ impl Iterator for RangeIterator {
             return None;
         }
 
-        // SERIAL iterator fast-path: preserve original input order but skip duplicates.
-        if let (Some(it), Some(seen)) = (self.serial_itr.as_mut(), self.serial_seen.as_mut()) {
-            for p in it.by_ref() {
-                // Yield each port only the first time it is seen.
-                if !std::mem::replace(&mut seen[usize::from(p)], true) {
-                    return Some(p);
-                }
-                // otherwise skip duplicate and continue
-            }
-            // serial iterator exhausted: drop it and mark inactive
-            self.serial_itr = None;
-            self.serial_seen = None;
-            self.active = false;
-            return None;
-        }
-
-        // RANDOMIZED (LCG) path
         let cur = self.normalized_pick;
         let next = (cur + self.step) % self.total;
 
@@ -234,14 +180,6 @@ mod tests {
         v
     }
 
-    // Helper: collect, sort and return ports produced by serial RangeIterator
-    fn generate_sorted_from_ranges_serial(input: &[(u16, u16)]) -> Vec<u16> {
-        let mut it = RangeIterator::new_serial(input);
-        let mut v: Vec<u16> = it.by_ref().collect();
-        v.sort_unstable();
-        v
-    }
-
     // Build expected sorted unique ports from input ranges (inclusive)
     fn expected_ports_from_ranges(input: &[(u16, u16)]) -> Vec<u16> {
         let mut s = HashSet::new();
@@ -285,40 +223,6 @@ mod tests {
         // multiple disjoint ranges - check dedupe & coverage
         let input = &[(50u16, 100u16), (1000u16, 2000u16), (30000u16, 30010u16)];
         let result = generate_sorted_from_ranges_random(input);
-        let set_len = result.iter().copied().collect::<HashSet<u16>>().len();
-        assert_eq!(set_len, result.len());
-        let expected = expected_ports_from_ranges(input);
-        assert_eq!(expected, result);
-    }
-
-    #[test]
-    fn serial_range_iterator_test() {
-        // serial should preserve input-order semantics but here we only assert
-        // coverage (no duplicates) by sorting results and comparing expected set.
-
-        // small disjoint ranges
-        let input = &[(1u16, 10u16), (20u16, 30u16), (100u16, 110u16)];
-        let result = generate_sorted_from_ranges_serial(input);
-        let expected = expected_ports_from_ranges(input);
-        assert_eq!(expected, result);
-
-        // overlapping and adjacent
-        let input = &[(10u16, 20u16), (15u16, 25u16), (26u16, 30u16)];
-        let result = generate_sorted_from_ranges_serial(input);
-        let expected = expected_ports_from_ranges(input);
-        assert_eq!(expected, result);
-
-        // multiple disjoint ranges
-        let input = &[(50u16, 100u16), (1000u16, 2000u16), (30000u16, 30010u16)];
-        let result = generate_sorted_from_ranges_serial(input);
-        let set_len = result.iter().copied().collect::<HashSet<u16>>().len();
-        assert_eq!(set_len, result.len());
-        let expected = expected_ports_from_ranges(input);
-        assert_eq!(expected, result);
-
-        // all possible inputs
-        let input = &[(u16::MIN, u16::MAX)];
-        let result = generate_sorted_from_ranges_serial(input);
         let set_len = result.iter().copied().collect::<HashSet<u16>>().len();
         assert_eq!(set_len, result.len());
         let expected = expected_ports_from_ranges(input);

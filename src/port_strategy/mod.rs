@@ -70,7 +70,7 @@ pub struct SerialRange {
 
 impl RangeOrder for SerialRange {
     fn generate(&self) -> Vec<u16> {
-        RangeIterator::new_serial(&self.range).collect()
+        PortRanges(self.range.clone()).ports()
     }
 }
 
@@ -140,6 +140,14 @@ mod tests {
         let strategy = PortStrategy::pick(&None, Some(vec![80, 443]), ScanOrder::Serial);
         let result = strategy.order();
         assert_eq!(vec![80, 443], result);
+    }
+
+    #[test]
+    fn serial_strategy_keeps_the_order_given_and_leaves_duplicates_out() {
+        let ranges = PortRanges(vec![(10, 12), (20, 21), (11, 13), (20, 20)]);
+        let strategy = PortStrategy::pick(&Some(ranges), None, ScanOrder::Serial);
+
+        assert_eq!(strategy.order(), [10, 11, 12, 20, 21, 13]);
     }
 
     #[test]
