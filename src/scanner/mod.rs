@@ -877,7 +877,7 @@ impl Scanner {
 /// In a scan of this computer, the system can give a connection the scanned
 /// port as its own port, which it only does if nothing listens there. The
 /// connection then reaches itself and looks like an open port.
-fn refuse_own_connection(stream: TcpStream) -> io::Result<TcpStream> {
+pub(crate) fn refuse_own_connection(stream: TcpStream) -> io::Result<TcpStream> {
     match (stream.local_addr(), stream.peer_addr()) {
         (Ok(own), Ok(peer)) if own == peer => Err(io::ErrorKind::ConnectionRefused.into()),
         // An error here means that the other side has closed the connection.
@@ -890,7 +890,7 @@ fn refuse_own_connection(stream: TcpStream) -> io::Result<TcpStream> {
 ///
 /// Tokio only offers an asynchronous write-side shutdown, so take the socket
 /// back from the reactor and shut it down synchronously instead.
-fn shutdown_both(stream: TcpStream) -> io::Result<()> {
+pub(crate) fn shutdown_both(stream: TcpStream) -> io::Result<()> {
     stream.into_std()?.shutdown(Shutdown::Both)
 }
 

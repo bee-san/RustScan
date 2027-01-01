@@ -25,7 +25,7 @@ mod icmp {
 
 use std::fmt;
 use std::io;
-use std::net::{IpAddr, Shutdown, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 #[cfg(unix)]
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::time::Duration;
@@ -34,7 +34,7 @@ use futures::stream::{self, StreamExt};
 use tokio::net::TcpStream;
 use tokio::time::timeout as wait;
 
-use crate::scanner::is_descriptor_exhaustion;
+use crate::scanner::{is_descriptor_exhaustion, refuse_own_connection, shutdown_both};
 
 /// The ports that probes connect to when the user names none: the most common
 /// ones, so that the first probe round proves most hosts that run a service.
@@ -253,20 +253,18 @@ async fn probe_tcp(socket: SocketAddr, timeout: Duration) -> io::Result<Probe> {
         // Nothing came back before the timeout. The host may be down, or a
         // firewall may drop our packets.
         Err(_elapsed) => Ok(Probe::NoAnswer),
-        Ok(Ok(stream)) => {
-            if reaches_itself(&stream) {
-                // On this computer the system can give a connection the port
-                // it is connecting to as its own source port; nothing listens
-                // there, but the connection reaches itself. That is a refused
-                // port (see `refuse_own_connection` in the scanner).
-                return Ok(Probe::Refused);
+        Ok(Ok(stream)) => match refuse_own_connection(stream) {
+            // On this computer the system can give a connection the port it
+            // is connecting to as its own source port; nothing listens there,
+            // but the connection reaches itself. That is a refused port.
+            Err(_) => Ok(Probe::Refused),
+            Ok(stream) => {
+                // Like the scanner, close both halves before the stream is
+                // dropped.
+                let _ = shutdown_both(stream);
+                Ok(Probe::Open)
             }
-            // Like the scanner, close both halves before the stream is dropped.
-            let _ = stream
-                .into_std()
-                .and_then(|std| std.shutdown(Shutdown::Both));
-            Ok(Probe::Open)
-        }
+        },
         Ok(Err(error)) => match error.kind() {
             // The host answered with a reset instead of accepting or refusing.
             io::ErrorKind::ConnectionRefused | io::ErrorKind::ConnectionReset => Ok(Probe::Refused),
@@ -382,10 +380,6 @@ fn sockaddr_ip(address: &libc::sockaddr) -> Option<IpAddr> {
 #[cfg(not(unix))]
 fn is_local_broadcast(_ip: IpAddr) -> bool {
     false
-}
-
-fn reaches_itself(stream: &TcpStream) -> bool {
-    matches!((stream.local_addr(), stream.peer_addr()), (Ok(own), Ok(peer)) if own == peer)
 }
 
 #[cfg(test)]
