@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Refreshes `cdn-ranges.txt` from the lists that the CDN providers publish.
 
-Usage: python3 scripts/refresh-cdn-ranges.py [OUTPUT]
+Usage: python3 scripts/refresh-cdn-ranges.py
 
 The ranges are matched by `--cdn-http-only` and `--list-cdn`. The file is
 shipped in the crate, so a scan never needs the network. Run this by hand
@@ -18,13 +18,16 @@ services (EC2 and the rest) are ordinary AWS hosts and are not included.
 import datetime
 import ipaddress
 import json
-import sys
+import pathlib
 import urllib.request
 
 CLOUDFLARE_V4 = "https://www.cloudflare.com/ips-v4"
 CLOUDFLARE_V6 = "https://www.cloudflare.com/ips-v6"
 FASTLY = "https://api.fastly.com/public-ip-list"
 AWS = "https://ip-ranges.amazonaws.com/ip-ranges.json"
+
+# Next to the crate root, whatever directory the script is run from.
+OUTPUT = pathlib.Path(__file__).resolve().parent.parent / "cdn-ranges.txt"
 
 HEADER = """\
 # Address ranges of CDNs and WAFs, for --cdn-http-only and --list-cdn.
@@ -86,7 +89,6 @@ def sorted_ranges(found):
 
 
 def main():
-    output = sys.argv[1] if len(sys.argv) > 1 else "cdn-ranges.txt"
     providers = [
         ("cloudflare", cloudflare()),
         ("fastly", fastly()),
@@ -106,10 +108,9 @@ def main():
         aws_date=aws_date,
     )
     text += "\n".join(lines) + "\n"
-    with open(output, "w", encoding="utf-8") as file:
-        file.write(text)
+    OUTPUT.write_text(text, encoding="utf-8")
     print(", ".join(counts))
-    print(f"{len(lines)} ranges -> {output}")
+    print(f"{len(lines)} ranges -> {OUTPUT.name}")
 
 
 if __name__ == "__main__":
