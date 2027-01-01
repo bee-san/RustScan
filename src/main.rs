@@ -135,7 +135,9 @@ fn main() {
         NucleiTemplates::load(path).unwrap_or_else(|e| exit_with_error(&format!("{e:#}")))
     });
 
-    let mut selected = if wants_scripts {
+    // `--list-cdn` only looks addresses up: it runs no scripts, so it has no
+    // reason to ask for Nmap.
+    let mut selected = if wants_scripts && !opts.list_cdn {
         match init_scripts(&opts) {
             Ok(selected) => selected,
             Err(e) if json => exit_with_error(&format!("Initiating scripts failed!\n{e}")),
@@ -235,8 +237,7 @@ fn main() {
     };
     let behind_cdn: HashSet<IpAddr> = cdn
         .as_ref()
-        .map(|limited| limited.hosts.iter().map(|host| host.ip).collect())
-        .unwrap_or_default();
+        .map_or_default(|limited| limited.hosts.iter().map(|host| host.ip).collect());
     let normal_ips: Vec<IpAddr> = scan_ips
         .iter()
         .copied()
@@ -777,7 +778,7 @@ fn cdn_limited_message(total: usize, limited: &Limited) -> Option<String> {
         .collect();
     // A /16 can have thousands of them: name the first few, and count the
     // rest. The output formats have a record for each of them.
-    let names = if named.len() > SKIPPED_HOSTS_NAMED {
+    let listed = if named.len() > SKIPPED_HOSTS_NAMED {
         format!(
             "{} and {} more",
             named[..SKIPPED_HOSTS_NAMED].join(", "),
@@ -795,13 +796,17 @@ fn cdn_limited_message(total: usize, limited: &Limited) -> Option<String> {
     if limited.ports.is_empty() {
         return Some(format!(
             "{count} of {total} {hosts} {is} behind a CDN or WAF, and none of the ports you \
-             named is 80 or 443, so {it} {were} not scanned: {names}"
+             named is 80 or 443, so {it} {were} not scanned: {listed}"
         ));
     }
+    // "port 80 was scanned on it", "ports 80 and 443 were scanned on them".
+    let scanned = match limited.ports.as_slice() {
+        [port] => format!("port {port} was"),
+        _ => format!("{} were", port_words(&limited.ports)),
+    };
     Some(format!(
-        "{count} of {total} {hosts} {is} behind a CDN or WAF, so only {} {were} scanned on \
-         {them}: {names}",
-        port_words(&limited.ports)
+        "{count} of {total} {hosts} {is} behind a CDN or WAF, so only {scanned} scanned on \
+         {them}: {listed}"
     ))
 }
 

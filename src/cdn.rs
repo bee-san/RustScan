@@ -124,7 +124,7 @@ impl CdnTable {
 
     /// The hosts of `ips` that belong to a CDN or WAF, with the name, in the
     /// order they were given.
-    pub fn limited_hosts<'t>(&self, ips: &[IpAddr], ports: &[u16]) -> Limited {
+    pub fn limited_hosts(&self, ips: &[IpAddr], ports: &[u16]) -> Limited {
         Limited {
             hosts: ips
                 .iter()

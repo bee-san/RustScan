@@ -1,9 +1,13 @@
 //! Runs the `rustscan` binary with `--cdn-http-only`, `--list-cdn` and
 //! `--cdn-ranges` on this machine. The ranges point at loopback, so no real
 //! CDN address is ever scanned.
+//!
+//! Ports 80 and 443 may be open on the machine the tests run on (they are on
+//! a development box with web servers); the tests allow for that and only
+//! insist that the port they opened themselves is never among the results.
 
 use roxmltree::Document;
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::fs;
 use std::net::{Ipv4Addr, TcpListener};
 use std::path::PathBuf;
@@ -27,6 +31,29 @@ fn run(arguments: &[&str]) -> Output {
 
 fn text(output: &[u8]) -> &str {
     std::str::from_utf8(output).unwrap()
+}
+
+/// The rows of `--output-json`.
+fn json_rows(output: &[u8]) -> Vec<Value> {
+    text(output)
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+/// The rows that are about a whole host, not a port.
+fn host_rows(rows: &[Value]) -> Vec<&Value> {
+    rows.iter()
+        .filter(|row| row.get("port").is_none())
+        .collect()
+}
+
+/// The rows that are about a port.
+fn port_rows(rows: &[Value]) -> Vec<&Value> {
+    rows.iter()
+        .filter(|row| row.get("port").is_some())
+        .collect()
 }
 
 /// Opens one port on 127.0.0.1, and returns it.
@@ -78,38 +105,54 @@ fn a_host_behind_a_cdn_is_scanned_only_on_80_and_443() {
     // Without the option the open port is found, though it is not 80 or 443.
     let plain = run(&[&base[..], &["--output-json", "-"]].concat());
     assert_eq!(plain.status.code(), Some(0), "{}", text(&plain.stderr));
-    let line: Value = serde_json::from_str(text(&plain.stdout).trim_end()).unwrap();
-    assert_eq!(line["port"], open);
-    assert_eq!(line["state"], "open");
+    let rows = json_rows(&plain.stdout);
+    assert!(
+        rows.iter()
+            .any(|row| row["port"] == open && row["state"] == "open"),
+        "{:?}",
+        rows
+    );
 
     // With it, only 80 and 443 are scanned on the host in the range: the
     // open port is not found, and a record says why.
     let output = run(&[&base[..], &cdn[..], &["--output-json", "-"]].concat());
     assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
-    let lines: Vec<&str> = text(&output.stdout).lines().collect();
-    assert_eq!(lines.len(), 1, "{:?}", lines);
-    let line: Value = serde_json::from_str(lines[0]).unwrap();
-    assert_eq!(line["ip"], "127.0.0.1");
-    assert_eq!(line["state"], "limited");
-    assert_eq!(line["cdn"], "testcdn");
-    assert_eq!(line.get("port"), None);
-    assert_eq!(line.get("hostnames"), Some(&serde_json::json!([])));
+    let rows = json_rows(&output.stdout);
+    let records = host_rows(&rows);
+    assert_eq!(records.len(), 1, "{:?}", rows);
+    let record = records[0];
+    assert_eq!(record["ip"], "127.0.0.1");
+    assert_eq!(record["state"], "limited");
+    assert_eq!(record["cdn"], "testcdn");
+    assert_eq!(record["hostnames"], json!([]));
+    for row in port_rows(&rows) {
+        assert!(
+            row["port"] == 80 || row["port"] == 443,
+            "a port other than 80 and 443 was scanned: {}",
+            row
+        );
+        assert_ne!(row["port"], open);
+    }
     // The message about it goes to stderr when stdout is a format.
     let warning = text(&output.stderr);
     assert!(
         warning.contains(
-            "1 of 1 host is behind a CDN or WAF, so only ports 80 and 443 were scanned on it: \
-             127.0.0.1 (testcdn)"
+            "1 of 1 host is behind a CDN or WAF, so only ports 80 and 443 were scanned on \
+             it: 127.0.0.1 (testcdn)"
         ),
         "{}",
         warning
     );
 
     // With --greppable the ports are all of stdout; the message is a warning
-    // on stderr.
+    // on stderr, and the open port is not among the ports.
     let greppable = run(&[&base[..], &cdn[..], &["-g"]].concat());
     assert_eq!(greppable.status.code(), Some(0));
-    assert_eq!(text(&greppable.stdout), "");
+    assert!(
+        !text(&greppable.stdout).contains(&open.to_string()),
+        "{}",
+        text(&greppable.stdout)
+    );
     assert!(
         text(&greppable.stderr).contains("127.0.0.1 (testcdn)"),
         "{}",
@@ -138,12 +181,13 @@ fn no_port_is_scanned_when_none_of_the_named_ports_is_80_or_443() {
         "-",
     ]);
     assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
-    let lines: Vec<&str> = text(&output.stdout).lines().collect();
-    assert_eq!(lines.len(), 1, "{:?}", lines);
-    let line: Value = serde_json::from_str(lines[0]).unwrap();
-    assert_eq!(line["state"], "limited");
-    assert_eq!(line["cdn"], "testcdn");
-    assert_eq!(line.get("port"), None);
+    let rows = json_rows(&output.stdout);
+    // Nothing was scanned, not even the open port.
+    assert!(port_rows(&rows).is_empty(), "{:?}", rows);
+    let records = host_rows(&rows);
+    assert_eq!(records.len(), 1, "{:?}", rows);
+    assert_eq!(records[0]["state"], "limited");
+    assert_eq!(records[0]["cdn"], "testcdn");
     let warning = text(&output.stderr);
     assert!(
         warning.contains("none of the ports you named is 80 or 443"),
@@ -159,7 +203,7 @@ fn the_formats_record_a_host_cut_down_by_a_cdn() {
     let ranges = folder.ranges("ranges.txt", "127.0.0.1/32 testcdn\n");
     let (_listener, open) = listen();
     let ports = format!("80,443,{open}");
-    let [json, csv, xml] = ["a.jsonl", "a.csv", "a.xml"].map(|name| folder.file(name));
+    let [json_file, csv, xml] = ["a.jsonl", "a.csv", "a.xml"].map(|name| folder.file(name));
 
     let output = run(&[
         "-a",
@@ -172,7 +216,7 @@ fn the_formats_record_a_host_cut_down_by_a_cdn() {
         "--cdn-ranges",
         &ranges,
         "--output-json",
-        &json,
+        &json_file,
         "--output-csv",
         &csv,
         "--output-xml",
@@ -186,23 +230,41 @@ fn the_formats_record_a_host_cut_down_by_a_cdn() {
         text(&output.stdout)
     );
 
-    let line: Value = serde_json::from_str(fs::read_to_string(&json).unwrap().trim_end()).unwrap();
-    assert_eq!(line["state"], "limited");
-    assert_eq!(line["cdn"], "testcdn");
-    assert_eq!(line.get("port"), None);
+    let json_text = fs::read_to_string(&json_file).unwrap();
+    let rows = json_rows(json_text.as_bytes());
+    let records = host_rows(&rows);
+    assert_eq!(records.len(), 1, "{:?}", rows);
+    assert_eq!(records[0]["state"], "limited");
+    assert_eq!(records[0]["cdn"], "testcdn");
+    for row in port_rows(&rows) {
+        assert!(row["port"] == 80 || row["port"] == 443, "{}", row);
+        assert_ne!(row["port"], open);
+    }
 
     let csv_text = fs::read_to_string(&csv).unwrap();
-    let lines: Vec<&str> = csv_text.lines().collect();
-    assert_eq!(lines[0], "ip,hostnames,port,protocol,state,time,cdn");
-    let cells: Vec<&str> = lines[1].split(',').collect();
-    assert_eq!(
-        (cells[0], cells[2], cells[3], cells[4], cells[6]),
-        ("127.0.0.1", "", "", "limited", "testcdn")
-    );
+    let csv_lines: Vec<&str> = csv_text.lines().collect();
+    assert_eq!(csv_lines[0], "ip,hostnames,port,protocol,state,time,cdn");
+    let mut limited_rows = 0;
+    for line in &csv_lines[1..] {
+        let cells: Vec<&str> = line.split(',').collect();
+        assert_eq!(cells.len(), 7, "{}", line);
+        if cells[4] == "limited" {
+            limited_rows += 1;
+            assert_eq!(
+                (cells[0], cells[1], cells[2], cells[3], cells[6]),
+                ("127.0.0.1", "", "", "", "testcdn")
+            );
+        } else {
+            assert!(cells[2] == "80" || cells[2] == "443", "{}", line);
+            assert_ne!(cells[2], open.to_string(), "{}", line);
+            assert_eq!(cells[6], "", "{}", line);
+        }
+    }
+    assert_eq!(limited_rows, 1, "{}", csv_text);
 
     let xml_text = fs::read_to_string(&xml).unwrap();
-    let xml = Document::parse(&xml_text).unwrap();
-    let host = xml
+    let document = Document::parse(&xml_text).unwrap();
+    let host = document
         .descendants()
         .find(|node| node.has_tag_name("host"))
         .unwrap();
@@ -211,15 +273,30 @@ fn the_formats_record_a_host_cut_down_by_a_cdn() {
         .find(|node| node.has_tag_name("status"))
         .unwrap();
     assert_eq!(status.attribute("state"), Some("up"));
-    assert_eq!(status.attribute("reason"), Some("cdn-limited"));
+    // A host with an open port has the usual status; the hostscript says it
+    // is behind a CDN. One with nothing open on its two ports says so in the
+    // status.
+    let port_elements: Vec<_> = host
+        .descendants()
+        .filter(|node| node.has_tag_name("port"))
+        .collect();
+    if port_elements.is_empty() {
+        assert_eq!(status.attribute("reason"), Some("cdn-limited"));
+    } else {
+        assert_eq!(status.attribute("reason"), Some("syn-ack"));
+    }
     let script = host
         .descendants()
         .find(|node| node.has_tag_name("script"))
         .unwrap();
     assert_eq!(script.attribute("id"), Some("cdn"));
     assert_eq!(script.attribute("output"), Some("testcdn"));
-    assert!(!host.descendants().any(|node| node.has_tag_name("port")));
-    let finished = xml
+    for port in port_elements {
+        let portid = port.attribute("portid").unwrap();
+        assert!(portid == "80" || portid == "443", "{}", xml_text);
+        assert_ne!(portid, open.to_string());
+    }
+    let finished = document
         .descendants()
         .find(|node| node.has_tag_name("finished"))
         .unwrap();
@@ -297,6 +374,8 @@ fn a_bad_ranges_file_stops_before_the_scan() {
         "127.0.0.1",
         "-p",
         "80",
+        "--scripts",
+        "none",
         "--cdn-http-only",
         "--cdn-ranges",
         &bad,
@@ -353,9 +432,12 @@ fn cdn_options_come_from_the_config_file_too() {
     .output()
     .unwrap();
     assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
-    let line: Value = serde_json::from_str(text(&output.stdout).trim_end()).unwrap();
-    assert_eq!(line["state"], "limited");
-    assert_eq!(line["cdn"], "from-config");
+    let rows = json_rows(&output.stdout);
+    let records = host_rows(&rows);
+    assert_eq!(records.len(), 1, "{:?}", rows);
+    assert_eq!(records[0]["state"], "limited");
+    assert_eq!(records[0]["cdn"], "from-config");
+    assert!(port_rows(&rows).iter().all(|row| row["port"] != open));
 
     // The command line wins over the config file.
     let output = rustscan(&[
@@ -373,8 +455,10 @@ fn cdn_options_come_from_the_config_file_too() {
     .output()
     .unwrap();
     assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
-    let line: Value = serde_json::from_str(text(&output.stdout).trim_end()).unwrap();
-    assert_eq!(line["cdn"], "from-cli");
+    let rows = json_rows(&output.stdout);
+    let records = host_rows(&rows);
+    assert_eq!(records.len(), 1, "{:?}", rows);
+    assert_eq!(records[0]["cdn"], "from-cli");
 
     // Without the config file there is no CDN option at all: the open port is
     // found as usual.
@@ -389,8 +473,13 @@ fn cdn_options_come_from_the_config_file_too() {
         "-",
     ]);
     assert_eq!(plain.status.code(), Some(0), "{}", text(&plain.stderr));
-    let line: Value = serde_json::from_str(text(&plain.stdout).trim_end()).unwrap();
-    assert_eq!(line["port"], open);
+    let rows = json_rows(&plain.stdout);
+    assert!(
+        rows.iter()
+            .any(|row| row["port"] == open && row["state"] == "open"),
+        "{:?}",
+        rows
+    );
 }
 
 #[test]
