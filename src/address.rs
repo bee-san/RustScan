@@ -373,10 +373,14 @@ fn parse_address_with_resolver<'a>(
     } else {
         // `address` is a hostname or DNS name
         // attempt default DNS lookup
-        match format!("{address}:80").to_socket_addrs() {
-            Ok(mut iter) => vec![iter.next().unwrap().ip()],
+        match format!("{address}:80")
+            .to_socket_addrs()
+            .ok()
+            .and_then(|mut iter| iter.next())
+        {
+            Some(addr) => vec![addr.ip()],
             // default lookup didn't work, so try again with the dedicated resolver
-            Err(_) => resolve_ips_from_host(address, resolver),
+            None => resolve_ips_from_host(address, resolver),
         }
     }
 }
