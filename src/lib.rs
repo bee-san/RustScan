@@ -59,6 +59,8 @@ pub mod scanner;
 
 pub mod discovery;
 
+pub mod cdn;
+
 pub mod port_strategy;
 
 pub mod benchmark;

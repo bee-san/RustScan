@@ -61,6 +61,8 @@ Arguments:
 | `script_timeout_secs` | `30` | How long each script may run. |
 | `host_discovery` | `false` | Find out which hosts are up before scanning their ports, like `--host-discovery`. Skipped hosts are in `skipped_hosts`. |
 | `discovery_ports` | `22,80,443` | Ports that host discovery connects to. Needs `host_discovery`. |
+| `cdn_http_only` | `false` | Scan only ports 80 and 443 on addresses that belong to a CDN or WAF, like `--cdn-http-only`. The hosts it cut down are in `cdn_limited_hosts`. |
+| `cdn_ranges` | none | More address ranges for `cdn_http_only`, as lines of `<cidr> <name>`, the format of the file `--cdn-ranges` takes. The shipped ranges are used as well. Needs `cdn_http_only`. |
 
 Limits:
 
@@ -79,7 +81,10 @@ The answer has:
   hosts that answered it.
 - `skipped_hosts`: with `host_discovery`, the addresses that it skipped because no probe proved
   that they are up. They were not scanned. Empty otherwise.
-- `ports_per_host`: how many ports were tried on each address.
+- `cdn_limited_hosts`: with `cdn_http_only`, the addresses that are behind a CDN or WAF, each
+  with its `ip` and `cdn` (such as `cloudflare`, `fastly` or `cloudfront`). Only ports 80 and
+  443 of the ports asked for were scanned on them. Empty otherwise.
+- `ports_per_host`: how many ports were tried on each address that is not in `cdn_limited_hosts`.
 - `warnings`: targets that could not be resolved, scripts that were skipped, and why.
 - `timed_out`: `true` when the port scan stopped at `scan_timeout_secs`. `hosts` then has the
   hosts that finished before the time ran out.
@@ -173,4 +178,8 @@ Lists the scripts the scripting engine knows, without running any:
 - `host_discovery` works as on the command line: ICMP echo where the system allows it, then TCP
   connections to `discovery_ports`. A host behind a firewall that drops them is skipped, so it
   is off unless the caller asks.
+- `cdn_http_only` works as on the command line, with the shipped Cloudflare, Fastly and
+  CloudFront ranges and any in `cdn_ranges`. The server reads no file, so `--cdn-ranges`' file
+  is given as text there. A host behind a CDN with nothing open on ports 80 and 443 is in
+  `cdn_limited_hosts` but not in `hosts`, which lists only hosts with open ports.
 - A scan of hosts you do not own may be logged by them.

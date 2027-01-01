@@ -3,11 +3,14 @@
 #![allow(clippy::doc_markdown, clippy::if_not_else, clippy::non_ascii_literal)]
 
 use rustscan::benchmark::{Benchmark, NamedTimer};
+use rustscan::cdn::{CdnTable, Limited};
 use rustscan::discovery::Discovery;
-use rustscan::input::{self, Config, Opts, ScanType, ScriptsOutput, ScriptsRequired};
+use rustscan::input::{self, Config, Opts, ScanOrder, ScanType, ScriptsOutput, ScriptsRequired};
 use rustscan::output::printable;
 use rustscan::port_strategy::PortStrategy;
-use rustscan::scanner::{check_syn_scan, HostScan, PortStatus, ScanEvent, Scanner};
+use rustscan::scanner::{
+    check_syn_scan, ports_for, HostScan, PortStatus, Proxy, ScanEvent, Scanner,
+};
 use rustscan::scripts::{
     init_scripts, list_nse_scripts, list_scripts, Host, NucleiTemplates, RunnerOptions,
     ScriptRunner, SelectedScripts,
@@ -17,6 +20,7 @@ use rustscan::{detail, funny_opening, warning};
 
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
+use std::num::NonZeroUsize;
 use std::string::ToString;
 use std::sync::Arc;
 use std::time::Duration;
@@ -76,13 +80,16 @@ fn main() {
         .and(opts.validate_host_port())
         .and(opts.validate_outputs())
         .and(opts.validate_discovery())
-        .and(opts.validate_list_hosts());
+        .and(opts.validate_list_hosts())
+        .and(opts.validate_cdn())
+        .and(opts.validate_list_cdn());
     if let Err(message) = valid {
         eprintln!("error: {message}");
         std::process::exit(2);
     }
-    // `--list-hosts` prints hosts for other programs, on stdout and nothing else.
-    if opts.list_hosts {
+    // `--list-hosts` and `--list-cdn` print for other programs, on stdout and
+    // nothing else.
+    if opts.list_hosts || opts.list_cdn {
         opts.greppable = true;
     }
 
@@ -166,7 +173,8 @@ fn main() {
     let targets = parse_targets_with_stdin(&opts, lines.as_deref());
     // `--greppable` hides these, but a list from another program is not
     // something that the user has seen.
-    let to_stderr = only_ports || opts.list_hosts || (opts.greppable && lines.is_some());
+    let to_stderr =
+        only_ports || opts.list_hosts || opts.list_cdn || (opts.greppable && lines.is_some());
     for message in &targets.warnings {
         if to_stderr {
             eprintln!("warning: {message}");
@@ -188,6 +196,12 @@ fn main() {
         std::process::exit(1);
     }
 
+    // `--list-cdn`: which CDN or WAF each address belongs to, and no scan.
+    if opts.list_cdn {
+        list_cdns(&opts, &targets);
+        return;
+    }
+
     // Host discovery: which hosts are up, before any port is scanned.
     let discovery = if opts.discovers_hosts() {
         let found = discover_hosts(&opts, ips).unwrap_or_else(|e| exit_with_error(&e));
@@ -206,6 +220,34 @@ fn main() {
         None => ips.clone(),
     };
 
+    // `--cdn-http-only`: which addresses are behind a CDN or WAF, and the
+    // ports of 80 and 443 that the scan would use anyway.
+    let cdn = if opts.cdn_http_only {
+        let full = PortStrategy::pick(&opts.range, opts.ports.clone(), opts.scan_order);
+        let narrow: Vec<u16> = ports_for(&full, opts.exclude_ports.as_deref().unwrap_or_default())
+            .into_iter()
+            .filter(|port| matches!(port, 80 | 443))
+            .collect();
+        let table = cdn_table(&opts).unwrap_or_else(|e| exit_with_error(&e));
+        Some(table.limited_hosts(&scan_ips, &narrow))
+    } else {
+        None
+    };
+    let behind_cdn: HashSet<IpAddr> = cdn
+        .as_ref()
+        .map(|limited| limited.hosts.iter().map(|host| host.ip).collect())
+        .unwrap_or_default();
+    let normal_ips: Vec<IpAddr> = scan_ips
+        .iter()
+        .copied()
+        .filter(|ip| !behind_cdn.contains(ip))
+        .collect();
+    let cdn_ips: Vec<IpAddr> = scan_ips
+        .iter()
+        .copied()
+        .filter(|ip| behind_cdn.contains(ip))
+        .collect();
+
     // Hosts whose scripts can run at the same time. A single host has no scan
     // left to run next to its scripts.
     let parallel_hosts = usize::from(opts.scripts_parallel).clamp(1, scan_ips.len().max(1));
@@ -216,10 +258,42 @@ fn main() {
     };
     // To stderr, so that it also shows in greppable mode.
     let warn = |message| eprintln!("warning: {message}");
-    let (scanner, batch_size) = match set_up_scanner(&opts, &scan_ips, scripts_during_scan, warn) {
-        Ok(scanner) => scanner,
-        Err(e) => exit_with_error(&e),
+    let syn_scan = can_syn_scan(&opts, &scan_ips, warn);
+    // The open file limit does not matter to a SYN scan, which sends every
+    // probe over the same socket.
+    let batch_size = if syn_scan {
+        opts.batch_size
+    } else {
+        effective_batch_size(&opts, scripts_during_scan)
     };
+    debug!("Effective batch size: {batch_size}");
+    let proxy = match &opts.proxy {
+        Some(url) => {
+            let wait = Duration::from_millis(opts.timeout.into());
+            Some(
+                scan_runtime()
+                    .and_then(|runtime| runtime.block_on(url.find(wait)))
+                    .unwrap_or_else(|e| {
+                        exit_with_error(&format!("could not use the proxy at {url}: {e}"))
+                    }),
+            )
+        }
+        None => None,
+    };
+    // The scanner of the hosts that are not behind a CDN, which get every
+    // port. It is built even when there are no such hosts, for the scan
+    // description in the output formats.
+    let full_strategy = PortStrategy::pick(&opts.range, opts.ports.clone(), opts.scan_order);
+    let scanner = build_scanner(
+        &opts,
+        &normal_ips,
+        full_strategy,
+        batch_size,
+        syn_scan,
+        proxy.clone(),
+        opts.stop_after,
+        scripts_during_scan,
+    );
 
     let runner = (json || run_scripts).then(|| {
         ScriptRunner::start(
@@ -248,7 +322,8 @@ fn main() {
     };
 
     let mut host_port = opts.host_port.then(|| HostPortLines::new(&targets));
-    let mut report = outputs.map(|outputs| outputs.start(&scanner, &targets, discovery.as_ref()));
+    let mut report =
+        outputs.map(|outputs| outputs.start(&scanner, &targets, discovery.as_ref(), cdn.as_ref()));
     // Ports that a host discovery probe found open are results too, when they
     // are among the ports that this scan scans.
     let scan_ports = scanner.ports();
@@ -288,13 +363,49 @@ fn main() {
         runner.is_some().then_some(&mut on_host_done),
         wants_events.then_some(&mut on_event),
     );
-    let scan_result = match scan_result {
+    let mut scan_result = match scan_result {
         Ok(scan_result) => scan_result,
         Err(e) => {
             eprintln!("error: could not start the scan: {e}");
             std::process::exit(1);
         }
     };
+    // The hosts behind a CDN or WAF come after the others, on ports 80 and
+    // 443 only. `--stop-after` then has that many open ports left to find.
+    if let Some(limited) = &cdn {
+        let found = scan_result
+            .iter()
+            .filter(|status| matches!(status, PortStatus::Open(_)))
+            .count();
+        let remaining = opts
+            .stop_after
+            .map(|count| count.get().saturating_sub(found));
+        if remaining != Some(0) && !limited.ports.is_empty() && !cdn_ips.is_empty() {
+            let strategy =
+                PortStrategy::pick(&None, Some(limited.ports.clone()), ScanOrder::Serial);
+            let scanner = build_scanner(
+                &opts,
+                &cdn_ips,
+                strategy,
+                batch_size,
+                syn_scan,
+                proxy,
+                remaining.and_then(NonZeroUsize::new),
+                scripts_during_scan,
+            );
+            match run_scan(
+                &scanner,
+                runner.is_some().then_some(&mut on_host_done),
+                wants_events.then_some(&mut on_event),
+            ) {
+                Ok(more) => scan_result.extend(more),
+                Err(e) => {
+                    eprintln!("error: could not start the scan: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+    }
     portscan_bench.end();
     benchmarks.push(portscan_bench);
 
@@ -322,7 +433,10 @@ fn main() {
         }
     }
 
-    if !scan_ips.is_empty() {
+    // When every address was cut down to two ports, the hint about high batch
+    // sizes has nothing to say.
+    let all_behind_cdn = !scan_ips.is_empty() && scan_ips.iter().all(|ip| behind_cdn.contains(ip));
+    if !scan_ips.is_empty() && !all_behind_cdn {
         if let Some(x) =
             no_open_ports_warning(&scan_ips, &ports_per_ip, &closed_ports_per_ip, batch_size)
         {
@@ -348,6 +462,9 @@ fn main() {
 
     if let Some(found) = &discovery {
         print_discovery_summary(&opts, ips.len(), found);
+    }
+    if let Some(limited) = &cdn {
+        print_cdn_summary(&opts, scan_ips.len(), limited);
     }
 
     // To use the runtime benchmark, run the process as: RUST_LOG=info ./rustscan
@@ -548,37 +665,28 @@ fn no_open_ports_warning(
         "'rustscan -b <batch_size> -a <ip address>'"))
 }
 
-/// Sets up the scan of `ips` that the options ask for. Returns the scanner and
-/// its batch size.
-///
-/// `warn` is called if this has to be a connect scan instead of a SYN scan.
-///
-/// # Errors
-///
-/// Returns an error if the proxy can't be used.
-fn set_up_scanner(
+/// Builds the scanner for one part of the scan: `ips`, scanned on the ports of
+/// `strategy`. The batch size and whether to use SYN probes are the same for
+/// every part; `proxy` is the proxy when the user gave one, and `stop_after`
+/// the number of open ports this part may still find.
+#[allow(clippy::too_many_arguments)]
+fn build_scanner(
     opts: &Opts,
     ips: &[IpAddr],
+    strategy: PortStrategy,
+    batch_size: usize,
+    syn_scan: bool,
+    proxy: Option<Proxy>,
+    stop_after: Option<NonZeroUsize>,
     scripts_during_scan: usize,
-    warn: impl FnOnce(String),
-) -> Result<(Scanner, usize), String> {
-    let syn_scan = can_syn_scan(opts, ips, warn);
-    // The open file limit does not matter to a SYN scan, which sends every
-    // probe over the same socket.
-    let batch_size = if syn_scan {
-        opts.batch_size
-    } else {
-        effective_batch_size(opts, scripts_during_scan)
-    };
-    debug!("Effective batch size: {batch_size}");
-
+) -> Scanner {
     let mut scanner = Scanner::new(
         ips,
         batch_size,
         Duration::from_millis(opts.timeout.into()),
         opts.tries,
         opts.greppable,
-        PortStrategy::pick(&opts.range, opts.ports.clone(), opts.scan_order),
+        strategy,
         opts.accessible,
         opts.exclude_ports.clone().unwrap_or_default(),
         opts.udp,
@@ -591,14 +699,10 @@ fn set_up_scanner(
     if opts.interval > 0 {
         scanner = scanner.with_interval(Duration::from_millis(opts.interval));
     }
-    if let Some(count) = opts.stop_after {
+    if let Some(count) = stop_after {
         scanner = scanner.with_stop_after(count);
     }
-    if let Some(url) = &opts.proxy {
-        let wait = Duration::from_millis(opts.timeout.into());
-        let proxy = scan_runtime()
-            .and_then(|runtime| runtime.block_on(url.find(wait)))
-            .map_err(|e| format!("could not use the proxy at {url}: {e}"))?;
+    if let Some(proxy) = proxy {
         scanner = scanner.with_proxy(proxy);
     }
     if syn_scan {
@@ -608,7 +712,112 @@ fn set_up_scanner(
         scanner = scanner.with_adaptive_timing();
     }
     debug!("Scanner finished building: {scanner:?}");
-    Ok((scanner, batch_size))
+    scanner
+}
+
+/// The ranges of the CDNs and WAFs: the ones shipped with RustScan, and the
+/// file of `--cdn-ranges` when the user gave one.
+fn cdn_table(opts: &Opts) -> Result<CdnTable, String> {
+    match &opts.cdn_ranges {
+        Some(path) => CdnTable::from_file(path),
+        None => Ok(CdnTable::builtin().clone()),
+    }
+}
+
+/// Prints each address and the CDN or WAF it belongs to, for `--list-cdn`.
+/// A target that the user gave by name is printed with that name.
+fn list_cdns(opts: &Opts, targets: &Targets) {
+    let table = cdn_table(opts).unwrap_or_else(|e| exit_with_error(&e));
+    let mut printed = HashSet::new();
+    for ip in &targets.ips {
+        let cdn = printable(table.lookup(*ip).unwrap_or("none"));
+        for label in targets.labels(*ip).iter() {
+            let text = match label.parse::<IpAddr>() {
+                Ok(address) => address.to_string(),
+                Err(_) => printable(label),
+            };
+            let line = format!("{text} {cdn}");
+            if printed.insert(line.clone()) {
+                println_safe(format_args!("{line}"));
+            }
+        }
+    }
+}
+
+/// Says which hosts were cut down to ports 80 and 443 because they are behind
+/// a CDN or WAF, and why. `--greppable` and the formats for other programs
+/// leave no room for a message on stdout: there it goes to stderr.
+fn print_cdn_summary(opts: &Opts, total: usize, limited: &Limited) {
+    let Some(message) = cdn_limited_message(total, limited) else {
+        let message = if total == 1 {
+            "CDN addresses: the host is not behind a known CDN.".to_owned()
+        } else {
+            format!("CDN addresses: none of the {total} hosts are behind a known CDN.")
+        };
+        detail!(message, opts.greppable, opts.accessible);
+        return;
+    };
+    if opts.greppable {
+        eprintln!("warning: {message}");
+    } else {
+        warning!(message, false, opts.accessible);
+    }
+}
+
+/// The message about the hosts that were cut down to ports 80 and 443, or
+/// `None` when no host is behind a CDN or WAF.
+fn cdn_limited_message(total: usize, limited: &Limited) -> Option<String> {
+    if limited.hosts.is_empty() {
+        return None;
+    }
+    let named: Vec<String> = limited
+        .hosts
+        .iter()
+        .map(|host| format!("{} ({})", host.ip, printable(&host.cdn)))
+        .collect();
+    // A /16 can have thousands of them: name the first few, and count the
+    // rest. The output formats have a record for each of them.
+    let names = if named.len() > SKIPPED_HOSTS_NAMED {
+        format!(
+            "{} and {} more",
+            named[..SKIPPED_HOSTS_NAMED].join(", "),
+            named.len() - SKIPPED_HOSTS_NAMED
+        )
+    } else {
+        named.join(", ")
+    };
+    let count = limited.hosts.len();
+    let (hosts, it, is, them, were) = if total == 1 {
+        ("host", "it", "is", "it", "was")
+    } else {
+        ("hosts", "they", "are", "them", "were")
+    };
+    if limited.ports.is_empty() {
+        return Some(format!(
+            "{count} of {total} {hosts} {is} behind a CDN or WAF, and none of the ports you \
+             named is 80 or 443, so {it} {were} not scanned: {names}"
+        ));
+    }
+    Some(format!(
+        "{count} of {total} {hosts} {is} behind a CDN or WAF, so only {} {were} scanned on \
+         {them}: {names}",
+        port_words(&limited.ports)
+    ))
+}
+
+/// `80` as "port 80", `[80, 443]` as "ports 80 and 443", and more as
+/// "ports 80, 443 and 8080".
+fn port_words(ports: &[u16]) -> String {
+    let numbers: Vec<String> = ports.iter().map(ToString::to_string).collect();
+    match numbers.as_slice() {
+        [one] => format!("port {one}"),
+        [one, two] => format!("ports {one} and {two}"),
+        many => format!(
+            "ports {} and {}",
+            many[..many.len() - 1].join(", "),
+            many[many.len() - 1]
+        ),
+    }
 }
 
 /// Whether to run a SYN scan: the user asked for one and the system allows it.
@@ -1065,6 +1274,70 @@ mod tests {
         let batch_size = infer_batch_size(&opts, 1_000_000);
 
         assert_eq!(batch_size, opts.batch_size);
+    }
+
+    #[test]
+    fn the_hosts_that_were_cut_down_by_a_cdn_are_named_with_their_cdn() {
+        use super::{cdn_limited_message, port_words};
+        use rustscan::cdn::{Limited, LimitedHost};
+
+        let host = |ip: &str, cdn: &str| LimitedHost {
+            ip: ip.parse().unwrap(),
+            cdn: cdn.to_owned(),
+        };
+        let two = Limited {
+            hosts: vec![host("192.0.2.7", "cloudflare"), host("192.0.2.8", "fastly")],
+            ports: vec![80, 443],
+        };
+        assert_eq!(
+            cdn_limited_message(3, &two).unwrap(),
+            "2 of 3 hosts are behind a CDN or WAF, so only ports 80 and 443 were scanned on \
+             them: 192.0.2.7 (cloudflare), 192.0.2.8 (fastly)"
+        );
+
+        // One host, one port, and a name of the user's.
+        let one = Limited {
+            hosts: vec![host("192.0.2.7", "my-waf")],
+            ports: vec![443],
+        };
+        assert_eq!(
+            cdn_limited_message(1, &one).unwrap(),
+            "1 of 1 host is behind a CDN or WAF, so only port 443 was scanned on it: \
+             192.0.2.7 (my-waf)"
+        );
+
+        // None of the ports the user named was 80 or 443: nothing was scanned
+        // on them, and the message says so.
+        let none = Limited {
+            hosts: vec![host("192.0.2.7", "cloudflare")],
+            ports: Vec::new(),
+        };
+        assert_eq!(
+            cdn_limited_message(4, &none).unwrap(),
+            "1 of 4 hosts are behind a CDN or WAF, and none of the ports you named is 80 or \
+             443, so they were not scanned: 192.0.2.7 (cloudflare)"
+        );
+
+        // A long list is counted out, like the skipped hosts.
+        let many = Limited {
+            hosts: (1..=12)
+                .map(|last| host(&format!("192.0.2.{last}"), "cloudflare"))
+                .collect(),
+            ports: vec![80, 443],
+        };
+        let message = cdn_limited_message(20, &many).unwrap();
+        assert!(message.contains("12 of 20 hosts"), "{}", message);
+        assert!(message.contains("192.0.2.10 (cloudflare)"), "{}", message);
+        assert!(message.contains("and 2 more"), "{}", message);
+        assert!(!message.contains("192.0.2.11"), "{}", message);
+
+        // No host behind a CDN is no message at all.
+        let empty = Limited::default();
+        assert_eq!(cdn_limited_message(5, &empty), None);
+
+        assert_eq!(port_words(&[80]), "port 80");
+        assert_eq!(port_words(&[80, 443]), "ports 80 and 443");
+        assert_eq!(port_words(&[80, 443, 8080]), "ports 80, 443 and 8080");
     }
 
     #[test]

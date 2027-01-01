@@ -13,8 +13,10 @@ use std::time::SystemTime;
 const FORMAT_VERSION: &str = "1.05";
 
 /// The whole document. All `results` of a host have to be next to each other.
-/// `hosts` are the hosts without port results: the ones that host discovery
-/// skipped and the ones that answered it but had no open ports.
+/// `hosts` are the whole-host records: the hosts that host discovery skipped,
+/// the hosts that answered it without an open port, and the hosts behind a
+/// CDN or WAF that were only scanned on ports 80 and 443, with or without
+/// port results.
 pub fn document(scan: &ScanInfo, results: &[PortResult], hosts: &[HostResult]) -> String {
     let mut xml = String::new();
     write_document(&mut xml, scan, results, hosts).expect("writing to a string does not fail");
@@ -50,8 +52,8 @@ fn write_document(
     )?;
 
     // Every host of the results, then every host without results, each in
-    // address order. A host with results has no host record: its results say
-    // that it is up.
+    // address order. A host with results has no host record unless it is
+    // behind a CDN: its results say that it is up.
     let mut with_results: BTreeMap<IpAddr, Vec<&PortResult>> = BTreeMap::new();
     for result in results {
         with_results.entry(result.ip).or_default().push(result);
@@ -62,14 +64,18 @@ fn write_document(
     }
     let mut hosts_up = with_results.len();
     let mut hosts_down = 0;
+    let limited = hosts
+        .iter()
+        .filter(|host| host.state == HostState::Limited)
+        .count();
     let ips: BTreeSet<IpAddr> = with_results.keys().chain(records.keys()).copied().collect();
     for ip in &ips {
         if let Some(ports) = with_results.get(ip) {
-            write_host(xml, scan, ports)?;
+            write_host(xml, scan, ports, records.get(ip).copied())?;
         } else if let Some(host) = records.get(ip) {
             write_host_without_ports(xml, scan, host)?;
             match host.state {
-                HostState::Up => hosts_up += 1,
+                HostState::Up | HostState::Limited => hosts_up += 1,
                 HostState::Skipped => hosts_down += 1,
             }
         }
@@ -80,11 +86,16 @@ fn write_document(
     } else {
         format!(", {hosts_down} skipped by host discovery")
     };
+    let cut_down = if limited == 0 {
+        String::new()
+    } else {
+        format!(", {limited} cut down by a CDN")
+    };
     let elapsed = scan.finished.duration_since(scan.started);
     writeln!(
         xml,
         r#"<runstats>
-<finished time="{}" timestr="{}" elapsed="{:.2}" summary="{} addresses scanned, {} with results{skipped}" exit="success"/>
+<finished time="{}" timestr="{}" elapsed="{:.2}" summary="{} addresses scanned, {} with results{skipped}{cut_down}" exit="success"/>
 <hosts up="{hosts_up}" down="{hosts_down}" total="{}"/>
 </runstats>
 </nmaprun>"#,
@@ -98,7 +109,13 @@ fn write_document(
 }
 
 /// Writes one host that has port results. `results` has at least one port.
-fn write_host(xml: &mut String, scan: &ScanInfo, results: &[&PortResult]) -> Result {
+/// `record` is there when the host is behind a CDN or WAF.
+fn write_host(
+    xml: &mut String,
+    scan: &ScanInfo,
+    results: &[&PortResult],
+    record: Option<&HostResult>,
+) -> Result {
     let ip = results[0].ip;
     let last_answer = results.iter().map(|result| result.time).max();
     writeln!(
@@ -126,16 +143,22 @@ fn write_host(xml: &mut String, scan: &ScanInfo, results: &[&PortResult]) -> Res
             reason(scan.method, result.state),
         )?;
     }
-    writeln!(xml, "</ports>\n</host>")
+    writeln!(xml, "</ports>")?;
+    if let Some(record) = record.filter(|record| record.state == HostState::Limited) {
+        write_cdn_script(xml, record)?;
+    }
+    writeln!(xml, "</host>")
 }
 
-/// Writes one host that has no port results: host discovery found it up, or
-/// skipped it. Nmap's format calls a host that no probe proved "down", and
-/// `reason` says how that was found out.
+/// Writes one host that has no port results: host discovery found it up,
+/// skipped it, or it is behind a CDN and nothing was open on ports 80 and
+/// 443. Nmap's format calls a host that no probe proved "down", and `reason`
+/// says how that was found out.
 fn write_host_without_ports(xml: &mut String, scan: &ScanInfo, host: &HostResult) -> Result {
     let (state, reason) = match host.state {
         HostState::Up => ("up", "host-discovery"),
         HostState::Skipped => ("down", "no-response"),
+        HostState::Limited => ("up", "cdn-limited"),
     };
     writeln!(
         xml,
@@ -151,13 +174,29 @@ fn write_host_without_ports(xml: &mut String, scan: &ScanInfo, host: &HostResult
     for name in &host.hostnames {
         writeln!(xml, r#"<hostname name="{}" type="user"/>"#, escape(name))?;
     }
+    writeln!(xml, "</hostnames>")?;
     // A host that host discovery skipped was not scanned, so it has no
     // `<ports>`; one that was scanned and had no open ports has an empty one.
-    if host.state == HostState::Up {
-        writeln!(xml, "</hostnames>\n<ports/>\n</host>")
-    } else {
-        writeln!(xml, "</hostnames>\n</host>")
+    if host.state != HostState::Skipped {
+        writeln!(xml, "<ports/>")?;
     }
+    if host.state == HostState::Limited {
+        write_cdn_script(xml, host)?;
+    }
+    writeln!(xml, "</host>")
+}
+
+/// Says, where Nmap's format has what a host's scripts found, which CDN or
+/// WAF the host is behind.
+fn write_cdn_script(xml: &mut String, host: &HostResult) -> Result {
+    if let Some(cdn) = &host.cdn {
+        writeln!(
+            xml,
+            r#"<hostscript><script id="cdn" output="{}"/></hostscript>"#,
+            escape(cdn)
+        )?;
+    }
+    Ok(())
 }
 
 /// How the scan knows the state of a port, in Nmap's words where it has some.
@@ -348,6 +387,87 @@ mod tests {
             finished.attribute("summary"),
             Some("3 addresses scanned, 1 with results, 1 skipped by host discovery")
         );
+    }
+
+    #[test]
+    fn hosts_cut_down_by_a_cdn_say_which_one() {
+        let results = [example("192.0.2.1", 443, &["cdn.example"])];
+        let record = |ip: &str, state: HostState, cdn: Option<&str>| {
+            let host = HostResult {
+                time: example_time(),
+                ..HostResult::now(ip.parse().unwrap(), state, ["cdn.example"].iter().copied())
+            };
+            match cdn {
+                Some(name) => host.behind(name),
+                None => host,
+            }
+        };
+        let hosts = [
+            // A host behind a CDN that answered on 443, and one where nothing
+            // was open on ports 80 and 443.
+            record("192.0.2.1", HostState::Limited, Some("cloudflare")),
+            record("192.0.2.2", HostState::Limited, Some("fastly")),
+        ];
+        let xml = document(&scan(ScanMethod::Connect), &results, &hosts);
+
+        let xml = Document::parse(&xml).unwrap();
+        let hosts: Vec<roxmltree::Node> = xml
+            .descendants()
+            .filter(|node| node.has_tag_name("host"))
+            .collect();
+        assert_eq!(hosts.len(), 2);
+        let script = |host: roxmltree::Node| -> (String, String) {
+            let node = host
+                .descendants()
+                .find(|node| node.has_tag_name("script"))
+                .unwrap();
+            (
+                node.attribute("id").unwrap().to_owned(),
+                node.attribute("output").unwrap().to_owned(),
+            )
+        };
+        let status = |host: roxmltree::Node, attribute: &str| -> String {
+            host.children()
+                .find(|node| node.has_tag_name("status"))
+                .unwrap()
+                .attribute(attribute)
+                .unwrap()
+                .to_owned()
+        };
+
+        // The host with a port keeps its port and says which CDN it is behind.
+        assert_eq!(status(hosts[0], "state"), "up");
+        assert_eq!(status(hosts[0], "reason"), "syn-ack");
+        assert_eq!(
+            script(hosts[0]),
+            ("cdn".to_owned(), "cloudflare".to_owned())
+        );
+        assert!(hosts[0].descendants().any(|node| node.has_tag_name("port")));
+
+        // One with nothing open was still scanned: empty ports, and the
+        // reason says why only two ports were scanned.
+        assert_eq!(status(hosts[1], "state"), "up");
+        assert_eq!(status(hosts[1], "reason"), "cdn-limited");
+        assert_eq!(script(hosts[1]), ("cdn".to_owned(), "fastly".to_owned()));
+        assert!(hosts[1]
+            .descendants()
+            .any(|node| node.has_tag_name("ports")));
+        assert!(!hosts[1].descendants().any(|node| node.has_tag_name("port")));
+
+        let finished = xml
+            .descendants()
+            .find(|node| node.has_tag_name("finished"))
+            .unwrap();
+        assert_eq!(
+            finished.attribute("summary"),
+            Some("3 addresses scanned, 1 with results, 2 cut down by a CDN")
+        );
+        let counts = xml
+            .descendants()
+            .find(|node| node.has_tag_name("hosts"))
+            .unwrap();
+        assert_eq!(counts.attribute("up"), Some("2"));
+        assert_eq!(counts.attribute("down"), Some("0"));
     }
 
     #[test]

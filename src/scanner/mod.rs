@@ -55,6 +55,11 @@ use tokio::time::{sleep, timeout};
 /// polls to about a millisecond on Linux.
 const WORK_PER_TURN: usize = 128;
 
+/// The ports that a scan scans, in order, without the ports in `exclude_ports`.
+pub fn ports_for(strategy: &PortStrategy, exclude_ports: &[u16]) -> Vec<u16> {
+    filter_excluded_ports(strategy.order(), exclude_ports)
+}
+
 /// Keeps the generated order, including duplicate ports, while removing exclusions.
 // Keep the bitmap out of the async polling frame, which runs on every wake.
 #[inline(never)]
@@ -397,7 +402,7 @@ impl Scanner {
     /// The ports that are scanned on each address. A random order is another
     /// one each time.
     pub fn ports(&self) -> Vec<u16> {
-        filter_excluded_ports(self.port_strategy.order(), &self.exclude_ports)
+        ports_for(&self.port_strategy, &self.exclude_ports)
     }
 
     /// Runs scan_range with chunk sizes

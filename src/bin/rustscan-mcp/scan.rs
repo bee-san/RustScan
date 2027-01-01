@@ -3,12 +3,14 @@
 //! The scan runs in-process through the library: [`Scanner`] with a [`PortStrategy`] picked
 //! from the ports, and the scripting engine for hosts with open ports.
 
+use std::collections::HashSet;
 use std::convert::TryFrom;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 use rustscan::address::{parse_targets, STDIN_TARGET};
+use rustscan::cdn::CdnTable;
 use rustscan::input::{parse_ports, parse_ranges, Opts, PortRanges, ScanOrder, ScriptsRequired};
 use rustscan::port_strategy::PortStrategy;
 use rustscan::scanner::{HostScan, Scanner};
@@ -161,6 +163,13 @@ pub struct ScanParams {
     /// Ports that host discovery connects to, in the same format as `ports`, such as
     /// `22,80,443`. Default `22,80,443`. Needs `host_discovery`.
     pub discovery_ports: Option<String>,
+    /// Scan only ports 80 and 443 on addresses that belong to a CDN or WAF (Cloudflare,
+    /// Fastly, CloudFront, and `cdn_ranges`), like `--cdn-http-only`. Off by default. The
+    /// hosts that were cut down are listed in `cdn_limited_hosts`.
+    pub cdn_http_only: Option<bool>,
+    /// More address ranges for `cdn_http_only`, as lines of `<cidr> <name>`, the format of
+    /// the file `--cdn-ranges` takes. The built-in ranges are used as well.
+    pub cdn_ranges: Option<String>,
 }
 
 impl ScanParams {
@@ -253,6 +262,12 @@ impl ScanParams {
             None => rustscan::discovery::DEFAULT_PORTS.to_vec(),
         };
 
+        let cdn_http_only = self.cdn_http_only.unwrap_or(false);
+        if self.cdn_ranges.is_some() && !cdn_http_only {
+            return Err("`cdn_ranges` needs `cdn_http_only`".to_owned());
+        }
+        let cdn_ranges = self.cdn_ranges.unwrap_or_default();
+
         Ok(ScanRequest {
             hosts,
             ports,
@@ -270,6 +285,8 @@ impl ScanParams {
             script_timeout_secs,
             host_discovery,
             discovery_ports,
+            cdn_http_only,
+            cdn_ranges,
         })
     }
 }
@@ -293,6 +310,8 @@ pub struct ScanRequest {
     pub script_timeout_secs: u64,
     pub host_discovery: bool,
     pub discovery_ports: Vec<u16>,
+    pub cdn_http_only: bool,
+    pub cdn_ranges: String,
 }
 
 impl ScanRequest {
@@ -336,6 +355,10 @@ pub struct ScanOptions {
     pub host_discovery: bool,
     /// The ports that host discovery probed.
     pub discovery_ports: Vec<u16>,
+    /// Whether hosts behind a CDN or WAF were scanned only on ports 80 and 443.
+    pub cdn_http_only: bool,
+    /// The extra address ranges that `cdn_http_only` used, as they were given.
+    pub cdn_ranges: String,
 }
 
 /// What one run of a script did.
@@ -387,6 +410,15 @@ pub struct HostReport {
     pub scripts: Vec<ScriptRun>,
 }
 
+/// A host that is behind a CDN or WAF.
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct CdnHost {
+    pub ip: String,
+    /// The CDN or WAF, as named in the ranges: `cloudflare`, `fastly`,
+    /// `cloudfront`, or a name from `cdn_ranges`.
+    pub cdn: String,
+}
+
 /// What the `scan` tool returns.
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct ScanReport {
@@ -401,7 +433,12 @@ pub struct ScanReport {
     /// that they are up. They were not scanned. Empty when host discovery did
     /// not run.
     pub skipped_hosts: Vec<String>,
-    /// How many ports were tried on each address.
+    /// The addresses that are behind a CDN or WAF. With `cdn_http_only`, only
+    /// ports 80 and 443 (of the ports you named) were scanned on them. Empty
+    /// when `cdn_http_only` is false.
+    pub cdn_limited_hosts: Vec<CdnHost>,
+    /// How many ports were tried on each address that is not in
+    /// `cdn_limited_hosts`.
     pub ports_per_host: usize,
     /// Targets that could not be resolved, scripts that were skipped, and other warnings.
     pub warnings: Vec<String>,
@@ -495,32 +532,80 @@ pub fn run_scan(request: &ScanRequest) -> Result<ScanReport, String> {
         probed_open = found.open_ports;
     }
 
-    let scanner = Scanner::new(
-        &scan_ips,
-        batch_size,
-        timeout,
-        request.tries,
-        request.greppable,
-        request.port_strategy(),
-        false,
-        request.exclude_ports.clone(),
-        request.udp,
-    )
-    // One host at a time, so that the hosts that finish before the time limit
-    // are in the answer even when the scan runs out of time.
-    .with_host_group(1);
+    // `cdn_http_only`: the addresses behind a CDN or WAF are scanned on ports
+    // 80 and 443 only, after the others.
+    let scanned_ports = request.port_strategy().order();
+    let (normal_ips, cdn_ips, cdn_limited, narrow) = if request.cdn_http_only {
+        let table = if request.cdn_ranges.trim().is_empty() {
+            CdnTable::builtin().clone()
+        } else {
+            CdnTable::with_ranges(&request.cdn_ranges)
+                .map_err(|error| format!("`cdn_ranges`: {error}"))?
+        };
+        let narrow: Vec<u16> = scanned_ports
+            .iter()
+            .copied()
+            .filter(|port| matches!(port, 80 | 443) && !request.exclude_ports.contains(port))
+            .collect();
+        let limited = table.limited_hosts(&scan_ips, &narrow);
+        let behind: HashSet<IpAddr> = limited.hosts.iter().map(|host| host.ip).collect();
+        let normal = scan_ips
+            .iter()
+            .copied()
+            .filter(|ip| !behind.contains(ip))
+            .collect();
+        let cdn = scan_ips
+            .iter()
+            .copied()
+            .filter(|ip| behind.contains(ip))
+            .collect();
+        (normal, cdn, limited.hosts, narrow)
+    } else {
+        (scan_ips.clone(), Vec::new(), Vec::new(), Vec::new())
+    };
+
+    let scanner = |ips: &[IpAddr], strategy: PortStrategy| {
+        Scanner::new(
+            ips,
+            batch_size,
+            timeout,
+            request.tries,
+            request.greppable,
+            strategy,
+            false,
+            request.exclude_ports.clone(),
+            request.udp,
+        )
+        // One host at a time, so that the hosts that finish before the time
+        // limit are in the answer even when the scan runs out of time.
+        .with_host_group(1)
+    };
+    let mut scanners = vec![scanner(&normal_ips, request.port_strategy())];
+    if !cdn_ips.is_empty() && !narrow.is_empty() {
+        let strategy = PortStrategy::pick(&None, Some(narrow), ScanOrder::Serial);
+        scanners.push(scanner(&cdn_ips, strategy));
+    }
 
     let mut done: Vec<HostScan> = Vec::new();
     let mut on_host_done = |host: HostScan| done.push(host);
-    let timed_out = runtime
-        .block_on(async {
-            tokio::time::timeout(
-                Duration::from_secs(request.scan_timeout_secs),
-                scanner.run_with_hosts(&mut on_host_done),
-            )
-            .await
-        })
-        .is_err();
+    let deadline = Duration::from_secs(request.scan_timeout_secs);
+    let scan_started = Instant::now();
+    let mut timed_out = false;
+    for scanner in &scanners {
+        let remaining = deadline.saturating_sub(scan_started.elapsed());
+        if remaining.is_zero() {
+            timed_out = true;
+            break;
+        }
+        timed_out = runtime
+            .block_on(async {
+                tokio::time::timeout(remaining, scanner.run_with_hosts(&mut on_host_done)).await
+            })
+            .is_err();
+        if timed_out {
+            break;
+        }
+    }
     done.sort_unstable_by_key(|host| host.ip);
 
     let mut hosts = Vec::new();
@@ -544,7 +629,6 @@ pub fn run_scan(request: &ScanRequest) -> Result<ScanReport, String> {
     }
     // Open ports that host discovery probes found belong in the results too,
     // when they are among the ports that are scanned.
-    let scanned_ports = request.port_strategy().order();
     for socket in &probed_open {
         if !scanned_ports.contains(&socket.port()) {
             continue;
@@ -584,9 +668,18 @@ pub fn run_scan(request: &ScanRequest) -> Result<ScanReport, String> {
             script_timeout_secs: request.script_timeout_secs,
             host_discovery: request.host_discovery,
             discovery_ports: request.discovery_ports.clone(),
+            cdn_http_only: request.cdn_http_only,
+            cdn_ranges: request.cdn_ranges.clone(),
         },
         addresses: scan_ips.iter().map(ToString::to_string).collect(),
         skipped_hosts,
+        cdn_limited_hosts: cdn_limited
+            .iter()
+            .map(|host| CdnHost {
+                ip: host.ip.to_string(),
+                cdn: host.cdn.clone(),
+            })
+            .collect(),
         ports_per_host: request.port_count,
         warnings,
         timed_out,
@@ -925,9 +1018,15 @@ mod tests {
                 script_timeout_secs: 30,
                 host_discovery: false,
                 discovery_ports: rustscan::discovery::DEFAULT_PORTS.to_vec(),
+                cdn_http_only: false,
+                cdn_ranges: String::new(),
             },
             addresses: vec!["127.0.0.1".to_owned()],
             skipped_hosts: Vec::new(),
+            cdn_limited_hosts: vec![CdnHost {
+                ip: "192.0.2.7".to_owned(),
+                cdn: "cloudflare".to_owned(),
+            }],
             ports_per_host: 1,
             warnings: Vec::new(),
             timed_out: false,
@@ -943,8 +1042,45 @@ mod tests {
         assert_eq!(value["options"]["scripts"], "none");
         assert_eq!(value["options"]["host_discovery"], false);
         assert_eq!(value["options"]["discovery_ports"], json!([22, 80, 443]));
+        assert_eq!(value["options"]["cdn_http_only"], false);
         assert_eq!(value["addresses"], json!(["127.0.0.1"]));
         assert_eq!(value["skipped_hosts"], json!([]));
+        assert_eq!(
+            value["cdn_limited_hosts"],
+            json!([{ "ip": "192.0.2.7", "cdn": "cloudflare" }])
+        );
         assert_eq!(value["timed_out"], false);
+    }
+
+    #[test]
+    fn cdn_options_are_off_by_default_and_take_ranges() {
+        let request = params(json!({ "hosts": "127.0.0.1" }))
+            .into_request()
+            .unwrap();
+        assert!(!request.cdn_http_only);
+        assert!(request.cdn_ranges.is_empty());
+
+        let request = params(json!({
+            "hosts": "127.0.0.1",
+            "cdn_http_only": true,
+            "cdn_ranges": "203.0.113.0/24 test"
+        }))
+        .into_request()
+        .unwrap();
+        assert!(request.cdn_http_only);
+        assert_eq!(request.cdn_ranges, "203.0.113.0/24 test");
+
+        // Ranges without the option that uses them are an error, as on the
+        // command line.
+        let error = params(json!({
+            "hosts": "127.0.0.1",
+            "cdn_ranges": "203.0.113.0/24 test"
+        }))
+        .into_request()
+        .unwrap_err();
+        assert!(
+            error.contains("`cdn_ranges` needs `cdn_http_only`"),
+            "{error}"
+        );
     }
 }

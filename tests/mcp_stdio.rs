@@ -330,6 +330,89 @@ fn scan_with_host_discovery_scans_the_host_that_answers() {
 }
 
 #[test]
+fn scan_with_cdn_http_only_cuts_down_the_hosts_in_the_ranges() {
+    let port = open_listener();
+    let mut client = initialized_client();
+
+    // 127.0.0.1 is put behind a CDN of the caller's own, and the only port
+    // asked for is not 80 or 443: nothing is scanned on it, and the answer
+    // says which CDN it is behind.
+    let result = client.call_tool(
+        "scan",
+        json!({
+            "hosts": "127.0.0.1",
+            "ports": port.to_string(),
+            "cdn_http_only": true,
+            "cdn_ranges": "127.0.0.1/32 testcdn",
+            "scan_timeout_secs": 30,
+        }),
+    );
+    assert_eq!(result["isError"], false, "{}", result);
+    let report = &result["structuredContent"];
+    assert_eq!(report["options"]["cdn_http_only"], true, "{}", result);
+    assert_eq!(
+        report["options"]["cdn_ranges"], "127.0.0.1/32 testcdn",
+        "{}",
+        result
+    );
+    assert_eq!(
+        report["cdn_limited_hosts"],
+        json!([{ "ip": "127.0.0.1", "cdn": "testcdn" }]),
+        "{}",
+        result
+    );
+    let hosts = report["hosts"].as_array().expect("hosts is a list");
+    assert_eq!(hosts.len(), 0, "{}", result);
+    assert_text_matches(&result);
+
+    // Without cdn_http_only the same host is scanned as usual.
+    let result = client.call_tool(
+        "scan",
+        json!({ "hosts": "127.0.0.1", "ports": port.to_string() }),
+    );
+    assert_eq!(result["isError"], false, "{}", result);
+    let report = &result["structuredContent"];
+    assert_eq!(report["options"]["cdn_http_only"], false, "{}", result);
+    assert_eq!(report["cdn_limited_hosts"], json!([]), "{}", result);
+    let hosts = report["hosts"].as_array().expect("hosts is a list");
+    assert_eq!(hosts.len(), 1, "{}", result);
+    assert_eq!(hosts[0]["open_ports"], json!([port]), "{}", result);
+
+    // Ranges without the option are an error, like on the command line.
+    let result = client.call_tool(
+        "scan",
+        json!({
+            "hosts": "127.0.0.1",
+            "ports": port.to_string(),
+            "cdn_ranges": "127.0.0.1/32 testcdn",
+        }),
+    );
+    assert_eq!(result["isError"], true, "{}", result);
+    let message = result["content"][0]["text"].as_str().unwrap();
+    assert!(
+        message.contains("`cdn_ranges` needs `cdn_http_only`"),
+        "{}",
+        message
+    );
+
+    // A range line that is not one is a tool error too.
+    let result = client.call_tool(
+        "scan",
+        json!({
+            "hosts": "127.0.0.1",
+            "ports": port.to_string(),
+            "cdn_http_only": true,
+            "cdn_ranges": "not a range",
+        }),
+    );
+    assert_eq!(result["isError"], true, "{}", result);
+    let message = result["content"][0]["text"].as_str().unwrap();
+    assert!(message.contains("`cdn_ranges`"), "{}", message);
+
+    assert_eq!(client.shut_down().code(), Some(0));
+}
+
+#[test]
 fn scan_reports_bad_arguments_as_tool_errors() {
     let mut client = initialized_client();
 
