@@ -119,7 +119,8 @@ fn host_names<'n>(names: impl IntoIterator<Item = &'n str>) -> Vec<String> {
 }
 
 /// A host as a whole, rather than one of its ports: a host that answered host
-/// discovery but had no open ports, or one that host discovery skipped.
+/// discovery but had no open ports, one that host discovery skipped, or one
+/// that is behind a CDN or WAF and was only scanned on ports 80 and 443.
 ///
 /// These have no `port` and no `protocol`. In CSV, those two cells are empty.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -131,13 +132,17 @@ pub struct HostResult {
     /// only the address.
     pub hostnames: Vec<String>,
     pub state: HostState,
+    /// The CDN or WAF the host is behind, for a host whose state is
+    /// [`HostState::Limited`]. Left out of the JSON when there is none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cdn: Option<String>,
     /// When host discovery found the host, or gave up on it. In JSON and CSV,
     /// in UTC with milliseconds, such as `2026-12-25T21:30:00.123Z`.
     #[serde(serialize_with = "serialize_time")]
     pub time: SystemTime,
 }
 
-/// What host discovery said about a host, for a [`HostResult`].
+/// What a host record says about a host, for a [`HostResult`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 #[non_exhaustive]
@@ -149,6 +154,9 @@ pub enum HostState {
     /// No host discovery probe answered, so the host was not scanned. A host
     /// behind a firewall that drops the probes looks like this too.
     Skipped,
+    /// The host is behind a CDN or WAF: only ports 80 and 443 (of the ports
+    /// the user named) were scanned on it. Its `cdn` says which one.
+    Limited,
 }
 
 impl HostState {
@@ -156,6 +164,7 @@ impl HostState {
         match self {
             Self::Up => "up",
             Self::Skipped => "skipped",
+            Self::Limited => "limited",
         }
     }
 }
@@ -168,8 +177,16 @@ impl HostResult {
             ip,
             hostnames: host_names(names),
             state,
+            cdn: None,
             time: SystemTime::now(),
         }
+    }
+
+    /// Adds the CDN or WAF that the host is behind.
+    #[must_use]
+    pub fn behind(mut self, cdn: &str) -> Self {
+        self.cdn = Some(printable(cdn));
+        self
     }
 
     /// The record as one line of JSON, without the line break.
@@ -281,6 +298,41 @@ mod tests {
             closed.json_line(),
             r#"{"ip":"2001:db8::1","hostnames":[],"port":65535,"protocol":"udp","state":"closed","time":"2026-12-25T21:30:00.123Z"}"#
         );
+    }
+
+    #[test]
+    fn a_limited_host_record_names_the_cdn() {
+        let limited = HostResult {
+            time: example_time(),
+            ..HostResult::now(
+                "192.0.2.7".parse().unwrap(),
+                HostState::Limited,
+                ["web.example"].iter().copied(),
+            )
+            .behind("cloudflare")
+        };
+        assert_eq!(
+            limited.json_line(),
+            r#"{"ip":"192.0.2.7","hostnames":["web.example"],"state":"limited","cdn":"cloudflare","time":"2026-12-25T21:30:00.123Z"}"#
+        );
+
+        // A host record without a CDN has no `cdn` field at all.
+        let up = HostResult {
+            time: example_time(),
+            ..HostResult::now(
+                "192.0.2.8".parse().unwrap(),
+                HostState::Up,
+                [].iter().copied(),
+            )
+        };
+        assert_eq!(
+            up.json_line(),
+            r#"{"ip":"192.0.2.8","hostnames":[],"state":"up","time":"2026-12-25T21:30:00.123Z"}"#
+        );
+
+        // A name can be anything the user wrote in their range file.
+        let odd = limited.clone().behind("\u{1b}[31mred\u{7}");
+        assert_eq!(odd.cdn.as_deref(), Some("\u{fffd}[31mred\u{fffd}"));
     }
 
     #[test]

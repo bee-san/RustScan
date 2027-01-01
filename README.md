@@ -56,6 +56,7 @@ Some antivirus programs flag RustScan as a "hacktool", "riskware" or "potentiall
 - Automatically pipes ports into Nmap.
 - An MCP server, so an AI assistant can run scans. See [MCP server](docs/mcp.md).
 - Starts with the hosts that are up, so dead addresses cost nothing. See [Finding the hosts that are up first](docs/host-discovery.md).
+- Spots addresses that belong to a CDN or WAF and scans only ports 80 and 443 on them. See [Only 80 and 443 on CDN addresses](docs/cdn.md).
 
 ## ‼️ Important Links
 
@@ -73,6 +74,7 @@ Some antivirus programs flag RustScan as a "hacktool", "riskware" or "potentiall
 |                                          | :stopwatch: [Adaptive Timing](docs/adaptive-timing.md) |                           |
 |                                          | :desktop_computer: [Interactive Mode](docs/interactive-mode.md) |                           |
 |                                          | :robot: [MCP Server](docs/mcp.md) |                           |
+|                                          | :shield: [CDN Addresses](docs/cdn.md) |                           |
 
 ## 🙋 Table of Contents
 
@@ -86,6 +88,7 @@ Some antivirus programs flag RustScan as a "hacktool", "riskware" or "potentiall
 - 🖥️ [Interactive Mode](docs/interactive-mode.md)
 - 🤖 [MCP Server](docs/mcp.md)
 - 🌐 [Scanning Through a Proxy](docs/proxies.md)
+- 🛡️ [Only 80 and 443 on CDN addresses](docs/cdn.md)
 - 🦜 [Discord][discord]
 - 🤸 [Usage][usage-1]
 
@@ -198,6 +201,21 @@ rustscan -a 10.0.0.0/16 --host-discovery
 
 See [Finding the hosts that are up first](docs/host-discovery.md) for how it
 decides, the hosts it skipped, and when it does not help.
+
+## Only 80 and 443 on CDN addresses
+
+A host behind Cloudflare, Fastly or CloudFront answers on the CDN's ports, not
+its own. `--cdn-http-only` recognises those addresses from the ranges the
+providers publish and scans only ports 80 and 443 on them; `--list-cdn` only
+says which CDN or WAF an address belongs to:
+
+```console
+rustscan -a hosts.txt --cdn-http-only
+rustscan -a hosts.txt --list-cdn
+```
+
+See [Only 80 and 443 on CDN addresses](docs/cdn.md) for which ranges count,
+what happens when you name ports, and how to add your own ranges.
 
 ## Using RustScan with other programs
 

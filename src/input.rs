@@ -435,6 +435,43 @@ pub struct Opts {
     )]
     pub list_hosts: bool,
 
+    /// Scan only ports 80 and 443 on addresses that belong to a CDN or WAF:
+    /// Cloudflare, Fastly, CloudFront, and the ranges in --cdn-ranges. Other
+    /// addresses are scanned as usual. If you name ports, the CDN addresses
+    /// are scanned only on the ones of 80 and 443 that you named, and on none
+    /// when you named neither. See docs/cdn.md.
+    #[arg(long)]
+    pub cdn_http_only: bool,
+
+    /// Print each address and the CDN or WAF it belongs to, one per line, and
+    /// scan nothing. An address that belongs to none is printed with "none".
+    /// A target that you gave by name is printed with that name.
+    #[arg(
+        long,
+        conflicts_with_all = [
+            "host_port",
+            "closed",
+            "tui",
+            "scripts_output",
+            "nse",
+            "nuclei",
+            "output_json",
+            "output_csv",
+            "output_xml",
+            "command",
+            "host_discovery",
+            "list_hosts",
+            "cdn_http_only"
+        ]
+    )]
+    pub list_cdn: bool,
+
+    /// A file of more address ranges for --cdn-http-only and --list-cdn: one
+    /// "address range name" per line, such as "203.0.113.0/24 my-cdn". They
+    /// are used together with the ranges that ship with RustScan.
+    #[arg(long, value_name = "FILE")]
+    pub cdn_ranges: Option<PathBuf>,
+
     /// The order of scanning to be performed. The "serial" option will
     /// scan ports in ascending order while the "random" option will scan
     /// ports randomly.
@@ -826,6 +863,87 @@ impl Opts {
         }
     }
 
+    /// Checks the options of `--cdn-http-only` and `--list-cdn`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for `--cdn-ranges` on its own, for UDP and the
+    /// interactive mode, which can't be limited to ports 80 and 443, and for
+    /// what `--list-cdn` can't be used with.
+    pub fn validate_cdn(&self) -> Result<(), String> {
+        if self.cli_args.contains("cdn_ranges") && !self.cdn_http_only && !self.list_cdn {
+            return Err(
+                "--cdn-ranges needs --cdn-http-only or --list-cdn. Remove --cdn-ranges, or \
+                 add one of them."
+                    .to_owned(),
+            );
+        }
+        if !self.cdn_http_only {
+            return Ok(());
+        }
+        if self.list_hosts {
+            return Err(
+                "--list-hosts scans nothing, so it can't be used with --cdn-http-only. Remove \
+                 one of them."
+                    .to_owned(),
+            );
+        }
+        if self.udp {
+            return Err(
+                "--cdn-http-only limits the ports to the TCP ports 80 and 443, so it can't be \
+                 used with --udp. Remove one of them."
+                    .to_owned(),
+            );
+        }
+        if self.is_interactive() {
+            return Err(
+                "--tui doesn't show which hosts are behind a CDN. Remove --tui, or scan \
+                 without --cdn-http-only."
+                    .to_owned(),
+            );
+        }
+        Ok(())
+    }
+
+    /// Checks that `--list-cdn` does not ask for anything only a port scan
+    /// would do.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error that names the other option.
+    pub fn validate_list_cdn(&self) -> Result<(), String> {
+        if !self.list_cdn {
+            return Ok(());
+        }
+        let output = self.outputs().next().map(|(format, _)| format.option());
+        let conflicts = [
+            (self.host_port, Some("--host-port")),
+            (self.closed, Some("--closed")),
+            (self.nse.is_some(), Some("--nse")),
+            (self.nuclei.is_some(), Some("--nuclei")),
+            (self.is_interactive(), Some("--tui")),
+            (
+                self.scripts_output == ScriptsOutput::Json,
+                Some("--scripts-output json"),
+            ),
+            (!self.command.is_empty(), Some("arguments after --")),
+            (output.is_some(), output),
+            (
+                self.host_discovery || self.list_hosts,
+                Some("--host-discovery or --list-hosts"),
+            ),
+            (self.cdn_http_only, Some("--cdn-http-only")),
+        ];
+        match conflicts.iter().find(|(is_given, _)| *is_given) {
+            Some((_, Some(option))) => Err(format!(
+                "--list-cdn only says which CDN or WAF an address belongs to and scans nothing, \
+                 so it can't be used with {option}. Remove one of them from the command line or \
+                 the config file."
+            )),
+            _ => Ok(()),
+        }
+    }
+
     /// The formats to write the results in, and the files to write them to.
     pub fn outputs(&self) -> impl Iterator<Item = (OutputFormat, &Path)> {
         let outputs = [
@@ -967,6 +1085,7 @@ impl Opts {
         !self.greppable
             && !self.prints_only_ports()
             && !self.list_hosts
+            && !self.list_cdn
             && (is_selected || self.nse.is_some())
     }
 
@@ -1086,7 +1205,9 @@ impl Opts {
             scan_type,
             adaptive,
             host_discovery,
-            list_hosts
+            list_hosts,
+            cdn_http_only,
+            list_cdn
         );
     }
 
@@ -1117,7 +1238,8 @@ impl Opts {
             host_group,
             stop_after,
             proxy,
-            discovery_ports
+            discovery_ports,
+            cdn_ranges
         );
     }
 
@@ -1249,6 +1371,9 @@ impl Default for Opts {
             host_discovery: false,
             discovery_ports: None,
             list_hosts: false,
+            cdn_http_only: false,
+            list_cdn: false,
+            cdn_ranges: None,
             cli_args: HashSet::new(),
         }
     }
@@ -1302,6 +1427,9 @@ pub struct Config {
     #[serde(default, deserialize_with = "deserialize_ports")]
     discovery_ports: Option<Vec<u16>>,
     list_hosts: Option<bool>,
+    cdn_http_only: Option<bool>,
+    list_cdn: Option<bool>,
+    cdn_ranges: Option<PathBuf>,
 }
 
 #[cfg(not(tarpaulin_include))]
@@ -1337,6 +1465,9 @@ impl Config {
     /// host_discovery = true
     /// discovery_ports = "22,80,443"
     /// list_hosts = false
+    /// cdn_http_only = true
+    /// cdn_ranges = "/home/you/cdn-ranges.txt"
+    /// list_cdn = false
     ///
     /// output_json = "scan.jsonl"
     /// output_csv = "scan.csv"
@@ -1472,6 +1603,9 @@ mod tests {
                 host_discovery: None,
                 discovery_ports: None,
                 list_hosts: None,
+                cdn_http_only: None,
+                list_cdn: None,
+                cdn_ranges: None,
             }
         }
     }
@@ -2698,6 +2832,166 @@ mod tests {
                 short,
                 help
             );
+        }
+    }
+
+    #[test]
+    fn cdn_options_are_off_by_default_and_work_from_the_config_file() {
+        let opts = merged(&[], "");
+        assert!(!opts.cdn_http_only && !opts.list_cdn && opts.cdn_ranges.is_none());
+
+        let opts = merged(&["--cdn-http-only"], "");
+        assert!(opts.cdn_http_only && !opts.list_cdn);
+        assert_eq!(opts.validate_cdn(), Ok(()));
+        // Scripts still run on the open ports that are found.
+        assert!(opts.runs_scripts());
+
+        let config = "cdn_http_only = true\ncdn_ranges = '/tmp/ranges.txt'";
+        let opts = merged(&[], config);
+        assert!(opts.cdn_http_only);
+        assert_eq!(
+            opts.cdn_ranges.as_deref(),
+            Some(Path::new("/tmp/ranges.txt"))
+        );
+        assert_eq!(opts.validate_cdn(), Ok(()));
+
+        // The command line wins over the config file.
+        let opts = merged(&["--cdn-ranges", "/tmp/other.txt"], config);
+        assert_eq!(
+            opts.cdn_ranges.as_deref(),
+            Some(Path::new("/tmp/other.txt"))
+        );
+
+        let opts = merged(&[], "list_cdn = true");
+        assert!(opts.list_cdn && !opts.cdn_http_only && !opts.runs_scripts());
+        assert_eq!(opts.validate_list_cdn(), Ok(()));
+    }
+
+    #[test]
+    fn cdn_ranges_need_the_option_that_uses_them() {
+        let opts = merged(&["--cdn-ranges", "/tmp/x"], "");
+        let error = opts.validate_cdn().unwrap_err();
+        assert!(error.contains("--cdn-ranges"), "{}", error);
+        assert!(error.contains("--cdn-http-only"), "{}", error);
+
+        for args in [
+            &["--cdn-http-only", "--cdn-ranges", "/tmp/x"][..],
+            &["--list-cdn", "--cdn-ranges", "/tmp/x"],
+        ] {
+            assert_eq!(merged(args, "").validate_cdn(), Ok(()), "{:?}", args);
+        }
+        // In the config file alone it is left alone, like the other options
+        // of a feature that is off.
+        let opts = merged(&[], "cdn_ranges = '/tmp/x'");
+        assert_eq!(opts.validate_cdn(), Ok(()));
+    }
+
+    #[test]
+    fn cdn_http_only_refuses_what_it_cannot_do() {
+        for (args, expected) in [
+            (&["--cdn-http-only", "--udp"][..], "--udp"),
+            (&["--cdn-http-only", "--list-hosts"], "--list-hosts"),
+            (&["--cdn-http-only", "--tui"], "--tui"),
+        ] {
+            let opts = merged(args, "");
+            let error = opts.validate_cdn().unwrap_err();
+            assert!(error.contains(expected), "{:?}: {}", args, error);
+        }
+
+        // From the config file too.
+        let opts = merged(&[], "cdn_http_only = true\nudp = true");
+        assert!(opts.validate_cdn().is_err());
+        let opts = merged(&[], "cdn_http_only = true\nlist_hosts = true");
+        assert!(opts.validate_cdn().is_err());
+
+        // Options that fit.
+        for args in [
+            &[][..],
+            &["-g"],
+            &["--scan-type", "syn"],
+            &["--proxy", "socks5://127.0.0.1"],
+            &["--adaptive"],
+            &["--host-discovery"],
+            &["--host-port"],
+            &["--closed"],
+            &["--scripts", "none"],
+            &["--nse", "vuln"],
+            &["--output-json", "-"],
+            &["--stop-after", "1"],
+            &["--interval", "10"],
+            &["-p", "80,443"],
+            &["-e", "443"],
+            &["--top"],
+        ] {
+            let opts = merged(&[&["--cdn-http-only"][..], args].concat(), "");
+            assert_eq!(opts.validate_cdn(), Ok(()), "{:?}", args);
+        }
+    }
+
+    #[test]
+    fn list_cdn_leaves_out_everything_a_scan_would_do() {
+        for other in [
+            &["--host-port"][..],
+            &["--closed"],
+            &["--tui"],
+            &["--scripts-output", "json"],
+            &["--nse", "vuln"],
+            &["--nuclei", "templates"],
+            &["--output-json", "a"],
+            &["--output-csv", "-"],
+            &["--output-xml", "a"],
+            &["--", "-A"],
+            &["--host-discovery"],
+            &["--list-hosts"],
+            &["--cdn-http-only"],
+        ] {
+            let args = [&["rustscan", "--list-cdn"], other].concat();
+            assert!(Opts::try_read_from(args).is_err(), "{:?}", other);
+        }
+        // Options that fit, including ports, which are ignored.
+        for ok in [
+            &[][..],
+            &["-g"],
+            &["-p", "80,443"],
+            &["--scripts", "none"],
+            &["--udp"],
+            &["--cdn-ranges", "/tmp/x"],
+        ] {
+            let args = [&["--list-cdn"][..], ok].concat();
+            let opts = merged(&args, "");
+            assert_eq!(opts.validate_list_cdn(), Ok(()), "{:?}", ok);
+            assert!(!opts.runs_scripts());
+        }
+        // From the config file the other options are an error of ours.
+        for other in [
+            "output_json = 'a'",
+            "output_csv = '-'",
+            "nse = 'vuln'",
+            "closed = true",
+            "host_port = true",
+            "command = ['-A']",
+            "host_discovery = true",
+            "list_hosts = true",
+            "cdn_http_only = true",
+        ] {
+            let opts = merged(&[], &format!("list_cdn = true\n{other}"));
+            let error = opts.validate_list_cdn().unwrap_err();
+            assert!(error.contains("--list-cdn"), "{}: {}", other, error);
+        }
+    }
+
+    #[test]
+    fn the_help_says_what_the_cdn_options_do() {
+        let help = Opts::command().render_long_help().to_string();
+        for text in [
+            "--cdn-http-only",
+            "--list-cdn",
+            "--cdn-ranges",
+            "docs/cdn.md",
+            "80 and 443",
+            "CDN or WAF",
+        ] {
+            assert!(help.contains(text), "{:?} missing from: {}", text, help);
         }
     }
 }
