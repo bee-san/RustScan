@@ -4,7 +4,7 @@
 
 use rustscan::benchmark::{Benchmark, NamedTimer};
 use rustscan::cdn::{CdnTable, Limited};
-use rustscan::discovery::Discovery;
+use rustscan::discovery::{open_port_is_scanned, Discovery};
 use rustscan::input::{self, Config, Opts, ScanOrder, ScanType, ScriptsOutput, ScriptsRequired};
 use rustscan::output::printable;
 use rustscan::port_strategy::PortStrategy;
@@ -328,18 +328,28 @@ fn main() {
     // Ports that a host discovery probe found open are results too, when they
     // are among the ports that this scan scans.
     let scan_ports = scanner.ports();
-    if let Some(found) = &discovery {
-        for socket in &found.open_ports {
-            if !scan_ports.contains(&socket.port()) {
-                continue;
-            }
-            let status = PortStatus::Open(*socket);
-            if let Some(lines) = &mut host_port {
-                lines.print(status);
-            }
-            if let Some(report) = &mut report {
-                report.add(status);
-            }
+    let cdn_hosts: Vec<IpAddr> = cdn.as_ref().map_or_else(Vec::new, |limited| {
+        limited.hosts.iter().map(|host| host.ip).collect()
+    });
+    let cdn_ports: Vec<u16> = cdn
+        .as_ref()
+        .map_or_else(Vec::new, |limited| limited.ports.clone());
+    let discovered_open_ports: Vec<SocketAddr> =
+        discovery.as_ref().map_or_else(Vec::new, |found| {
+            found
+                .open_ports
+                .iter()
+                .copied()
+                .filter(|socket| open_port_is_scanned(*socket, &scan_ports, &cdn_hosts, &cdn_ports))
+                .collect()
+        });
+    for socket in &discovered_open_ports {
+        let status = PortStatus::Open(*socket);
+        if let Some(lines) = &mut host_port {
+            lines.print(status);
+        }
+        if let Some(report) = &mut report {
+            report.add(status);
         }
     }
     let wants_events = host_port.is_some() || report.is_some();
@@ -422,15 +432,10 @@ fn main() {
     }
     // A port that host discovery found open belongs in the list too, also
     // when the scan of the host ended before it got there.
-    if let Some(found) = &discovery {
-        for socket in &found.open_ports {
-            if !scan_ports.contains(&socket.port()) {
-                continue;
-            }
-            let ports = ports_per_ip.entry(socket.ip()).or_default();
-            if !ports.contains(&socket.port()) {
-                ports.push(socket.port());
-            }
+    for socket in &discovered_open_ports {
+        let ports = ports_per_ip.entry(socket.ip()).or_default();
+        if !ports.contains(&socket.port()) {
+            ports.push(socket.port());
         }
     }
 
