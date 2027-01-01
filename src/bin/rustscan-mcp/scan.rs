@@ -13,7 +13,7 @@ use rustscan::address::{parse_targets, STDIN_TARGET};
 use rustscan::cdn::CdnTable;
 use rustscan::input::{parse_ports, parse_ranges, Opts, PortRanges, ScanOrder, ScriptsRequired};
 use rustscan::port_strategy::PortStrategy;
-use rustscan::scanner::{HostScan, Scanner};
+use rustscan::scanner::{ports_for, HostScan, Scanner};
 use rustscan::scripts::{
     init_scripts, run_scripts, Host, ScriptEvent, ScriptResult, SelectedScripts,
 };
@@ -196,10 +196,10 @@ impl ScanParams {
 
         let ports = self.ports.unwrap_or_else(|| DEFAULT_PORTS.to_owned());
         let ranges = parse_ranges(&ports).map_err(|error| format!("`ports`: {error}"))?;
-        let port_count = ranges.ports().len();
-        if port_count > MAX_PORTS {
+        let named_port_count = ranges.ports().len();
+        if named_port_count > MAX_PORTS {
             return Err(format!(
-                "`ports` names {port_count} ports; the limit is {MAX_PORTS}"
+                "`ports` names {named_port_count} ports; the limit is {MAX_PORTS}"
             ));
         }
 
@@ -245,6 +245,11 @@ impl ScanParams {
             Some(text) => parse_ports(text).map_err(|error| format!("`exclude_ports`: {error}"))?,
             None => Vec::new(),
         };
+        let port_count = ranges
+            .ports()
+            .into_iter()
+            .filter(|port| !exclude_ports.contains(port))
+            .count();
 
         let host_discovery = self.host_discovery.unwrap_or(false);
         if self.discovery_ports.is_some() && !host_discovery {
@@ -330,6 +335,10 @@ impl ScanRequest {
                 PortStrategy::pick(&None, Some(ports), ScanOrder::Serial)
             }
         }
+    }
+
+    fn scanned_ports(&self) -> Vec<u16> {
+        ports_for(&self.port_strategy(), &self.exclude_ports)
     }
 }
 
@@ -534,7 +543,7 @@ pub fn run_scan(request: &ScanRequest) -> Result<ScanReport, String> {
 
     // `cdn_http_only`: the addresses behind a CDN or WAF are scanned on ports
     // 80 and 443 only, after the others.
-    let scanned_ports = request.port_strategy().order();
+    let scanned_ports = request.scanned_ports();
     let (normal_ips, cdn_ips, cdn_limited, narrow) = if request.cdn_http_only {
         let table = if request.cdn_ranges.trim().is_empty() {
             CdnTable::builtin().clone()
@@ -545,7 +554,7 @@ pub fn run_scan(request: &ScanRequest) -> Result<ScanReport, String> {
         let narrow: Vec<u16> = scanned_ports
             .iter()
             .copied()
-            .filter(|port| matches!(port, 80 | 443) && !request.exclude_ports.contains(port))
+            .filter(|port| matches!(port, 80 | 443))
             .collect();
         let limited = table.limited_hosts(&scan_ips, &narrow);
         let behind: HashSet<IpAddr> = limited.hosts.iter().map(|host| host.ip).collect();
@@ -958,6 +967,19 @@ mod tests {
         .into_request()
         .unwrap();
         assert_eq!(request.exclude_ports, [80, 8000, 8001, 8002]);
+        assert_eq!(request.port_count, 999);
+        assert_eq!(request.scanned_ports().len(), 999);
+        assert!(!request.scanned_ports().contains(&80));
+
+        let request = params(json!({
+            "hosts": "127.0.0.1",
+            "ports": "22,80,443",
+            "exclude_ports": "22,443"
+        }))
+        .into_request()
+        .unwrap();
+        assert_eq!(request.port_count, 1);
+        assert_eq!(request.scanned_ports(), [80]);
 
         let request = params(json!({ "hosts": "127.0.0.1", "exclude_ports": " " }))
             .into_request()
