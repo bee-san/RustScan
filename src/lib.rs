@@ -71,6 +71,8 @@ pub mod output;
 
 pub mod address;
 
+pub mod shard;
+
 pub mod generated {
     //! The UDP payloads for each port, which `build.rs` makes from `nmap-payloads`.
     include!(concat!(env!("OUT_DIR"), "/generated.rs"));

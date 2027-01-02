@@ -192,6 +192,7 @@ its ports follow; in a file, each host's record comes right after its ports.
 | `--host-discovery` | Works. Skipped hosts are host records too. | Works. |
 | `--cdn-http-only` | Works. Hosts behind a CDN are host records too, and CSV has the `cdn` column. | Works. |
 | `--max-open-ports-per-host` | Works. Stopped hosts are host records too, and CSV has the `stopped_after` column. | Works. |
+| `--shard` | Works. Each file has the results of that shard; see [Split a scan over machines](sharding.md#joining-the-results) for joining them. | Works. |
 
 If `-` is on the command line and the other option in the config file, or the other
 way round, the command line wins.

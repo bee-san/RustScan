@@ -201,6 +201,7 @@ and AWS's file is for identifying and allowing traffic from its services.
 | `--scripts`, `--nse`, `--nuclei`, `--closed` | Work, on the ports that were scanned. |
 | `--stop-after`, `--interval`, `--tries`, `--timeout`, `--batch-size` | Work. The two groups are scanned one after the other; `--stop-after` ends the first group's scan, and skips the second when it is reached. |
 | `--tui` | Error: the interactive mode has nowhere to say which hosts were cut down. `--accessible` turns it off, and then it works. |
+| `--shard` | Works. Addresses are classified on the shard's addresses; where the ports are split, a CDN address is scanned on port 80 or 443 only by the shards that have them. See [Split a scan over machines](sharding.md). |
 
 `rustscan-mcp` has `cdn_http_only` and `cdn_ranges` (the ranges as text, not a
 file), and lists the hosts it cut down in `cdn_limited_hosts`. See

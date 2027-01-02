@@ -58,6 +58,7 @@ Some antivirus programs flag RustScan as a "hacktool", "riskware" or "potentiall
 - Starts with the hosts that are up, so dead addresses cost nothing. See [Finding the hosts that are up first](docs/host-discovery.md).
 - Spots addresses that belong to a CDN or WAF and scans only ports 80 and 443 on them. See [Only 80 and 443 on CDN addresses](docs/cdn.md).
 - Stops scanning a host that answers on every port, so a firewall cannot fill the results. See [Stop on a host that answers on every port](docs/open-port-limit.md).
+- Shares one scan over several machines without them talking to each other. See [Split a scan over machines](docs/sharding.md).
 
 ## ‼️ Important Links
 
@@ -77,6 +78,7 @@ Some antivirus programs flag RustScan as a "hacktool", "riskware" or "potentiall
 |                                          | :robot: [MCP Server](docs/mcp.md) |                           |
 |                                          | :shield: [CDN Addresses](docs/cdn.md) |                           |
 |                                          | :octagonal_sign: [Open-Port Limit](docs/open-port-limit.md) |                           |
+|                                          | :scissors: [Split a Scan](docs/sharding.md) |                           |
 
 ## 🙋 Table of Contents
 
@@ -92,6 +94,7 @@ Some antivirus programs flag RustScan as a "hacktool", "riskware" or "potentiall
 - 🌐 [Scanning Through a Proxy](docs/proxies.md)
 - 🛡️ [Only 80 and 443 on CDN addresses](docs/cdn.md)
 - 🛑 [Stop on a host that answers on every port](docs/open-port-limit.md)
+- ✂️ [Split a scan over machines](docs/sharding.md)
 - 🦜 [Discord][discord]
 - 🤸 [Usage][usage-1]
 
@@ -219,6 +222,19 @@ rustscan -a hosts.txt --list-cdn
 
 See [Only 80 and 443 on CDN addresses](docs/cdn.md) for which ranges count,
 what happens when you name ports, and how to add your own ranges.
+
+## Split a scan over machines
+
+`--shard INDEX/TOTAL` scans one shard of a scan. Several machines run the same
+command with different shards and their results together cover every address
+and port once:
+
+```console
+rustscan -a 192.168.1.0/24 --output-json shard-1.jsonl --shard 1/4
+```
+
+See [Split a scan over machines](docs/sharding.md) for what is split, how a
+shard is worked out, and how to join the results.
 
 ## Using RustScan with other programs
 
