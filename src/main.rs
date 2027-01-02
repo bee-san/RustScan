@@ -1099,10 +1099,10 @@ fn print_opening(opts: &Opts) {
 The Modern Day Port Scanner."#;
 
     print_colored_or_plain(banner_gradient(s, GREEN_HUE), s);
-    let info = r#"________________________________________
-: http://discord.skerritt.blog         :
-: https://github.com/RustScan/RustScan :
- --------------------------------------"#;
+    let info = r#"_____________________________________________
+: https://characterdictionary.tokyo/discord :
+: https://github.com/RustScan/RustScan      :
+ --------------------------------------------"#;
     print_colored_or_plain(banner_gradient(info, YELLOW_HUE), info);
     funny_opening!();
 
