@@ -279,7 +279,10 @@ fn two_hosts_over_two_shards_each_scan_whole_hosts() {
         stdout
     );
 
-    // With host discovery, each shard probes only its own address.
+    // With host discovery, each shard probes only its own address. The probe
+    // port is one that answers on the host: a refused connection takes longer
+    // than the default timeout to be seen on Windows.
+    let probe = ports[0].to_string();
     let output = run(&[
         "-a",
         &hosts,
@@ -288,6 +291,8 @@ fn two_hosts_over_two_shards_each_scan_whole_hosts() {
         "--scripts",
         "none",
         "--host-discovery",
+        "--discovery-ports",
+        &probe,
         "--shard",
         "2/2",
         "--output-json",
