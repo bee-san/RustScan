@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 
 use crate::address::STDIN_TARGET;
 use crate::scanner::ProxyUrl;
+use crate::shard::{parse_shard, Shard};
 
 const LOWEST_PORT_NUMBER: u16 = 1;
 const TOP_PORT_NUMBER: u16 = 65535;
@@ -617,6 +618,15 @@ pub struct Opts {
     #[arg(long, value_name = "COUNT")]
     pub max_open_ports_per_host: Option<NonZeroUsize>,
 
+    /// Scan this shard of the scan: INDEX of TOTAL, counted from 1, such as
+    /// 1/4. Machines that run different shards don't talk to each other;
+    /// together they cover every address and port once. With at least as many
+    /// addresses as shards, each shard scans whole addresses (every port of
+    /// its own ones); with fewer, every shard scans every address on its
+    /// share of the ports. See docs/sharding.md.
+    #[arg(long, value_name = "INDEX/TOTAL", value_parser = parse_shard)]
+    pub shard: Option<Shard>,
+
     /// Connect through a SOCKS5 proxy. Examples: 'socks5://127.0.0.1:1080',
     /// 'socks5://user:password@proxy.example:1080'. Host names are still looked
     /// up by this computer. Scripts and Nmap don't use the proxy, so they are
@@ -926,6 +936,40 @@ impl Opts {
             return Err(
                 "--tui doesn't show which hosts were stopped after too many open ports. \
                  Remove --tui, or scan without --max-open-ports-per-host."
+                    .to_owned(),
+            );
+        }
+        Ok(())
+    }
+
+    /// Checks that the other options work with `--shard`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for the interactive mode and for the options that
+    /// scan nothing.
+    pub fn validate_shard(&self) -> Result<(), String> {
+        if self.shard.is_none() {
+            return Ok(());
+        }
+        if self.is_interactive() {
+            return Err(
+                "--tui doesn't show that this is one shard of a split scan. Remove --tui, or \
+                 scan without --shard."
+                    .to_owned(),
+            );
+        }
+        if self.list_hosts {
+            return Err(
+                "--list-hosts only lists the hosts that answer and scans no ports, so it can't \
+                 be used with --shard. Remove one of them."
+                    .to_owned(),
+            );
+        }
+        if self.list_cdn {
+            return Err(
+                "--list-cdn only says which CDN or WAF an address belongs to and scans nothing, \
+                 so it can't be used with --shard. Remove one of them."
                     .to_owned(),
             );
         }
@@ -1265,6 +1309,7 @@ impl Opts {
             host_group,
             stop_after,
             max_open_ports_per_host,
+            shard,
             proxy,
             discovery_ports,
             cdn_ranges
@@ -1394,6 +1439,7 @@ impl Default for Opts {
             interval: 0,
             stop_after: None,
             max_open_ports_per_host: None,
+            shard: None,
             proxy: None,
             scan_type: ScanType::Connect,
             adaptive: false,
@@ -1450,6 +1496,7 @@ pub struct Config {
     interval: Option<u64>,
     stop_after: Option<NonZeroUsize>,
     max_open_ports_per_host: Option<NonZeroUsize>,
+    shard: Option<Shard>,
     proxy: Option<ProxyUrl>,
     scan_type: Option<ScanType>,
     adaptive: Option<bool>,
@@ -1490,6 +1537,7 @@ impl Config {
     /// host_group = 16
     /// stop_after = 1
     /// max_open_ports_per_host = 100
+    /// shard = "1/4"
     /// proxy = "socks5://127.0.0.1:1080"
     /// scan_type = "connect"
     /// adaptive = true
@@ -1629,6 +1677,7 @@ mod tests {
                 interval: None,
                 stop_after: None,
                 max_open_ports_per_host: None,
+                shard: None,
                 proxy: None,
                 scan_type: None,
                 adaptive: None,
@@ -2282,6 +2331,93 @@ mod tests {
         let mut opts = Opts::try_read_from(args).unwrap();
         opts.merge(&toml::from_str(config).unwrap());
         opts
+    }
+
+    #[test]
+    fn parses_shard() {
+        let opts = merged(&["--shard", "2/4"], "");
+        assert_eq!(opts.shard.unwrap().to_string(), "2/4");
+
+        // Off by default.
+        assert_eq!(merged(&[], "").shard, None);
+
+        for bad in ["0/4", "5/4", "1/0", "1", "1/2/3", "a/b", "-1/4"] {
+            let args = ["rustscan", "-a", "127.0.0.1", "--shard", bad];
+            let error = Opts::try_parse_from(args).expect_err(bad);
+            if bad.starts_with('-') {
+                // clap takes it for an option; it is still refused.
+                continue;
+            }
+            assert!(error.to_string().contains("--shard"), "{}: {}", bad, error);
+        }
+        let error = Opts::try_parse_from(["rustscan", "-a", "127.0.0.1", "--shard=-1/4"])
+            .expect_err("-1/4");
+        assert!(error.to_string().contains("INDEX/TOTAL"), "{}", error);
+    }
+
+    #[test]
+    fn shard_can_be_set_in_the_config_file() {
+        let config: Config = toml::from_str("shard = \"2/4\"").unwrap();
+
+        let mut opts = Opts::try_read_from(["rustscan", "-a", "127.0.0.1"]).unwrap();
+        opts.merge(&config);
+        assert_eq!(opts.shard.unwrap().to_string(), "2/4");
+
+        // The command line wins.
+        let mut opts =
+            Opts::try_read_from(["rustscan", "-a", "127.0.0.1", "--shard", "1/4"]).unwrap();
+        opts.merge(&config);
+        assert_eq!(opts.shard.unwrap().to_string(), "1/4");
+
+        // A bad value in the configuration file is refused there too.
+        for bad in ["0/4", "5/4", "1/0", "1"] {
+            assert!(
+                toml::from_str::<Config>(&format!("shard = \"{bad}\"")).is_err(),
+                "{}",
+                bad
+            );
+        }
+    }
+
+    #[test]
+    fn the_shard_is_refused_by_the_interactive_mode_and_by_the_listings() {
+        let opts = merged(&["--shard", "1/4", "--tui"], "");
+        let error = opts.validate_shard().unwrap_err();
+        assert!(
+            error.contains("--tui") && error.contains("--shard"),
+            "{}",
+            error
+        );
+
+        // `--accessible` turns the interactive mode off, and then it works.
+        let opts = merged(&["--shard", "1/4", "--tui", "--accessible"], "");
+        assert!(opts.validate_shard().is_ok());
+
+        let opts = merged(&["--shard", "1/4", "--list-hosts"], "");
+        let error = opts.validate_shard().unwrap_err();
+        assert!(
+            error.contains("--list-hosts") && error.contains("--shard"),
+            "{}",
+            error
+        );
+
+        let opts = merged(&["--shard", "1/4", "--list-cdn"], "");
+        let error = opts.validate_shard().unwrap_err();
+        assert!(
+            error.contains("--list-cdn") && error.contains("--shard"),
+            "{}",
+            error
+        );
+
+        // Without --shard there is nothing to refuse.
+        let cases: [&[&str]; 3] = [&["--tui"], &["--list-hosts"], &["--list-cdn"]];
+        for args in cases {
+            assert!(merged(args, "").validate_shard().is_ok(), "{:?}", args);
+        }
+
+        // The command line against the config file is the same question.
+        let opts = merged(&["--list-hosts"], "shard = \"1/4\"");
+        assert!(opts.validate_shard().is_err());
     }
 
     #[test]

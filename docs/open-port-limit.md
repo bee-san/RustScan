@@ -149,6 +149,7 @@ are unaffected: they scan nothing.
 | `--list-hosts`, `--list-cdn` | Do not scan, so the option has nothing to stop. It is ignored with them. |
 | `--cdn-http-only` | Works. A CDN address is scanned on two ports only and cannot reach the limit. |
 | `rustscan-mcp` | Supported: the `scan` tool takes `max_open_ports_per_host`, and its report lists `stopped_hosts`. See [MCP server](mcp.md). |
+| `--shard` | Works. Where the addresses are split, one host's ports are in one shard and the limit is exact. Where the ports are split across shards, each shard counts its own open ports for the host. See [Split a scan over machines](sharding.md). |
 
 ## In the config file
 

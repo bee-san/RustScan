@@ -64,6 +64,7 @@ Arguments:
 | `cdn_http_only` | `false` | Scan only ports 80 and 443 on addresses that belong to a CDN or WAF, like `--cdn-http-only`. The hosts it cut down are in `cdn_limited_hosts`. |
 | `cdn_ranges` | none | More address ranges for `cdn_http_only`, as lines of `<cidr> <name>`, the format of the file `--cdn-ranges` takes. The shipped ranges are used as well. Needs `cdn_http_only`. |
 | `max_open_ports_per_host` | none | Stop scanning a host after this many of its ports were found open, like `--max-open-ports-per-host`: no more of its ports are scanned, its connections in flight are dropped and no scripts run on it. The hosts it stopped are in `stopped_hosts`. |
+| `shard` | none | Scan one shard of a split scan, as `INDEX/TOTAL` counted from 1 such as `"1/4"`, like `--shard`: scans with different shards cover every address and port once. The report lists the addresses of this shard, and `ports_per_host` is the ports of this shard. See [Split a scan over machines](sharding.md). |
 
 Limits:
 
@@ -72,15 +73,18 @@ Limits:
 - `batch_size` from 1 to 65535, `timeout_ms` from 1 to 60000, `tries` from 1 to 10.
 - `scan_timeout_secs` from 1 to 120, `script_timeout_secs` from 1 to 300.
 - `max_open_ports_per_host` from 1 to 65535.
+- `shard`: `INDEX/TOTAL` with `1 <= INDEX <= TOTAL`, such as `1/4`. `0/4`, `5/4` and `1/0` are refused.
 
 The answer has:
 
 - `hosts`: every host with at least one open port, in address order, each with its `ip`, its
   `hostname` (when the caller gave one), its `open_ports` in ascending order, and the `scripts`
   that ran on it.
-- `options`: the options the scan ran with, including the batch size it actually used.
+- `options`: the options the scan ran with, including the batch size it actually used and the
+  `shard` when one was given.
 - `addresses`: the addresses that were scanned, in order. With `host_discovery` these are the
-  hosts that answered it.
+  hosts that answered it. With `shard` these are the addresses of this shard, or all of them
+  when the ports were split.
 - `skipped_hosts`: with `host_discovery`, the addresses that it skipped because no probe proved
   that they are up. They were not scanned. Empty otherwise.
 - `cdn_limited_hosts`: with `cdn_http_only`, the addresses that are behind a CDN or WAF, each
@@ -91,6 +95,7 @@ The answer has:
   stopped. No scripts ran on them, and their `open_ports` in `hosts` are only the ones found
   before that. Empty otherwise.
 - `ports_per_host`: how many ports were tried on each address that is not in `cdn_limited_hosts`.
+  With `shard`, the ports this shard scans.
 - `warnings`: targets that could not be resolved, scripts that were skipped, and why.
 - `timed_out`: `true` when the port scan stopped at `scan_timeout_secs`. `hosts` then has the
   hosts that finished before the time ran out.

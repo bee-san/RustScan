@@ -14,10 +14,11 @@ use rustscan::address::{parse_targets, STDIN_TARGET};
 use rustscan::cdn::CdnTable;
 use rustscan::input::{parse_ports, parse_ranges, Opts, PortRanges, ScanOrder, ScriptsRequired};
 use rustscan::port_strategy::PortStrategy;
-use rustscan::scanner::{HostScan, Scanner};
+use rustscan::scanner::{ports_for, HostScan, Scanner};
 use rustscan::scripts::{
     init_scripts, run_scripts, Host, ScriptEvent, ScriptResult, SelectedScripts,
 };
+use rustscan::shard::Shard;
 use schemars::JsonSchema;
 use serde_derive::{Deserialize, Serialize};
 
@@ -180,6 +181,12 @@ pub struct ScanParams {
     /// and no scripts run on them.
     #[schemars(range(min = 1, max = MAX_OPEN_PORTS_PER_HOST))]
     pub max_open_ports_per_host: Option<usize>,
+    /// Scan this shard of the scan: `INDEX/TOTAL` counted from 1, such as `"1/4"`, like
+    /// `--shard`. Several machines can run one scan with different shards and no talk between
+    /// them; together they cover every address and port once. With at least as many addresses as
+    /// shards, each shard scans whole addresses; with fewer, every shard scans every address on
+    /// its share of the ports. The report lists the addresses this shard scanned.
+    pub shard: Option<String>,
 }
 
 impl ScanParams {
@@ -287,6 +294,19 @@ impl ScanParams {
             }
         }
 
+        let shard = match self
+            .shard
+            .as_deref()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+        {
+            Some(text) => Some(
+                text.parse::<Shard>()
+                    .map_err(|error| format!("`shard`: {error}"))?,
+            ),
+            None => None,
+        };
+
         Ok(ScanRequest {
             hosts,
             ports,
@@ -307,6 +327,7 @@ impl ScanParams {
             cdn_http_only,
             cdn_ranges,
             max_open_ports_per_host,
+            shard,
         })
     }
 }
@@ -333,6 +354,7 @@ pub struct ScanRequest {
     pub cdn_http_only: bool,
     pub cdn_ranges: String,
     pub max_open_ports_per_host: Option<usize>,
+    pub shard: Option<Shard>,
 }
 
 impl ScanRequest {
@@ -382,6 +404,8 @@ pub struct ScanOptions {
     pub cdn_ranges: String,
     /// The open-port limit per host, if one was given.
     pub max_open_ports_per_host: Option<usize>,
+    /// The shard of a split scan, as it was given (such as `"1/4"`), if one was.
+    pub shard: Option<String>,
 }
 
 /// What one run of a script did.
@@ -550,15 +574,26 @@ pub fn run_scan(request: &ScanRequest) -> Result<ScanReport, String> {
         .build()
         .map_err(|error| format!("could not start the scan: {error}"))?;
 
+    // `shard`: this call's share of the addresses and the ports, dealt out
+    // after the exclusions.
+    let split = request.shard.map(|shard| {
+        let ports = ports_for(&request.port_strategy(), &request.exclude_ports);
+        shard.split(&targets.ips, &ports)
+    });
+    let target_ips: Vec<IpAddr> = match &split {
+        Some(split) => split.ips.clone(),
+        None => targets.ips.clone(),
+    };
+
     // Host discovery first, when asked for: only the hosts that answer it
     // are scanned.
     let mut skipped_hosts = Vec::new();
     let mut probed_open: Vec<SocketAddr> = Vec::new();
-    let mut scan_ips = targets.ips.clone();
+    let mut scan_ips = target_ips.clone();
     if request.host_discovery {
         let found = runtime
             .block_on(rustscan::discovery::discover(
-                &targets.ips,
+                &target_ips,
                 &request.discovery_ports,
                 timeout,
                 batch_size,
@@ -569,9 +604,15 @@ pub fn run_scan(request: &ScanRequest) -> Result<ScanReport, String> {
         probed_open = found.open_ports;
     }
 
-    // `cdn_http_only`: the addresses behind a CDN or WAF are scanned on ports
-    // 80 and 443 only, after the others.
-    let scanned_ports = request.port_strategy().order();
+    // The ports of this scan, in the order they are scanned.
+    let port_strategy = || match &split {
+        Some(split) => PortStrategy::Manual(split.ports.clone()),
+        None => request.port_strategy(),
+    };
+    let scanned_ports = match &split {
+        Some(split) => split.ports.clone(),
+        None => request.port_strategy().order(),
+    };
     let (normal_ips, cdn_ips, cdn_limited, narrow) = if request.cdn_http_only {
         let table = if request.cdn_ranges.trim().is_empty() {
             CdnTable::builtin().clone()
@@ -623,7 +664,7 @@ pub fn run_scan(request: &ScanRequest) -> Result<ScanReport, String> {
         }
         scanner
     };
-    let mut scanners = vec![scanner(&normal_ips, request.port_strategy())];
+    let mut scanners = vec![scanner(&normal_ips, port_strategy())];
     if !cdn_ips.is_empty() && !narrow.is_empty() {
         let strategy = PortStrategy::pick(&None, Some(narrow), ScanOrder::Serial);
         scanners.push(scanner(&cdn_ips, strategy));
@@ -723,6 +764,7 @@ pub fn run_scan(request: &ScanRequest) -> Result<ScanReport, String> {
             cdn_http_only: request.cdn_http_only,
             cdn_ranges: request.cdn_ranges.clone(),
             max_open_ports_per_host: request.max_open_ports_per_host,
+            shard: request.shard.map(|shard| shard.to_string()),
         },
         addresses: scan_ips.iter().map(ToString::to_string).collect(),
         skipped_hosts,
@@ -734,7 +776,10 @@ pub fn run_scan(request: &ScanRequest) -> Result<ScanReport, String> {
             })
             .collect(),
         stopped_hosts,
-        ports_per_host: request.port_count,
+        ports_per_host: match &split {
+            Some(split) => split.ports.len(),
+            None => request.port_count,
+        },
         warnings,
         timed_out,
         duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
@@ -1076,6 +1121,7 @@ mod tests {
                 cdn_http_only: false,
                 cdn_ranges: String::new(),
                 max_open_ports_per_host: None,
+                shard: None,
             },
             addresses: vec!["127.0.0.1".to_owned()],
             skipped_hosts: Vec::new(),
@@ -1103,6 +1149,7 @@ mod tests {
         assert_eq!(value["options"]["host_discovery"], false);
         assert_eq!(value["options"]["discovery_ports"], json!([22, 80, 443]));
         assert_eq!(value["options"]["cdn_http_only"], false);
+        assert_eq!(value["options"]["shard"], serde_json::Value::Null);
         assert_eq!(value["addresses"], json!(["127.0.0.1"]));
         assert_eq!(value["skipped_hosts"], json!([]));
         assert_eq!(

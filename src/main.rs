@@ -15,6 +15,7 @@ use rustscan::scripts::{
     init_scripts, list_nse_scripts, list_scripts, Host, NucleiTemplates, RunnerOptions,
     ScriptRunner, SelectedScripts,
 };
+use rustscan::shard::{Shard, ShardSplit, SplitBy};
 use rustscan::tui::{banner_gradient, print_colored_or_plain, println_safe};
 use rustscan::{detail, funny_opening, warning};
 
@@ -83,7 +84,8 @@ fn main() {
         .and(opts.validate_list_hosts())
         .and(opts.validate_cdn())
         .and(opts.validate_list_cdn())
-        .and(opts.validate_host_limit());
+        .and(opts.validate_host_limit())
+        .and(opts.validate_shard());
     if let Err(message) = valid {
         eprintln!("error: {message}");
         std::process::exit(2);
@@ -205,6 +207,31 @@ fn main() {
         return;
     }
 
+    // The ports of the whole scan, in scan order.
+    let full_strategy = PortStrategy::pick(&opts.range, opts.ports.clone(), opts.scan_order);
+
+    // `--shard`: this machine's share of the addresses and the ports, dealt
+    // out after the exclusions. See docs/sharding.md.
+    let split = opts.shard.map(|shard| {
+        let ports = ports_for(
+            &full_strategy,
+            opts.exclude_ports.as_deref().unwrap_or_default(),
+        );
+        (shard, shard.split(ips, &ports))
+    });
+    let shard_ips: Vec<IpAddr> = match &split {
+        Some((_, split)) => split.ips.clone(),
+        None => ips.clone(),
+    };
+    let full_strategy = match &split {
+        Some((_, split)) => PortStrategy::Manual(split.ports.clone()),
+        None => full_strategy,
+    };
+    let ips = &shard_ips;
+    if let Some((shard, split)) = &split {
+        print_shard_summary(&opts, *shard, split);
+    }
+
     // Host discovery: which hosts are up, before any port is scanned.
     let discovery = if opts.discovers_hosts() {
         let found = discover_hosts(&opts, ips).unwrap_or_else(|e| exit_with_error(&e));
@@ -226,11 +253,13 @@ fn main() {
     // `--cdn-http-only`: which addresses are behind a CDN or WAF, and the
     // ports of 80 and 443 that the scan would use anyway.
     let cdn = if opts.cdn_http_only {
-        let full = PortStrategy::pick(&opts.range, opts.ports.clone(), opts.scan_order);
-        let narrow: Vec<u16> = ports_for(&full, opts.exclude_ports.as_deref().unwrap_or_default())
-            .into_iter()
-            .filter(|port| matches!(port, 80 | 443))
-            .collect();
+        let narrow: Vec<u16> = ports_for(
+            &full_strategy,
+            opts.exclude_ports.as_deref().unwrap_or_default(),
+        )
+        .into_iter()
+        .filter(|port| matches!(port, 80 | 443))
+        .collect();
         let table = cdn_table(&opts).unwrap_or_else(|e| exit_with_error(&e));
         Some(table.limited_hosts(&scan_ips, &narrow))
     } else {
@@ -285,7 +314,6 @@ fn main() {
     // The scanner of the hosts that are not behind a CDN, which get every
     // port. It is built even when there are no such hosts, for the scan
     // description in the output formats.
-    let full_strategy = PortStrategy::pick(&opts.range, opts.ports.clone(), opts.scan_order);
     let scanner = build_scanner(
         &opts,
         &normal_ips,
@@ -325,8 +353,15 @@ fn main() {
     };
 
     let mut host_port = opts.host_port.then(|| HostPortLines::new(&targets));
-    let mut report =
-        outputs.map(|outputs| outputs.start(&scanner, &targets, discovery.as_ref(), cdn.as_ref()));
+    let mut report = outputs.map(|outputs| {
+        outputs.start(
+            &scanner,
+            ips.len(),
+            &targets,
+            discovery.as_ref(),
+            cdn.as_ref(),
+        )
+    });
     // Ports that a host discovery probe found open are results too, when they
     // are among the ports that this scan scans.
     let scan_ports = scanner.ports();
@@ -667,6 +702,46 @@ fn stopped_message(total: usize, stopped: &[IpAddr], limit: NonZeroUsize) -> Opt
          that answers on all ports: {listed}",
         stopped.len()
     ))
+}
+
+/// Says which shard of a split scan this run is: how many of the addresses it
+/// scans, or how many of the ports. `--greppable`, `--host-port` and the
+/// formats for other programs leave no room for the message on stdout, so
+/// there it is not printed.
+fn print_shard_summary(opts: &Opts, shard: Shard, split: &ShardSplit) {
+    detail!(shard_message(shard, split), opts.greppable, opts.accessible);
+}
+
+/// The message about the shard: what this run scans out of the whole scan.
+fn shard_message(shard: Shard, split: &ShardSplit) -> String {
+    let (index, total) = (shard.index(), shard.total());
+    let ports = plural(split.all_ports, "port", "ports");
+    match split.by {
+        SplitBy::Addresses => format!(
+            "Shard {index} of {total}: {} of {} addresses, {ports} each.",
+            split.ips.len(),
+            split.all_ips
+        ),
+        SplitBy::Ports => format!(
+            "Shard {index} of {total}: {}, on {} of {} ports.",
+            addresses(split.all_ips),
+            split.ports.len(),
+            split.all_ports
+        ),
+    }
+}
+
+/// `1` as "the address", `2` as "the 2 addresses".
+fn addresses(count: usize) -> String {
+    match count {
+        1 => "the address".to_owned(),
+        count => format!("the {count} addresses"),
+    }
+}
+
+/// `1` as "1 port", `2` as "2 ports".
+fn plural(count: usize, one: &str, many: &str) -> String {
+    format!("{count} {}", if count == 1 { one } else { many })
 }
 
 /// Reads the list of targets from stdin if the user asked for it with `-a -`,

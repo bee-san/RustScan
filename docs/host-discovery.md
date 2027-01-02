@@ -162,6 +162,7 @@ error rather than skipping them:
 | `--udp`, `--scan-type syn`, `--adaptive`, `--closed`, `--host-port`, the output formats, `--scripts`, `--nse`, `--`, `--scripts-output`, `--stop-after`, `--interval` | Works. The probes are TCP connections; `--adaptive` changes the timeout after discovery, not its probes. |
 | `--proxy` | Error: probes would go through the proxy, which cannot tell a dead host from a blocked one. |
 | `--tui` | Error: the interactive mode has no place to say which hosts were skipped. `--accessible` turns the interactive mode off, and then it works. |
+| `--shard` | Works. Each shard probes only the addresses it scans. See [Split a scan over machines](sharding.md). |
 
 `rustscan-mcp` has `host_discovery` and `discovery_ports`, and returns the
 skipped hosts in `skipped_hosts`.

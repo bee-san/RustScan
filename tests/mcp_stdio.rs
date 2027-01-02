@@ -499,6 +499,69 @@ fn scan_with_max_open_ports_per_host_stops_the_host() {
 }
 
 #[test]
+fn scan_with_a_shard_scans_only_its_share_of_the_ports() {
+    // Twelve listeners on loopback; one address and four shards means the
+    // ports are split, three to each shard.
+    let mut ports: Vec<u16> = (0..12).map(|_| open_listener()).collect();
+    ports.sort_unstable();
+    let list = ports
+        .iter()
+        .map(u16::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    let mut client = initialized_client();
+
+    for index in 1..=4 {
+        let shard = format!("{index}/4");
+        let result = client.call_tool(
+            "scan",
+            json!({
+                "hosts": "127.0.0.1",
+                "ports": list,
+                "timeout_ms": 1000,
+                "scan_timeout_secs": 30,
+                "shard": shard,
+            }),
+        );
+        assert_eq!(result["isError"], false, "{}", result);
+        let report = &result["structuredContent"];
+        assert_eq!(report["options"]["shard"], shard.as_str(), "{}", result);
+        assert_eq!(report["ports_per_host"], 3, "{}", result);
+        assert_eq!(report["addresses"], json!(["127.0.0.1"]), "{}", result);
+        let expected: Vec<Value> = ports
+            .iter()
+            .enumerate()
+            .filter(|(position, _)| position % 4 == index - 1)
+            .map(|(_, port)| json!(port))
+            .collect();
+        assert_eq!(
+            report["hosts"][0]["open_ports"],
+            json!(expected),
+            "{}",
+            result
+        );
+        assert_text_matches(&result);
+    }
+
+    // A bad shard value is a tool error.
+    for bad in ["0/4", "5/4", "1/0", "1", "a/b"] {
+        let result = client.call_tool(
+            "scan",
+            json!({
+                "hosts": "127.0.0.1",
+                "ports": list,
+                "shard": bad,
+            }),
+        );
+        assert_eq!(result["isError"], true, "{}: {}", bad, result);
+        let message = result["content"][0]["text"].as_str().unwrap();
+        assert!(message.contains("`shard`"), "{}: {}", bad, message);
+    }
+
+    assert_eq!(client.shut_down().code(), Some(0));
+}
+
+#[test]
 fn scan_reports_bad_arguments_as_tool_errors() {
     let mut client = initialized_client();
 

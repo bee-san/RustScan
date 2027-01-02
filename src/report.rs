@@ -54,14 +54,16 @@ impl Outputs {
         }))
     }
 
-    /// Call this right before the scan. `discovery` is there when host
-    /// discovery ran: its skipped hosts are results of their own, and the
-    /// hosts that answered get a record if no port of theirs is found.
-    /// `cdn` is there with `--cdn-http-only`: its hosts get a record that
-    /// says which CDN or WAF they are behind.
+    /// Call this right before the scan. `addresses` is how many addresses this
+    /// run scans. `discovery` is there when host discovery ran: its skipped
+    /// hosts are results of their own, and the hosts that answered get a
+    /// record if no port of theirs is found. `cdn` is there with
+    /// `--cdn-http-only`: its hosts get a record that says which CDN or WAF
+    /// they are behind.
     pub fn start<'t>(
         self,
         scanner: &Scanner,
+        addresses: usize,
         targets: &'t Targets,
         discovery: Option<&Discovery>,
         cdn: Option<&Limited>,
@@ -70,7 +72,7 @@ impl Outputs {
             println_safe(format_args!("{}", csv_header(self.columns)));
         }
         let mut report = Report {
-            scan: ScanInfo::start(scanner, targets.ips.len(), self.command),
+            scan: ScanInfo::start(scanner, addresses, self.command),
             stdout: self.stdout,
             files: self.files,
             targets,
