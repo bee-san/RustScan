@@ -97,6 +97,21 @@ fn is_stdout(path: &Path) -> bool {
     path == Path::new(STDOUT_PATH)
 }
 
+/// Compare the names that ResultFile will replace. Two hard links have
+/// different names, but a symlink and its target share one.
+fn output_path(path: &Path) -> PathBuf {
+    if let Ok(file) = path.canonicalize() {
+        return file;
+    }
+    // A new file has no canonical path yet. Its folder can still be a link.
+    let full = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
+    let parent = full.parent().and_then(|dir| dir.canonicalize().ok());
+    match (parent, full.file_name()) {
+        (Some(dir), Some(name)) => dir.join(name),
+        _ => full,
+    }
+}
+
 /// The port ranges to scan, as inclusive `(start, end)` pairs.
 ///
 /// Parsed from `-r/--range` (e.g. `1-500,1000-2500`) and from the `range`
@@ -1061,20 +1076,23 @@ impl Opts {
             ));
         }
 
-        for (i, (format, path)) in outputs.iter().enumerate() {
-            let full = |path: &Path| std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
-            let same = outputs[..i].iter().find(|(_, p)| full(p) == full(path));
-            if let Some((other, _)) = same {
-                return Err(format!(
-                    "{} and {} can't both write to {}. Give one of them another file.",
-                    other.option(),
-                    format.option(),
-                    if is_stdout(path) {
+        if outputs.len() > 1 {
+            let mut destinations = BTreeMap::new();
+            for (format, path) in outputs {
+                // Keep stdout distinct from a file named `./-`.
+                let destination = (!is_stdout(path)).then(|| output_path(path));
+                if let Some(other) = destinations.insert(destination, format) {
+                    let name = if is_stdout(path) {
                         "stdout".to_owned()
                     } else {
                         path.display().to_string()
-                    }
-                ));
+                    };
+                    return Err(format!(
+                        "{} and {} can't both write to {name}. Give one of them another file.",
+                        other.option(),
+                        format.option()
+                    ));
+                }
             }
         }
 
@@ -2599,6 +2617,9 @@ mod tests {
             let opts = merged(&["--output-json", json, "--output-csv", csv], "");
             assert!(opts.validate_outputs().is_err(), "{} {}", json, csv);
         }
+
+        let opts = merged(&["--output-json", "-", "--output-csv", "./-"], "");
+        assert_eq!(opts.validate_outputs(), Ok(()));
     }
 
     #[test]

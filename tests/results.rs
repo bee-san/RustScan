@@ -125,6 +125,48 @@ fn from_xml(xml: &str) -> Vec<Found> {
 }
 
 #[test]
+fn two_formats_cannot_create_the_same_file() {
+    let folder = Folder::new("new-paths");
+    fs::create_dir(folder.file("sub")).unwrap();
+    let opts = rustscan::input::Opts {
+        output_json: Some(folder.0.join("report")),
+        output_xml: Some(folder.0.join("sub/../report")),
+        ..Default::default()
+    };
+    let error = opts.validate_outputs().unwrap_err();
+    assert!(error.contains("--output-json") && error.contains("--output-xml"));
+    assert_eq!(folder.files(), ["sub"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn two_formats_cannot_replace_the_same_file_through_a_link() {
+    use std::os::unix::fs::symlink;
+
+    let folder = Folder::new("linked-paths");
+    fs::write(folder.file("report"), "old").unwrap();
+    symlink("report", folder.file("latest")).unwrap();
+    let mut opts = rustscan::input::Opts {
+        output_json: Some(folder.0.join("report")),
+        output_csv: Some(folder.0.join("latest")),
+        overwrite: true,
+        ..Default::default()
+    };
+    let error = opts.validate_outputs().unwrap_err();
+    assert!(error.contains("--output-json") && error.contains("--output-csv"));
+    assert_eq!(fs::read_to_string(folder.file("latest")).unwrap(), "old");
+
+    fs::hard_link(folder.file("report"), folder.file("copy")).unwrap();
+    opts.output_csv = Some(folder.0.join("copy"));
+    assert_eq!(opts.validate_outputs(), Ok(()));
+
+    symlink(".", folder.file("alias")).unwrap();
+    opts.output_json = Some(folder.0.join("new"));
+    opts.output_csv = Some(folder.0.join("alias/new"));
+    assert!(opts.validate_outputs().is_err());
+}
+
+#[test]
 fn every_format_has_the_same_ports() {
     let folder = Folder::new("same");
     let (_listeners, open) = listen(4);
