@@ -17,6 +17,31 @@ use std::fmt::Write;
 use std::net::IpAddr;
 use std::time::SystemTime;
 
+/// After a rename, stdout would keep writing to the old file,
+/// which may no longer have a name.
+fn is_stdout_file(path: &std::path::Path) -> bool {
+    let Ok(file) = path.metadata() else {
+        return false;
+    };
+    // Never open a pipe or a device to check its identity.
+    if !file.is_file() {
+        return false;
+    }
+    let Ok(stdout) = same_file::Handle::stdout() else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        // Redirection only needs write permission. Avoid reopening for read.
+        use std::os::unix::fs::MetadataExt;
+        file.dev() == stdout.dev() && file.ino() == stdout.ino()
+    }
+    #[cfg(not(unix))]
+    {
+        same_file::Handle::from_path(path).is_ok_and(|handle| handle == stdout)
+    }
+}
+
 /// Where the results go.
 pub struct Outputs {
     stdout: Option<OutputFormat>,
@@ -32,14 +57,23 @@ impl Outputs {
     ///
     /// # Errors
     ///
-    /// Returns an error if one of them can't, or already exists.
+    /// Returns an error if a file can't be written or would replace stdout.
     pub fn new(opts: &Opts) -> anyhow::Result<Option<Self>> {
         if opts.outputs().next().is_none() {
             return Ok(None);
         }
         let files = opts
             .output_files()
-            .map(|(format, path)| Ok((format, ResultFile::new(path, opts.overwrite)?)))
+            .map(|(format, path)| {
+                if opts.overwrite && is_stdout_file(path) {
+                    anyhow::bail!(
+                        "{} would replace {} while stdout is redirected there. Choose another file.",
+                        format.option(),
+                        path.display()
+                    );
+                }
+                Ok((format, ResultFile::new(path, opts.overwrite)?))
+            })
             .collect::<anyhow::Result<_>>()?;
         let arguments = std::env::args_os().skip(1);
         let arguments = arguments.map(|argument| argument.to_string_lossy().into_owned());
