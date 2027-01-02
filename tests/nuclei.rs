@@ -19,7 +19,7 @@ use tokio_rustls::rustls::{ServerConfig, ServerConnection, StreamOwned};
 fn serve(address: &str, tls: bool) -> String {
     let listener = TcpListener::bind((address, 0)).unwrap();
     let port = listener.local_addr().unwrap().port().to_string();
-    #[allow(deprecated)] // See `tls_connector` in src/scripts/nuclei.rs.
+    #[allow(deprecated)] // See `tls_connector` in src/scripts/nuclei/tls.rs.
     let provider = Arc::new(ring::default_provider());
     let config = ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
@@ -155,9 +155,9 @@ fn matchers_find_what_they_should() {
         ("e-not-negative", &words("        negative: true\n")),
         ("f-not-in-header", &words("        part: header\n")),
         ("g-negative", &words("        part: header\n        negative: true\n")),
-        // Names of headers are as Go writes them, and `\<` is a plain `<`.
+        // Names of headers are as Go writes them.
         ("h-regex", &regex("        part: header\n        regex: ['(?m)^X-Test: \\w+\\r$']\n")),
-        ("i-not-regex", &regex("        regex: ['\\<Version\\>']\n")),
+        ("i-not-regex", &regex("        regex: ['^Version 9']\n")),
         ("j-not-case", "    matchers:\n      - type: word\n        words: [VERSION]\n"),
         ("k-case", "    matchers:\n      - type: word\n        words: [VERSION]\n        case-insensitive: true\n"),
         ("l-extract", "    extractors:\n      - type: regex\n        group: 1\n        regex: ['Version ([\\d.]+)', 'GET (\\S+)']\n"),
@@ -309,13 +309,18 @@ fn patterns_mean_the_same_as_in_go() {
         format!("    matchers:\n      - type: word\n        words: ['{word}']\n        case-insensitive: true\n")
     };
     let templates = [
-        ("a-class", regex("v[]&~[]1")),
-        ("b-not-class", regex("v[^]&~[]1")),
+        ("a-class", regex("v[]&~a]1")),
+        ("b-not-class", regex("v[^]&~a]1")),
         ("c-word", word("V&1 中")),
+        ("d-posix", regex("v[[:punct:]]1")),
         ("skipped-word", word("CAFÉ")),
         // Rust reads these in another way than Go, without an error.
         ("skipped-minus", regex(r"[\w--.]1")),
         ("skipped-byte", regex(r"caf\xe9")),
+        ("skipped-bracket", regex(r"[a[b]")),
+        ("skipped-angles", regex(r"\<Version\>")),
+        ("skipped-and", regex(r"v[a&&b]1")),
+        ("skipped-tilde", regex(r"v[a~~b]1")),
     ];
     let templates: Vec<_> = templates
         .iter()
@@ -324,9 +329,8 @@ fn patterns_mean_the_same_as_in_go() {
     let folder = Templates::new("patterns", &templates);
     let port = serve_bytes("HTTP/1.1 200 OK\r\n\r\nv&1 中".into());
     let (result, stderr) = folder.run_json("127.0.0.1", &port);
-    assert_eq!(found(&result), ["a-class", "c-word"]);
-    let expected =
-        "3 templates will run, 3 skipped because they need a regex that Rust can't read (2), case-insensitive letters like é (1)";
+    assert_eq!(found(&result), ["a-class", "c-word", "d-posix"]);
+    let expected = "4 templates will run, 7 skipped because they need a regex that Rust reads in another way (6), case-insensitive letters like é (1)";
     assert!(stderr.contains(expected), "{}", stderr);
 }
 

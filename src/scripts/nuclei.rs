@@ -5,13 +5,19 @@
 //! as a whole, because leaving out one matcher gives false findings. Defaults
 //! are those of nuclei 3.11.
 
+mod regex;
+mod tls;
+
+use self::regex::{compile, compile_rust};
+use self::tls::tls_connector;
+
 use super::{Host, ScriptResult};
 use crate::output::printable;
+use ::regex::bytes::Regex;
 use anyhow::{anyhow, ensure, Context, Result};
 use futures::stream::{self, StreamExt};
 use itertools::Itertools;
 use log::debug;
-use regex::bytes::{Regex, RegexBuilder};
 use serde_derive::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
@@ -19,18 +25,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::convert::TryFrom;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 use std::{fmt::Write, fs, io};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite};
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
-use tokio_rustls::rustls::client::danger::{
-    HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier,
-};
-use tokio_rustls::rustls::crypto::{ring, CryptoProvider};
-use tokio_rustls::rustls::pki_types::{CertificateDer, ServerName, UnixTime};
-use tokio_rustls::rustls::{self, ClientConfig, DigitallySignedStruct, SignatureScheme};
+use tokio_rustls::rustls::pki_types::ServerName;
 use tokio_rustls::TlsConnector;
 
 /// For one request, from connecting to the end of the answer.
@@ -479,7 +479,7 @@ impl Matcher {
         self.patterns = if self.kind == Kind::Word {
             let flag = if self.case_insensitive { "(?i)" } else { "" };
             let words = self.words.iter();
-            compile_rust(words.map(|word| format!("{flag}{}", regex::escape(word))))?
+            compile_rust(words.map(|word| format!("{flag}{}", ::regex::escape(word))))?
         } else {
             compile(&self.regex)?
         };
@@ -526,72 +526,6 @@ impl Condition {
             Self::Or => results.any(|is_match| is_match),
         }
     }
-}
-
-fn compile(patterns: &[String]) -> Result<Vec<Regex>, String> {
-    // It would match everything, so nuclei refuses it.
-    if patterns.iter().any(String::is_empty) {
-        return Err("a valid HTTP template".to_owned());
-    }
-    let patterns: Option<Vec<_>> = patterns.iter().map(|p| from_go_regex(p)).collect();
-    compile_rust(patterns.ok_or(UNREADABLE)?.into_iter())
-}
-
-/// Without Unicode, `\d`, `\w`, `\s` and `\b` are about ASCII, as in Go.
-fn compile_rust(patterns: impl Iterator<Item = String>) -> Result<Vec<Regex>, String> {
-    patterns
-        .map(|pattern| RegexBuilder::new(&pattern).unicode(false).build())
-        .collect::<Result<_, _>>()
-        .map_err(|_| UNREADABLE.to_owned())
-}
-
-const UNREADABLE: &str = "a regex that Rust can't read";
-
-/// Escapes what is an ordinary character in Go's regexes, but not in Rust's:
-/// `\<` and `\>`, and `[`, `&` and `~` in a class. There is no result for what
-/// Rust would accept with another meaning: `--` in a class, which subtracts, and
-/// `\x80` to `\xff`, which are bytes and not characters.
-fn from_go_regex(pattern: &str) -> Option<String> {
-    let mut out = String::new();
-    let mut in_class = false;
-    let mut chars = pattern.chars().peekable();
-    while let Some(c) = chars.next() {
-        match c {
-            '\\' => match chars.next() {
-                Some(c @ ('<' | '>')) => out.push(c),
-                Some('x') if matches!(chars.peek(), Some('8' | '9' | 'a'..='f' | 'A'..='F')) => {
-                    return None
-                }
-                c => {
-                    out.push('\\');
-                    out.extend(c);
-                }
-            },
-            '[' if in_class && chars.peek() == Some(&':') => {
-                out.push('[');
-                out.extend(chars.by_ref().peeking_take_while(|c| *c != ']'));
-                out.extend(chars.next());
-            }
-            '[' if !in_class => {
-                in_class = true;
-                out.push('[');
-                out.extend(chars.next_if_eq(&'^'));
-                if chars.next_if_eq(&']').is_some() {
-                    out.push_str("\\]");
-                }
-            }
-            '-' if in_class && chars.peek() == Some(&'-') => return None,
-            '[' | '&' | '~' if in_class => {
-                out.push('\\');
-                out.push(c);
-            }
-            _ => {
-                in_class &= c != ']';
-                out.push(c);
-            }
-        }
-    }
-    Some(out)
 }
 
 const VARIABLES: [&str; 3] = ["{{BaseURL}}", "{{RootURL}}", "{{Hostname}}"];
@@ -920,60 +854,4 @@ async fn read_exactly(
     let count = reader.take(length as u64).read_to_end(body).await?;
     ensure!(count == length, cut_off());
     Ok(())
-}
-
-fn tls_connector() -> TlsConnector {
-    // Deprecated because it has no post-quantum key exchange. The other one,
-    // aws-lc-rs, needs a C compiler for every system that RustScan is built for.
-    #[allow(deprecated)]
-    let provider = Arc::new(ring::default_provider());
-    let config = ClientConfig::builder_with_provider(Arc::clone(&provider))
-        .with_safe_default_protocol_versions()
-        .expect("ring has ciphers for TLS 1.2 and 1.3")
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(AnyCertificate(provider)))
-        .with_no_client_auth();
-    TlsConnector::from(Arc::new(config))
-}
-
-/// Accepts every certificate, like nuclei: a scanner has to look at servers
-/// with a certificate that is self-signed, expired or for another name, and
-/// sends them no secrets.
-#[derive(Debug)]
-struct AnyCertificate(Arc<CryptoProvider>);
-
-impl ServerCertVerifier for AnyCertificate {
-    fn verify_server_cert(
-        &self,
-        _: &CertificateDer<'_>,
-        _: &[CertificateDer<'_>],
-        _: &ServerName<'_>,
-        _: &[u8],
-        _: UnixTime,
-    ) -> Result<ServerCertVerified, rustls::Error> {
-        Ok(ServerCertVerified::assertion())
-    }
-
-    // The default can't read some old certificates.
-    fn verify_tls12_signature(
-        &self,
-        _: &[u8],
-        _: &CertificateDer<'_>,
-        _: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        Ok(HandshakeSignatureValid::assertion())
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        _: &[u8],
-        _: &CertificateDer<'_>,
-        _: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        Ok(HandshakeSignatureValid::assertion())
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        self.0.signature_verification_algorithms.supported_schemes()
-    }
 }
